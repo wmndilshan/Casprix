@@ -1,6 +1,35 @@
 #include "compiler/ir/mir_backend_caps.h"
+#include "compiler/ir/mir_x86_64_direct.h"
 
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+static bool direct_frame_exceeds_guard_page(MirFunction* func, size_t* aligned_out) {
+    int max_phis = 0;
+    size_t raw;
+    size_t aligned = 0;
+    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+        int n = 0;
+        for (MirInst* inst = bb->first; inst && inst->opcode == MIR_PHI; inst = inst->next)
+            n++;
+        if (n > max_phis) max_phis = n;
+    }
+    if ((size_t)max_phis > SIZE_MAX / 8u ||
+        (size_t)func->next_value_id > (SIZE_MAX / 8u) - (size_t)max_phis) {
+        if (aligned_out) *aligned_out = SIZE_MAX;
+        return true;
+    }
+    raw = ((size_t)func->next_value_id + (size_t)max_phis) * 8u;
+    if (!mir_x86_64_direct_compute_frame(
+            raw, mir_x86_64_direct_needs_failure_call(func), &aligned)) {
+        if (aligned_out) *aligned_out = aligned ? aligned : SIZE_MAX;
+        return true;
+    }
+    if (aligned_out) *aligned_out = aligned;
+    return false;
+}
 
 const char* mir_capability_profile_name(MirCapabilityProfile profile) {
     switch (profile) {
@@ -9,6 +38,7 @@ const char* mir_capability_profile_name(MirCapabilityProfile profile) {
         case MIR_CAP_EMIT_C:        return "emit-c";
         case MIR_CAP_MIR_C_NATIVE:  return "mir-c-native";
         case MIR_CAP_MIR_X86_ASM:   return "mir-x86-asm";
+        case MIR_CAP_MIR_X86_64_DIRECT: return "mir-x86-64-direct";
         case MIR_CAP_VM_BYTECODE:   return "vm-bytecode";
         case MIR_CAP_JIT_PACKAGE:   return "jit-package";
         default:                    return "unknown";
@@ -74,12 +104,33 @@ static bool opcode_supported_mir_x86_asm(MirOpcode op) {
     return mir_opcode_is_vec(op) || op == MIR_NOP || op == MIR_DEBUGLOC;
 }
 
+static bool opcode_supported_mir_x86_64_direct(MirOpcode op) {
+    switch (op) {
+        case MIR_NOP: case MIR_DEBUGLOC:
+        case MIR_CONST_INT: case MIR_CONST_BOOL: case MIR_COPY:
+        case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+        case MIR_NEG:
+        case MIR_BAND: case MIR_BOR: case MIR_BXOR: case MIR_BNOT:
+        case MIR_SHL: case MIR_SHR: case MIR_USHR:
+        case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
+        case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT: case MIR_CMP_LE:
+        case MIR_CMP_GT: case MIR_CMP_GE:
+        case MIR_BR: case MIR_CONDBR: case MIR_PHI:
+        case MIR_RET: case MIR_RET_VOID:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool opcode_ok(MirCapabilityProfile profile, MirOpcode op) {
     switch (profile) {
         case MIR_CAP_EMIT_C:      return opcode_supported_emit_c(op);
         case MIR_CAP_MIR_C_NATIVE: return opcode_supported_mir_c_native(op);
         case MIR_CAP_CVM:         return mir_cvm_opcode_supported(op);
         case MIR_CAP_MIR_X86_ASM: return opcode_supported_mir_x86_asm(op);
+        case MIR_CAP_MIR_X86_64_DIRECT:
+            return opcode_supported_mir_x86_64_direct(op);
         case MIR_CAP_VM_BYTECODE:
             /* Only opcodes with complete (non-placeholder) encodings. */
             switch (op) {
@@ -101,6 +152,451 @@ static bool opcode_ok(MirCapabilityProfile profile, MirOpcode op) {
         default:
             return false;
     }
+}
+
+static bool direct_type_is_integer(MirType* type) {
+    return type && (type->kind == MIR_TYPE_I8 || type->kind == MIR_TYPE_I16 ||
+                    type->kind == MIR_TYPE_I32 || type->kind == MIR_TYPE_I64 ||
+                    type->kind == MIR_TYPE_U8 || type->kind == MIR_TYPE_U16 ||
+                    type->kind == MIR_TYPE_U32 || type->kind == MIR_TYPE_U64);
+}
+
+static unsigned direct_int_width(MirType* type) {
+    int size;
+    if (!direct_type_is_integer(type)) return 0;
+    size = mir_type_size(type);
+    if (size != 1 && size != 2 && size != 4 && size != 8) return 0;
+    return (unsigned)size * 8u;
+}
+
+static bool direct_fail(FILE* diag, MirInst* inst, const char* reason) {
+    fprintf(diag,
+            "MIR_CAPABILITY: backend 'mir-x86-64-direct' rejects %s at %d:%d\n",
+            reason, inst ? inst->src_line : 0, inst ? inst->src_col : 0);
+    return false;
+}
+
+bool mir_x86_64_direct_validate(MirModule* module, FILE* diag) {
+    MirFunction* func;
+    MirBlock* block;
+    unsigned char* defined;
+    uint32_t max_id;
+    int func_count = 0;
+    int inst_count = 0;
+    bool saw_return = false;
+    MirInst* previous = NULL;
+
+    if (!diag) diag = stderr;
+    if (!module) {
+        fprintf(diag, "MIR_CAPABILITY: direct x86-64 backend received a null module\n");
+        return false;
+    }
+    func = module->func_list;
+    for (MirFunction* f = func; f; f = f->next_func) func_count++;
+    if (module->func_count != 1 || func_count != 1 || !func ||
+        !func->name || strcmp(func->name, "main") != 0 || func->is_extern ||
+        func->is_async || func->param_count != 0) {
+        fprintf(diag,
+                "MIR_CAPABILITY: direct x86-64 backend requires exactly one defined, "
+                "parameterless main function\n");
+        return false;
+    }
+    if (module->global_count != 0) {
+        fprintf(diag, "MIR_CAPABILITY: direct x86-64 backend does not support globals\n");
+        return false;
+    }
+    if (!func->return_type ||
+        !(func->return_type->kind == MIR_TYPE_VOID ||
+          func->return_type->kind == MIR_TYPE_BOOL ||
+          direct_type_is_integer(func->return_type))) {
+        fprintf(diag, "MIR_CAPABILITY: direct x86-64 main return type must be void, bool, or an integer\n");
+        return false;
+    }
+    if (func->block_count < 1 || !func->entry_block ||
+        func->block_list != func->entry_block ||
+        func->entry_block->parent != func || func->entry_block->pred_count != 0) {
+        fprintf(diag, "MIR_CAPABILITY: direct x86-64 backend requires a predecessor-free entry block\n");
+        return false;
+    }
+    if (func->next_value_id == 0 ||
+        func->next_value_id > (uint32_t)func->value_type_capacity) {
+        fprintf(diag, "MIR_CAPABILITY: direct x86-64 SSA value ids are outside the allocated frame\n");
+        return false;
+    }
+    {
+        size_t aligned_frame = 0;
+        if (direct_frame_exceeds_guard_page(func, &aligned_frame)) {
+            fprintf(diag,
+                    "MIR_CAPABILITY: direct x86-64 frame of %zu bytes exceeds the %u-byte guard-page limit\n",
+                    aligned_frame, MIR_X86_64_DIRECT_FRAME_LIMIT);
+            return false;
+        }
+    }
+    max_id = func->next_value_id;
+    defined = (unsigned char*)calloc(max_id, 1);
+    if (!defined) {
+        fprintf(diag, "MIR_CAPABILITY: unable to allocate validation state\n");
+        return false;
+    }
+    {
+        int seen_blocks = 0;
+        for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+            seen_blocks++;
+            if (bb->parent != func) {
+                free(defined);
+                return direct_fail(diag, bb->first, "basic block does not belong to main");
+            }
+            for (MirBlock* other = bb->next_block; other; other = other->next_block) {
+                if (other->id == bb->id) {
+                    free(defined);
+                    fprintf(diag, "MIR_CAPABILITY: duplicate basic-block id %u\n", bb->id);
+                    return false;
+                }
+            }
+        }
+        if (seen_blocks != func->block_count) {
+            free(defined);
+            fprintf(diag, "MIR_CAPABILITY: basic-block list does not match block_count\n");
+            return false;
+        }
+    }
+
+    for (block = func->block_list; block; block = block->next_block) {
+    if (block->first && block->first->prev) {
+        free(defined);
+        return direct_fail(diag, block->first, "malformed instruction chain");
+    }
+    previous = NULL;
+    inst_count = 0;
+    {
+    bool terminated = false;
+    for (MirInst* inst = block->first; inst; inst = inst->next) {
+        MirType* result_type = inst->type;
+        MirType* lhs_type = NULL;
+        MirType* rhs_type = NULL;
+        MirValueId operands[2] = { MIR_VALUE_NONE, MIR_VALUE_NONE };
+        int operand_count = 0;
+
+        if (inst_count >= block->inst_count || inst->prev != previous || terminated) {
+            free(defined);
+            return direct_fail(diag, inst, "malformed or post-terminator instruction chain");
+        }
+        inst_count++;
+        if (!opcode_supported_mir_x86_64_direct(inst->opcode)) {
+            free(defined);
+            return direct_fail(diag, inst, mir_opcode_name(inst->opcode));
+        }
+        switch (inst->opcode) {
+            case MIR_NOP: case MIR_DEBUGLOC:
+                if (inst->result != MIR_VALUE_NONE) {
+                    free(defined);
+                    return direct_fail(diag, inst, "metadata instruction with an SSA result");
+                }
+                break;
+            case MIR_CONST_INT:
+                if (!direct_type_is_integer(result_type)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "integer constant outside supported widths");
+                }
+                break;
+            case MIR_CONST_BOOL:
+                if (!result_type || result_type->kind != MIR_TYPE_BOOL) {
+                    free(defined);
+                    return direct_fail(diag, inst, "boolean constant with non-boolean type");
+                }
+                break;
+            case MIR_COPY:
+                operands[0] = inst->as.transfer.source;
+                operand_count = 1;
+                break;
+            case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+            case MIR_BAND: case MIR_BOR: case MIR_BXOR:
+            case MIR_SHL: case MIR_SHR: case MIR_USHR:
+                operands[0] = inst->as.binary.lhs;
+                operands[1] = inst->as.binary.rhs;
+                operand_count = 2;
+                if (!direct_type_is_integer(result_type)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "integer operation outside supported widths");
+                }
+                break;
+            case MIR_NEG: case MIR_BNOT:
+            case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
+                operands[0] = inst->as.unary.operand;
+                operand_count = 1;
+                if (!direct_type_is_integer(result_type)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "unary integer operation outside supported widths");
+                }
+                break;
+            case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT:
+            case MIR_CMP_LE: case MIR_CMP_GT: case MIR_CMP_GE:
+                operands[0] = inst->as.binary.lhs;
+                operands[1] = inst->as.binary.rhs;
+                operand_count = 2;
+                if (!result_type || result_type->kind != MIR_TYPE_BOOL) {
+                    free(defined);
+                    return direct_fail(diag, inst, "comparison result is not bool");
+                }
+                break;
+            case MIR_RET:
+                operands[0] = inst->as.ret.value;
+                operand_count = 1;
+                break;
+            case MIR_BR:
+                if (!inst->as.br.target || inst->as.br.target->parent != func) {
+                    free(defined);
+                    return direct_fail(diag, inst, "branch to an invalid block");
+                }
+                if (inst->result != MIR_VALUE_NONE) {
+                    free(defined);
+                    return direct_fail(diag, inst, "branch defines an SSA value");
+                }
+                terminated = true;
+                break;
+            case MIR_CONDBR:
+                operands[0] = inst->as.condbr.cond;
+                operand_count = 1;
+                if (!inst->as.condbr.true_bb || !inst->as.condbr.false_bb ||
+                    inst->as.condbr.true_bb->parent != func ||
+                    inst->as.condbr.false_bb->parent != func) {
+                    free(defined);
+                    return direct_fail(diag, inst, "conditional branch to an invalid block");
+                }
+                if (inst->result != MIR_VALUE_NONE) {
+                    free(defined);
+                    return direct_fail(diag, inst, "conditional branch defines an SSA value");
+                }
+                terminated = true;
+                break;
+            case MIR_PHI:
+                if (inst != block->first &&
+                    (!inst->prev || inst->prev->opcode != MIR_PHI)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "phi is not grouped at the block start");
+                }
+                if (!result_type ||
+                    !(direct_type_is_integer(result_type) ||
+                      result_type->kind == MIR_TYPE_BOOL)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "phi result is not a supported scalar");
+                }
+                if (!inst->as.phi.edges || inst->as.phi.n_edges != block->pred_count) {
+                    free(defined);
+                    return direct_fail(diag, inst, "phi predecessor count mismatch");
+                }
+                for (int e = 0; e < inst->as.phi.n_edges; e++) {
+                    MirBlock* pred = inst->as.phi.edges[e].block;
+                    MirValueId incoming = inst->as.phi.edges[e].value;
+                    bool seen_pred = false;
+                    if (!pred || pred->parent != func ||
+                        incoming == MIR_VALUE_NONE || incoming >= max_id) {
+                        free(defined);
+                        return direct_fail(diag, inst, "phi incoming edge is invalid");
+                    }
+                    for (int p = 0; p < block->pred_count; p++)
+                        if (block->predecessors[p] == pred) seen_pred = true;
+                    for (int e2 = 0; e2 < e; e2++)
+                        if (inst->as.phi.edges[e2].block == pred) seen_pred = false;
+                    if (!seen_pred) {
+                        free(defined);
+                        return direct_fail(diag, inst, "phi incoming predecessor mismatch");
+                    }
+                    {
+                        MirType* in_type = mir_function_value_type(func, incoming);
+                        if (!in_type || in_type->kind != result_type->kind) {
+                            free(defined);
+                            return direct_fail(diag, inst, "phi incoming type mismatch");
+                        }
+                    }
+                }
+                break;
+            case MIR_RET_VOID:
+                if (func->return_type->kind != MIR_TYPE_VOID) {
+                    free(defined);
+                    return direct_fail(diag, inst, "void return from non-void main");
+                }
+                saw_return = true;
+                terminated = true;
+                break;
+            default:
+                free(defined);
+                return direct_fail(diag, inst, "unsupported instruction");
+        }
+
+        for (int i = 0; i < operand_count; i++) {
+            MirValueId id = operands[i];
+            if (id == MIR_VALUE_NONE || id >= max_id) {
+                free(defined);
+                return direct_fail(diag, inst, "invalid or non-dominating SSA operand");
+            }
+        }
+        if (operand_count > 0) lhs_type = mir_function_value_type(func, operands[0]);
+        if (operand_count > 1) rhs_type = mir_function_value_type(func, operands[1]);
+
+        switch (inst->opcode) {
+            case MIR_COPY:
+                if (!result_type || !lhs_type ||
+                    !(direct_type_is_integer(result_type) ||
+                      result_type->kind == MIR_TYPE_BOOL) ||
+                    result_type->kind != lhs_type->kind) {
+                    free(defined);
+                    return direct_fail(diag, inst, "copy changes its value type");
+                }
+                break;
+            case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+            case MIR_BAND: case MIR_BOR: case MIR_BXOR:
+            case MIR_SHL: case MIR_SHR: case MIR_USHR:
+                if (!lhs_type || !rhs_type || lhs_type->kind != result_type->kind ||
+                    rhs_type->kind != result_type->kind) {
+                    free(defined);
+                    return direct_fail(diag, inst, "binary integer operand type mismatch");
+                }
+                if (inst->opcode == MIR_SHR && mir_type_is_unsigned(result_type)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "arithmetic right shift of an unsigned value");
+                }
+                if (inst->opcode == MIR_USHR && !mir_type_is_unsigned(result_type)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "logical right shift of a signed value");
+                }
+                break;
+            case MIR_NEG: case MIR_BNOT:
+                if (!lhs_type || lhs_type->kind != result_type->kind) {
+                    free(defined);
+                    return direct_fail(diag, inst, "unary integer operand type mismatch");
+                }
+                break;
+            case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC: {
+                unsigned src_width = direct_int_width(lhs_type);
+                unsigned dst_width = direct_int_width(result_type);
+                if (!src_width || !dst_width) {
+                    free(defined);
+                    return direct_fail(diag, inst, "integer conversion outside supported widths");
+                }
+                if (inst->opcode == MIR_TRUNC && dst_width > src_width) {
+                    free(defined);
+                    return direct_fail(diag, inst, "truncation to a wider integer");
+                }
+                if (inst->opcode != MIR_TRUNC && dst_width < src_width) {
+                    free(defined);
+                    return direct_fail(diag, inst, "extension to a narrower integer");
+                }
+                break;
+            }
+            case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT:
+            case MIR_CMP_LE: case MIR_CMP_GT: case MIR_CMP_GE: {
+                bool relational = inst->opcode != MIR_CMP_EQ && inst->opcode != MIR_CMP_NE;
+                bool integer_pair = direct_type_is_integer(lhs_type) &&
+                                    direct_type_is_integer(rhs_type) &&
+                                    lhs_type->kind == rhs_type->kind;
+                bool bool_pair = !relational && lhs_type && rhs_type &&
+                                 lhs_type->kind == MIR_TYPE_BOOL &&
+                                 rhs_type->kind == MIR_TYPE_BOOL;
+                if (!integer_pair && !bool_pair) {
+                    free(defined);
+                    return direct_fail(diag, inst, "comparison operand type mismatch");
+                }
+                break;
+            }
+            case MIR_RET:
+                if (!lhs_type || lhs_type->kind != func->return_type->kind) {
+                    free(defined);
+                    return direct_fail(diag, inst, "return value type mismatch");
+                }
+                saw_return = true;
+                terminated = true;
+                break;
+            case MIR_CONDBR:
+                if (!lhs_type || lhs_type->kind != MIR_TYPE_BOOL) {
+                    free(defined);
+                    return direct_fail(diag, inst, "conditional branch condition is not bool");
+                }
+                break;
+            default:
+                break;
+        }
+
+        if (inst->result != MIR_VALUE_NONE) {
+            if (!result_type || inst->result >= max_id ||
+                func->value_types[inst->result] != result_type || defined[inst->result]) {
+                free(defined);
+                return direct_fail(diag, inst, "invalid or duplicate SSA definition");
+            }
+            defined[inst->result] = 1;
+        } else if (inst->opcode != MIR_NOP && inst->opcode != MIR_DEBUGLOC &&
+                   inst->opcode != MIR_RET && inst->opcode != MIR_RET_VOID &&
+                   inst->opcode != MIR_BR && inst->opcode != MIR_CONDBR) {
+            free(defined);
+            return direct_fail(diag, inst, "value-producing instruction has no result");
+        }
+        previous = inst;
+    }
+    if (inst_count != block->inst_count || block->last != previous ||
+        !mir_block_is_terminated(block)) {
+        free(defined);
+        return direct_fail(diag, block->last, "basic block terminator is missing or duplicated");
+    }
+    {
+        MirOpcode term = block->last ? block->last->opcode : MIR_NOP;
+        if (term != MIR_RET && term != MIR_RET_VOID &&
+            term != MIR_BR && term != MIR_CONDBR) {
+            free(defined);
+            return direct_fail(diag, block->last, "unsupported block terminator");
+        }
+    }
+    }
+    }
+    if (!saw_return) {
+        free(defined);
+        fprintf(diag, "MIR_CAPABILITY: direct x86-64 main has no return\n");
+        return false;
+    }
+    for (block = func->block_list; block; block = block->next_block) {
+        for (MirInst* inst = block->first; inst; inst = inst->next) {
+            MirValueId uses[2] = { MIR_VALUE_NONE, MIR_VALUE_NONE };
+            int nuses = 0;
+            switch (inst->opcode) {
+                case MIR_COPY: case MIR_NEG: case MIR_BNOT:
+                case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
+                case MIR_CONDBR: case MIR_RET:
+                    uses[0] = (inst->opcode == MIR_COPY) ? inst->as.transfer.source :
+                              (inst->opcode == MIR_CONDBR) ? inst->as.condbr.cond :
+                              (inst->opcode == MIR_RET) ? inst->as.ret.value :
+                              inst->as.unary.operand;
+                    nuses = 1;
+                    break;
+                case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+                case MIR_BAND: case MIR_BOR: case MIR_BXOR:
+                case MIR_SHL: case MIR_SHR: case MIR_USHR:
+                case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT:
+                case MIR_CMP_LE: case MIR_CMP_GT: case MIR_CMP_GE:
+                    uses[0] = inst->as.binary.lhs;
+                    uses[1] = inst->as.binary.rhs;
+                    nuses = 2;
+                    break;
+                case MIR_PHI:
+                    for (int e = 0; e < inst->as.phi.n_edges; e++) {
+                        MirValueId id = inst->as.phi.edges[e].value;
+                        if (id >= max_id || !defined[id]) {
+                            free(defined);
+                            return direct_fail(diag, inst, "phi incoming value is undefined");
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+            for (int i = 0; i < nuses; i++) {
+                if (uses[i] >= max_id || !defined[uses[i]]) {
+                    free(defined);
+                    return direct_fail(diag, inst, "invalid or undefined SSA operand");
+                }
+            }
+        }
+    }
+    free(defined);
+    return true;
 }
 
 static bool instruction_supported(MirFunction* func, MirInst* inst,
@@ -134,6 +630,9 @@ bool mir_backend_caps_validate(MirModule* module, MirCapabilityProfile profile,
                                FILE* diag) {
     if (!module) return false;
     if (!diag) diag = stderr;
+
+    if (profile == MIR_CAP_MIR_X86_64_DIRECT)
+        return mir_x86_64_direct_validate(module, diag);
 
     for (MirFunction* f = module->func_list; f; f = f->next_func) {
         for (MirBlock* bb = f->entry_block; bb; bb = bb->next_block) {

@@ -1,0 +1,43 @@
+#ifndef CASPRIX_MIR_X86_64_DIRECT_H
+#define CASPRIX_MIR_X86_64_DIRECT_H
+
+#include "compiler/ir/mir.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+/* Largest aligned frame this backend will emit. A single `sub rsp` must stay
+ * strictly below one 4 KiB guard page: Windows x64 requires a probe for a
+ * larger local allocation, and SysV without stack-clash protection has the
+ * same gap. 16-byte alignment does not make a larger frame safe.
+ * This cap is not a stack probe. */
+#define MIR_X86_64_DIRECT_FRAME_LIMIT 4080u
+
+/* Bytes reserved below the SSA slots when the function can call
+ * __casprix_arithmetic_failure. The region is the Windows x64 32-byte
+ * shadow space plus alignment slack. It is included in the prologue
+ * allocation and still has to fit under MIR_X86_64_DIRECT_FRAME_LIMIT.
+ * Functions without a checked operation do not reserve it. */
+#define MIR_X86_64_DIRECT_CALL_RESERVE 48u
+
+/* Narrow integers stay in the existing 8-byte SSA slots.
+ * Signed values are stored sign-extended to 64 bits.
+ * Unsigned values are stored zero-extended to 64 bits.
+ * Booleans are stored as 0 or 1.
+ * Arithmetic, bitwise, shift, division, remainder, and conversion
+ * results are normalized to that form before they are stored.
+ * Copies and phi assignments move the full 64-bit pattern. */
+
+bool mir_x86_64_direct_needs_failure_call(const MirFunction* func);
+
+/* Writes the 16-byte-aligned prologue size. Returns false when the
+ * allocation would pass the guard-page limit or the size overflows. */
+bool mir_x86_64_direct_compute_frame(size_t slot_bytes, bool reserve_call,
+                                     size_t* frame_out);
+
+/* Emit NASM syntax for the validated one-function scalar subset. */
+bool mir_x86_64_direct_emit(MirModule* module, const char* output_path,
+                            FILE* diag);
+
+#endif

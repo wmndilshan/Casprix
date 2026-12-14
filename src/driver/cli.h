@@ -21,6 +21,7 @@ typedef enum {
 typedef enum {
     NATIVE_CODEGEN_LEGACY_AST = 0,
     NATIVE_CODEGEN_MIR,
+    NATIVE_CODEGEN_MIR_DIRECT,
 } NativeCodegenKind;
 
 /* All compiler configuration knobs, populated by cli_parse_args(). */

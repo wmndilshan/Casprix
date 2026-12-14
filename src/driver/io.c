@@ -94,6 +94,8 @@ const char* driver_selected_output_name(void) {
         case OUTPUT_C:      return "C source";
         case OUTPUT_NATIVE:
         default:
+            if (g_config.native_codegen == NATIVE_CODEGEN_MIR_DIRECT)
+                return "native executable (direct MIR→x86-64→NASM)";
             return (g_config.native_codegen == NATIVE_CODEGEN_MIR &&
                     !g_config.allow_legacy_backend_fallback)
                    ? "native executable (MIR→C→host-cc)"

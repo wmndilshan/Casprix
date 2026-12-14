@@ -12,7 +12,8 @@ set(fixtures
     fixture_unsupported_i128_class_field.cpx
     fixture_unsupported_i128_array.cpx
     fixture_unsupported_i128_nested_pointer.cpx
-    fixture_unsupported_i128_import.cpx)
+    fixture_unsupported_i128_import.cpx
+    fixture_unsupported_i128_imported.cpx)
 foreach(fixture IN LISTS fixtures)
     set(source "${SOURCE_DIR}/tests/compiler/${fixture}")
     foreach(mode IN ITEMS check safe_check mir_check mir_dump execute emit_c native)

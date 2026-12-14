@@ -692,6 +692,14 @@ int mir_pass_simplify_cfg(MirFunction* func) {
             }
         }
     }
+    /* Constant-folded branches leave unreachable blocks in the list. Their
+     * stale dominators make the later intersection walk fail to terminate,
+     * so drop them before the next dominator rebuild. */
+    {
+        int before = func->block_count;
+        mir_remove_unreachable_blocks(func);
+        if (func->block_count != before) changes++;
+    }
     return changes;
 }
 

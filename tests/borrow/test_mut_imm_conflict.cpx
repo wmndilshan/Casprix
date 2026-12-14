@@ -1,0 +1,7 @@
+// NEGATIVE: mutable + immutable borrow conflict
+func main() -> i32 {
+    mut x: i32 = 1
+    let a = &mut x
+    let b = &x
+    return 0
+}

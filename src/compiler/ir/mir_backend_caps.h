@@ -25,6 +25,7 @@ typedef enum {
     MIR_CAP_EMIT_C,          /* C source; OBJ_ALLOC → calloc stub OK for syntax */
     MIR_CAP_MIR_C_NATIVE,    /* MIR→C→host-cc; scalar subset, no managed heap */
     MIR_CAP_MIR_X86_ASM,     /* experimental SIMD-oriented asm path */
+    MIR_CAP_MIR_X86_64_DIRECT, /* direct scalar MIR-to-x86-64 NASM */
     MIR_CAP_VM_BYTECODE,
     MIR_CAP_JIT_PACKAGE
 } MirCapabilityProfile;
@@ -63,6 +64,9 @@ static inline bool mir_cvm_opcode_supported(MirOpcode op) {
  * On failure, writes a diagnostic for the first unsupported opcode. */
 bool mir_backend_caps_validate(MirModule* module, MirCapabilityProfile profile,
                                FILE* diag);
+
+/* Strict structural and type validation for the initial direct x86-64 subset. */
+bool mir_x86_64_direct_validate(MirModule* module, FILE* diag);
 
 const char* mir_capability_profile_name(MirCapabilityProfile profile);
 
