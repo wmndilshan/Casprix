@@ -1,0 +1,6 @@
+// NEGATIVE: signed/unsigned implicit mismatch
+func main() -> i32 {
+    let u: u32 = 1
+    let s: i32 = u
+    return s
+}

@@ -1,0 +1,7 @@
+// NEGATIVE: two overlapping live mutable borrows of the same place (DEF-009)
+func main() -> i32 {
+    mut x: i32 = 1
+    let a = &mut x
+    let b = &mut x
+    return 0
+}

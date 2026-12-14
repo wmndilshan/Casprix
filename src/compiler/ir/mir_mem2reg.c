@@ -329,6 +329,9 @@ typedef struct {
 static bool is_promotable(MirFunction* func, MirInst* alloca_inst,
                            PromotableAlloca* info) {
     MirValueId ptr = alloca_inst->result;
+    info->def_blocks = NULL;
+    info->def_block_count = 0;
+    info->def_block_cap = 0;
     if (alloca_inst->as.alloca.count != 1) return false;  /* array alloca */
 
     MirType* type = alloca_inst->as.alloca.alloc_type;
@@ -366,11 +369,14 @@ static bool is_promotable(MirFunction* func, MirInst* alloca_inst,
                     }
                     if (!already) {
                         if (info->def_block_count >= info->def_block_cap) {
-                            info->def_block_cap = info->def_block_cap
-                                                  ? info->def_block_cap * 2 : 8;
-                            info->def_blocks = (MirBlock**)realloc(
+                            int new_cap = info->def_block_cap
+                                          ? info->def_block_cap * 2 : 8;
+                            MirBlock** grown = (MirBlock**)realloc(
                                 info->def_blocks,
-                                info->def_block_cap * sizeof(MirBlock*));
+                                (size_t)new_cap * sizeof(MirBlock*));
+                            if (!grown) return false;
+                            info->def_blocks = grown;
+                            info->def_block_cap = new_cap;
                         }
                         info->def_blocks[info->def_block_count++] = bb;
                     }
@@ -875,8 +881,12 @@ int mir_mem2reg(MirFunction* func, MirMem2RegStats* stats) {
             if (n_promotable >= MAX_ALLOCAS) break;
 
             PromotableAlloca info;
+            memset(&info, 0, sizeof(info));
             if (is_promotable(func, inst, &info)) {
                 promotable[n_promotable++] = info;
+            } else {
+                /* Rejected allocas may already own a def-block list. */
+                free(info.def_blocks);
             }
         }
     }

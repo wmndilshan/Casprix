@@ -78,6 +78,7 @@ void cli_print_usage(const char* program_name) {
     printf("  --mir                 Run the MIR middle-end before code generation\n");
     printf("  --native, --aot       MIR AOT via C backend + host C compiler\n");
     printf("                        (transitional; not direct MIR→asm)\n");
+    printf("  --mir-native-direct   Direct scalar MIR-to-x86-64 NASM backend\n");
     printf("  --legacy-backend      After MIR passes, emit via legacy AST asmgen\n");
     printf("  --vm                  Emit VM bytecode via MIR backend\n");
     printf("  --jit                 Emit a JIT package via MIR backend\n");
@@ -159,6 +160,12 @@ int cli_parse_args(int argc, char* argv[], const char** input_file) {
             g_config.output_kind    = OUTPUT_NATIVE;
             g_config.native_codegen = NATIVE_CODEGEN_MIR;
             g_config.use_mir        = true;
+        }
+        else if (strcmp(argv[i], "--mir-native-direct") == 0) {
+            g_config.output_kind    = OUTPUT_NATIVE;
+            g_config.native_codegen = NATIVE_CODEGEN_MIR_DIRECT;
+            g_config.use_mir        = true;
+            g_config.allow_legacy_backend_fallback = false;
         }
         else if (strcmp(argv[i], "--legacy-backend") == 0) {
             g_config.allow_legacy_backend_fallback = true;

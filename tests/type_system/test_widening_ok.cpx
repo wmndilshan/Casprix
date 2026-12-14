@@ -1,0 +1,6 @@
+// POSITIVE: safe i32 → i64 widening
+func main() -> i64 {
+    let x: i32 = 1
+    let y: i64 = x
+    return y
+}

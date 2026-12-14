@@ -1,0 +1,9 @@
+// POSITIVE: sequential mutable borrows in nested scopes (non-overlapping)
+func main() -> i32 {
+    mut x: i32 = 1
+    {
+        let a = &mut x
+    }
+    let b = &mut x
+    return 0
+}

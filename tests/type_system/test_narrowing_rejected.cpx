@@ -1,0 +1,6 @@
+// NEGATIVE: unsafe implicit i64 → i32 narrowing (DEF-007)
+func main() -> i32 {
+    let wide: i64 = 1
+    let narrow: i32 = wide
+    return narrow
+}

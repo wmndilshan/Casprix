@@ -42,6 +42,7 @@
 #include "compiler/ir/mir_pipeline.h"
 #include "compiler/ir/mir_backend.h"
 #include "compiler/ir/mir_backend_caps.h"
+#include "compiler/ir/mir_x86_64_direct.h"
 #include "util/tools.h"
 #include "util/process.h"
 #include "util/module.h"
@@ -99,6 +100,7 @@ static void compile_ctx_destroy(CompileCtx* ctx) {
 
 static bool uses_legacy_ast_codegen(void) {
     if (g_config.output_kind != OUTPUT_NATIVE) return false;
+    if (g_config.native_codegen == NATIVE_CODEGEN_MIR_DIRECT) return false;
     if (!g_config.use_mir)                     return true;
     if (g_config.native_codegen == NATIVE_CODEGEN_LEGACY_AST) return true;
     return g_config.allow_legacy_backend_fallback;
@@ -106,8 +108,9 @@ static bool uses_legacy_ast_codegen(void) {
 
 static bool uses_mir_codegen_backend(void) {
     if (g_config.output_kind != OUTPUT_NATIVE) return true;
-    return g_config.native_codegen == NATIVE_CODEGEN_MIR &&
-           !g_config.allow_legacy_backend_fallback;
+    return g_config.native_codegen == NATIVE_CODEGEN_MIR_DIRECT ||
+           (g_config.native_codegen == NATIVE_CODEGEN_MIR &&
+            !g_config.allow_legacy_backend_fallback);
 }
 
 static bool str_starts_with(const char* value, const char* prefix) {
@@ -651,6 +654,8 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
         bool mir_c_native = (g_config.output_kind == OUTPUT_NATIVE &&
                              g_config.native_codegen == NATIVE_CODEGEN_MIR &&
                              !g_config.allow_legacy_backend_fallback);
+        bool mir_x86_direct = (g_config.output_kind == OUTPUT_NATIVE &&
+                               g_config.native_codegen == NATIVE_CODEGEN_MIR_DIRECT);
 
         debug_phase_start("CODE GENERATION (MIR Backend)");
         if (!ctx.mir_module) {
@@ -661,6 +666,8 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
         /* Capability gate before emission — never silently omit ops. */
         if (mir_c_native)
             cap = MIR_CAP_MIR_C_NATIVE;
+        else if (mir_x86_direct)
+            cap = MIR_CAP_MIR_X86_64_DIRECT;
         else if (g_config.output_kind == OUTPUT_C)
             cap = MIR_CAP_EMIT_C;
         else if (g_config.output_kind == OUTPUT_VM)
@@ -806,6 +813,18 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
                 if (make_final_executable_path(exe_path, final_path, sizeof(final_path)))
                     printf("  Output: %s (via MIR→C→host-cc)\n", final_path);
             }
+            debug_phase_end("Code Generation (MIR Backend)");
+            result = 0; goto done;
+        }
+
+        if (mir_x86_direct) {
+            printf("  Generating %s...\n", driver_selected_output_name());
+            if (!mir_x86_64_direct_emit(ctx.mir_module, emit_path, stderr)) {
+                printf("\n  [ERROR] Direct MIR x86-64 assembly emission failed.\n");
+                result = 74; goto done;
+            }
+            printf("  Output: %s\n", emit_path);
+            /* main.c now runs the common NASM and transactional linker path. */
             debug_phase_end("Code Generation (MIR Backend)");
             result = 0; goto done;
         }

@@ -1,0 +1,545 @@
+#include "compiler/ir/mir_x86_64_direct.h"
+#include "compiler/ir/mir_backend_caps.h"
+#include "compiler/ir/integer_semantics.h"
+
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#define DIRECT_ARG0 "rcx"
+#define DIRECT_ARG0_ZERO "xor ecx, ecx"
+#else
+#define DIRECT_ARG0 "rdi"
+#define DIRECT_ARG0_ZERO "xor edi, edi"
+#endif
+
+typedef struct DirectEmit {
+    FILE* out;
+    unsigned seq;
+    bool fail_div0;
+    bool fail_mod0;
+    bool fail_overflow;
+    bool fail_shift;
+} DirectEmit;
+
+bool mir_x86_64_direct_needs_failure_call(const MirFunction* func) {
+    if (!func) return false;
+    for (const MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+        for (const MirInst* inst = bb->first; inst; inst = inst->next) {
+            if (inst->opcode == MIR_DIV || inst->opcode == MIR_MOD ||
+                inst->opcode == MIR_SHL || inst->opcode == MIR_SHR ||
+                inst->opcode == MIR_USHR)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool mir_x86_64_direct_compute_frame(size_t slot_bytes, bool reserve_call,
+                                     size_t* frame_out) {
+    size_t need = slot_bytes;
+    size_t aligned;
+    if (frame_out) *frame_out = 0;
+    if (reserve_call) {
+        if (need > SIZE_MAX - (size_t)MIR_X86_64_DIRECT_CALL_RESERVE) {
+            if (frame_out) *frame_out = SIZE_MAX;
+            return false;
+        }
+        need += (size_t)MIR_X86_64_DIRECT_CALL_RESERVE;
+    }
+    if (need > SIZE_MAX - 15u) {
+        if (frame_out) *frame_out = SIZE_MAX;
+        return false;
+    }
+    aligned = (need + 15u) & ~(size_t)15u;
+    if (frame_out) *frame_out = aligned;
+    return slot_bytes <= (size_t)MIR_X86_64_DIRECT_FRAME_LIMIT &&
+           aligned <= (size_t)MIR_X86_64_DIRECT_FRAME_LIMIT;
+}
+
+static bool emit_load(FILE* out, const char* reg, MirValueId value) {
+    return fprintf(out, "    mov %s, qword [rbp - %" PRIu64 "]\n",
+                   reg, (uint64_t)value * 8u) >= 0;
+}
+
+static bool emit_store_id(FILE* out, MirValueId value) {
+    return fprintf(out, "    mov qword [rbp - %" PRIu64 "], rax\n",
+                   (uint64_t)value * 8u) >= 0;
+}
+
+static unsigned integer_width(MirType* type) {
+    if (!type) return 0;
+    switch (type->kind) {
+        case MIR_TYPE_I8: case MIR_TYPE_U8: return 8;
+        case MIR_TYPE_I16: case MIR_TYPE_U16: return 16;
+        case MIR_TYPE_I32: case MIR_TYPE_U32: return 32;
+        case MIR_TYPE_I64: case MIR_TYPE_U64: return 64;
+        default: return 0;
+    }
+}
+
+/* Force rax into the canonical slot form for this result type. */
+static bool emit_normalize_rax(FILE* out, MirType* type) {
+    if (!type) return false;
+    switch (type->kind) {
+        case MIR_TYPE_I8:  return fprintf(out, "    movsx rax, al\n") >= 0;
+        case MIR_TYPE_I16: return fprintf(out, "    movsx rax, ax\n") >= 0;
+        case MIR_TYPE_I32: return fprintf(out, "    movsxd rax, eax\n") >= 0;
+        case MIR_TYPE_U8:  return fprintf(out, "    movzx rax, al\n") >= 0;
+        case MIR_TYPE_U16: return fprintf(out, "    movzx rax, ax\n") >= 0;
+        case MIR_TYPE_U32: return fprintf(out, "    mov eax, eax\n") >= 0;
+        case MIR_TYPE_I64:
+        case MIR_TYPE_U64:
+        case MIR_TYPE_BOOL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool emit_extend_from_width(FILE* out, unsigned width, bool sign) {
+    if (sign) {
+        switch (width) {
+            case 8:  return fprintf(out, "    movsx rax, al\n") >= 0;
+            case 16: return fprintf(out, "    movsx rax, ax\n") >= 0;
+            case 32: return fprintf(out, "    movsxd rax, eax\n") >= 0;
+            case 64: return true;
+            default: return false;
+        }
+    }
+    switch (width) {
+        case 8:  return fprintf(out, "    movzx rax, al\n") >= 0;
+        case 16: return fprintf(out, "    movzx rax, ax\n") >= 0;
+        case 32: return fprintf(out, "    mov eax, eax\n") >= 0;
+        case 64: return true;
+        default: return false;
+    }
+}
+
+static const char* compare_mnemonic(MirOpcode op, bool unsig) {
+    switch (op) {
+        case MIR_CMP_EQ: return "sete";
+        case MIR_CMP_NE: return "setne";
+        case MIR_CMP_LT: return unsig ? "setb" : "setl";
+        case MIR_CMP_LE: return unsig ? "setbe" : "setle";
+        case MIR_CMP_GT: return unsig ? "seta" : "setg";
+        case MIR_CMP_GE: return unsig ? "setae" : "setge";
+        default: return NULL;
+    }
+}
+
+static int count_phis(MirBlock* block) {
+    int n = 0;
+    for (MirInst* inst = block->first; inst && inst->opcode == MIR_PHI; inst = inst->next)
+        n++;
+    return n;
+}
+
+static bool block_label(char* buf, size_t n, MirFunction* func, MirBlock* block) {
+    if (block == func->entry_block)
+        return snprintf(buf, n, "main") > 0;
+    return snprintf(buf, n, "Lmain_bb_%u", block->id) > 0;
+}
+
+static bool edge_label(char* buf, size_t n, MirBlock* pred, MirBlock* succ) {
+    if (count_phis(succ) == 0)
+        return snprintf(buf, n, "Lmain_bb_%u", succ->id) > 0;
+    return snprintf(buf, n, "Lmain_e_%u_%u", pred->id, succ->id) > 0;
+}
+
+static bool emit_parallel_phi_copies(FILE* out, MirFunction* func,
+                                     MirBlock* pred, MirBlock* succ,
+                                     uint32_t temp_base) {
+    int slot = 0;
+    (void)func;
+    for (MirInst* phi = succ->first; phi && phi->opcode == MIR_PHI; phi = phi->next) {
+        MirValueId src = MIR_VALUE_NONE;
+        for (int i = 0; i < phi->as.phi.n_edges; i++) {
+            if (phi->as.phi.edges[i].block == pred) {
+                src = phi->as.phi.edges[i].value;
+                break;
+            }
+        }
+        if (src == MIR_VALUE_NONE) return false;
+        if (src == phi->result) continue;
+        if (!emit_load(out, "rax", src)) return false;
+        if (!emit_store_id(out, temp_base + (uint32_t)slot)) return false;
+        slot++;
+    }
+    slot = 0;
+    for (MirInst* phi = succ->first; phi && phi->opcode == MIR_PHI; phi = phi->next) {
+        MirValueId src = MIR_VALUE_NONE;
+        for (int i = 0; i < phi->as.phi.n_edges; i++) {
+            if (phi->as.phi.edges[i].block == pred) {
+                src = phi->as.phi.edges[i].value;
+                break;
+            }
+        }
+        if (src == phi->result) continue;
+        if (!emit_load(out, "rax", temp_base + (uint32_t)slot)) return false;
+        if (!emit_store_id(out, phi->result)) return false;
+        slot++;
+    }
+    return true;
+}
+
+static bool emit_edge_body(FILE* out, MirFunction* func, MirBlock* pred,
+                           MirBlock* succ, uint32_t temp_base) {
+    char label[64];
+    char dest[64];
+    if (count_phis(succ) == 0) return true;
+    if (!edge_label(label, sizeof(label), pred, succ)) return false;
+    if (!block_label(dest, sizeof(dest), func, succ)) return false;
+    if (fprintf(out, "%s:\n", label) < 0) return false;
+    if (!emit_parallel_phi_copies(out, func, pred, succ, temp_base)) return false;
+    return fprintf(out, "    jmp %s\n", dest) >= 0;
+}
+
+static bool emit_jump_to_edge(FILE* out, MirFunction* func, MirBlock* pred, MirBlock* succ) {
+    char label[64];
+    if (count_phis(succ) == 0) {
+        if (!block_label(label, sizeof(label), func, succ)) return false;
+    } else if (!edge_label(label, sizeof(label), pred, succ)) {
+        return false;
+    }
+    return fprintf(out, "    jmp %s\n", label) >= 0;
+}
+
+static bool emit_fail(DirectEmit* em, const char* label) {
+    if (strcmp(label, "__casprix_fail_divzero") == 0) em->fail_div0 = true;
+    else if (strcmp(label, "__casprix_fail_modzero") == 0) em->fail_mod0 = true;
+    else if (strcmp(label, "__casprix_fail_divoverflow") == 0) em->fail_overflow = true;
+    else em->fail_shift = true;
+    return fprintf(em->out, "    jmp %s\n", label) >= 0;
+}
+
+static bool emit_store_normalized(DirectEmit* em, MirValueId result, MirType* type) {
+    return emit_normalize_rax(em->out, type) && emit_store_id(em->out, result);
+}
+
+static bool emit_divmod(DirectEmit* em, MirInst* inst) {
+    MirType* type = inst->type;
+    unsigned width = integer_width(type);
+    bool is_signed = type && !mir_type_is_unsigned(type);
+    bool is_rem = inst->opcode == MIR_MOD;
+    unsigned id = em->seq++;
+    const char* zero_label = is_rem ? "__casprix_fail_modzero" : "__casprix_fail_divzero";
+    if (!width) return false;
+    if (!emit_load(em->out, "r10", inst->as.binary.lhs)) return false;
+    if (!emit_load(em->out, "r11", inst->as.binary.rhs)) return false;
+    if (fprintf(em->out, "    test r11, r11\n    jnz .Ldivnz_%u\n", id) < 0) return false;
+    if (!emit_fail(em, zero_label)) return false;
+    if (fprintf(em->out, ".Ldivnz_%u:\n", id) < 0) return false;
+    if (is_signed) {
+        uint64_t min_bit = width == 64 ? (UINT64_C(1) << 63) : (UINT64_C(1) << (width - 1));
+        uint64_t min_bits = cpx_int_sign_extend(min_bit, width);
+        if (fprintf(em->out,
+                    "    mov rax, 0x%016" PRIx64 "\n"
+                    "    cmp r10, rax\n"
+                    "    jne .Ldivok_%u\n"
+                    "    cmp r11, -1\n"
+                    "    jne .Ldivok_%u\n",
+                    min_bits, id, id) < 0) return false;
+        if (!emit_fail(em, "__casprix_fail_divoverflow")) return false;
+        if (fprintf(em->out, ".Ldivok_%u:\n", id) < 0) return false;
+    }
+    if (fprintf(em->out, "    mov rax, r10\n") < 0) return false;
+    if (is_signed) {
+        if (fprintf(em->out, "    cqo\n    idiv r11\n") < 0) return false;
+    } else if (fprintf(em->out, "    xor edx, edx\n    div r11\n") < 0) {
+        return false;
+    }
+    if (is_rem && fprintf(em->out, "    mov rax, rdx\n") < 0) return false;
+    return emit_store_normalized(em, inst->result, type);
+}
+
+static bool emit_shift(DirectEmit* em, MirFunction* func, MirInst* inst) {
+    MirType* type = inst->type;
+    MirType* count_type = mir_function_value_type(func, inst->as.binary.rhs);
+    unsigned width = integer_width(type);
+    bool count_signed = count_type && integer_width(count_type) &&
+                        !mir_type_is_unsigned(count_type);
+    unsigned id = em->seq++;
+    const char* mnemonic = "shl";
+    if (!width) return false;
+    if (inst->opcode == MIR_SHR) mnemonic = "sar";
+    else if (inst->opcode == MIR_USHR) mnemonic = "shr";
+    if (!emit_load(em->out, "r10", inst->as.binary.lhs)) return false;
+    if (!emit_load(em->out, "r11", inst->as.binary.rhs)) return false;
+    if (count_signed) {
+        if (fprintf(em->out, "    test r11, r11\n    jns .Lshnn_%u\n", id) < 0) return false;
+        if (!emit_fail(em, "__casprix_fail_shift")) return false;
+        if (fprintf(em->out, ".Lshnn_%u:\n", id) < 0) return false;
+    }
+    if (fprintf(em->out, "    cmp r11, %u\n    jb .Lshok_%u\n", width, id) < 0) return false;
+    if (!emit_fail(em, "__casprix_fail_shift")) return false;
+    if (fprintf(em->out,
+                ".Lshok_%u:\n"
+                "    mov rcx, r11\n"
+                "    mov rax, r10\n"
+                "    %s rax, cl\n",
+                id, mnemonic) < 0) return false;
+    return emit_store_normalized(em, inst->result, type);
+}
+
+static bool emit_convert(DirectEmit* em, MirFunction* func, MirInst* inst) {
+    MirType* src = mir_function_value_type(func, inst->as.unary.operand);
+    unsigned src_width = integer_width(src);
+    if (!src_width || !inst->type) return false;
+    if (!emit_load(em->out, "rax", inst->as.unary.operand)) return false;
+    if (inst->opcode == MIR_ZEXT) {
+        if (!emit_extend_from_width(em->out, src_width, false)) return false;
+    } else if (inst->opcode == MIR_SEXT) {
+        if (!emit_extend_from_width(em->out, src_width, true)) return false;
+    }
+    return emit_store_normalized(em, inst->result, inst->type);
+}
+
+static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
+    const char* mnemonic;
+    MirType* lhs_type;
+
+    switch (inst->opcode) {
+        case MIR_NOP:
+        case MIR_DEBUGLOC:
+        case MIR_PHI:
+            return true;
+        case MIR_CONST_INT: {
+            unsigned width = integer_width(inst->type);
+            uint64_t bits;
+            if (!width) return false;
+            bits = cpx_int_normalize(cpx_int_i64_to_bits(inst->as.imm_i64), width,
+                                     !mir_type_is_unsigned(inst->type));
+            if (fprintf(em->out, "    mov rax, 0x%016" PRIx64 "\n", bits) < 0) return false;
+            return emit_store_id(em->out, inst->result);
+        }
+        case MIR_CONST_BOOL:
+            if (fprintf(em->out, "    mov eax, %u\n", inst->as.imm_bool ? 1u : 0u) < 0)
+                return false;
+            return emit_store_id(em->out, inst->result);
+        case MIR_COPY:
+            return emit_load(em->out, "rax", inst->as.transfer.source) &&
+                   emit_store_id(em->out, inst->result);
+        case MIR_ADD: case MIR_SUB: case MIR_MUL:
+        case MIR_BAND: case MIR_BOR: case MIR_BXOR:
+            if (!emit_load(em->out, "rax", inst->as.binary.lhs)) return false;
+            switch (inst->opcode) {
+                case MIR_ADD: mnemonic = "add"; break;
+                case MIR_SUB: mnemonic = "sub"; break;
+                case MIR_MUL: mnemonic = "imul"; break;
+                case MIR_BAND: mnemonic = "and"; break;
+                case MIR_BOR: mnemonic = "or"; break;
+                default: mnemonic = "xor"; break;
+            }
+            if (fprintf(em->out, "    %s rax, qword [rbp - %" PRIu64 "]\n",
+                        mnemonic, (uint64_t)inst->as.binary.rhs * 8u) < 0)
+                return false;
+            return emit_store_normalized(em, inst->result, inst->type);
+        case MIR_NEG: case MIR_BNOT:
+            if (!emit_load(em->out, "rax", inst->as.unary.operand)) return false;
+            if (fprintf(em->out, "    %s rax\n", inst->opcode == MIR_NEG ? "neg" : "not") < 0)
+                return false;
+            return emit_store_normalized(em, inst->result, inst->type);
+        case MIR_DIV: case MIR_MOD:
+            return emit_divmod(em, inst);
+        case MIR_SHL: case MIR_SHR: case MIR_USHR:
+            return emit_shift(em, func, inst);
+        case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
+            return emit_convert(em, func, inst);
+        case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT:
+        case MIR_CMP_LE: case MIR_CMP_GT: case MIR_CMP_GE:
+            if (!emit_load(em->out, "rax", inst->as.binary.lhs)) return false;
+            if (fprintf(em->out, "    cmp rax, qword [rbp - %" PRIu64 "]\n",
+                        (uint64_t)inst->as.binary.rhs * 8u) < 0)
+                return false;
+            lhs_type = mir_function_value_type(func, inst->as.binary.lhs);
+            mnemonic = compare_mnemonic(inst->opcode,
+                                        lhs_type && mir_type_is_unsigned(lhs_type));
+            if (!mnemonic || fprintf(em->out, "    %s al\n    movzx eax, al\n", mnemonic) < 0)
+                return false;
+            return emit_store_id(em->out, inst->result);
+        case MIR_RET:
+            if (!emit_load(em->out, "rax", inst->as.ret.value)) return false;
+            if (inst->as.ret.value &&
+                mir_function_value_type(func, inst->as.ret.value) &&
+                mir_function_value_type(func, inst->as.ret.value)->kind == MIR_TYPE_BOOL) {
+                if (fprintf(em->out, "    movzx eax, byte [rbp - %" PRIu64 "]\n",
+                            (uint64_t)inst->as.ret.value * 8u) < 0) return false;
+            }
+            return fprintf(em->out, "    mov rsp, rbp\n    pop rbp\n    ret\n") >= 0;
+        case MIR_RET_VOID:
+            return fprintf(em->out, "    xor eax, eax\n    mov rsp, rbp\n"
+                                    "    pop rbp\n    ret\n") >= 0;
+        default:
+            return false;
+    }
+}
+
+static bool emit_terminator(DirectEmit* em, MirFunction* func, MirBlock* block, MirInst* inst,
+                            uint32_t temp_base) {
+    if (inst->opcode == MIR_BR) {
+        if (!emit_jump_to_edge(em->out, func, block, inst->as.br.target)) return false;
+        return emit_edge_body(em->out, func, block, inst->as.br.target, temp_base);
+    }
+    if (inst->opcode == MIR_CONDBR) {
+        char true_label[64];
+        char false_label[64];
+        MirBlock* t = inst->as.condbr.true_bb;
+        MirBlock* f = inst->as.condbr.false_bb;
+        if (!emit_load(em->out, "rax", inst->as.condbr.cond)) return false;
+        if (count_phis(t) == 0) {
+            if (!block_label(true_label, sizeof(true_label), func, t)) return false;
+        } else if (!edge_label(true_label, sizeof(true_label), block, t)) {
+            return false;
+        }
+        if (count_phis(f) == 0) {
+            if (!block_label(false_label, sizeof(false_label), func, f)) return false;
+        } else if (!edge_label(false_label, sizeof(false_label), block, f)) {
+            return false;
+        }
+        if (fprintf(em->out, "    test rax, rax\n    jnz %s\n    jmp %s\n",
+                    true_label, false_label) < 0) return false;
+        if (!emit_edge_body(em->out, func, block, t, temp_base)) return false;
+        return emit_edge_body(em->out, func, block, f, temp_base);
+    }
+    return emit_instruction(em, func, inst);
+}
+
+static bool emit_fail_stub(FILE* out, const char* label, const char* symbol) {
+    return fprintf(out,
+                   "%s:\n"
+                   "    lea %s, [rel %s]\n"
+                   "    call __casprix_arithmetic_failure\n"
+                   "    ud2\n",
+                   label, DIRECT_ARG0, symbol) >= 0;
+}
+
+static bool emit_failure_runtime(FILE* out, const DirectEmit* em) {
+    if (!em->fail_div0 && !em->fail_mod0 && !em->fail_overflow && !em->fail_shift)
+        return true;
+    if (fprintf(out, "\nsection .data\n") < 0) return false;
+    if (em->fail_div0 &&
+        fprintf(out, "__casprix_err_divzero db \"Casprix arithmetic failure: division by zero\", 0\n") < 0)
+        return false;
+    if (em->fail_mod0 &&
+        fprintf(out, "__casprix_err_modzero db \"Casprix arithmetic failure: remainder by zero\", 0\n") < 0)
+        return false;
+    if (em->fail_overflow &&
+        fprintf(out, "__casprix_err_divoverflow db \"Casprix arithmetic failure: signed division overflow\", 0\n") < 0)
+        return false;
+    if (em->fail_shift &&
+        fprintf(out, "__casprix_err_shift db \"Casprix arithmetic failure: invalid shift count\", 0\n") < 0)
+        return false;
+    if (fprintf(out,
+                "\nsection .text\n"
+                "extern puts\nextern fflush\nextern abort\n") < 0) return false;
+    if (em->fail_div0 && !emit_fail_stub(out, "__casprix_fail_divzero", "__casprix_err_divzero"))
+        return false;
+    if (em->fail_mod0 && !emit_fail_stub(out, "__casprix_fail_modzero", "__casprix_err_modzero"))
+        return false;
+    if (em->fail_overflow &&
+        !emit_fail_stub(out, "__casprix_fail_divoverflow", "__casprix_err_divoverflow"))
+        return false;
+    if (em->fail_shift && !emit_fail_stub(out, "__casprix_fail_shift", "__casprix_err_shift"))
+        return false;
+    if (fprintf(out,
+                "__casprix_arithmetic_failure:\n"
+                "    push rbp\n"
+                "    mov rbp, rsp\n") < 0) return false;
+#if defined(_WIN32)
+    if (fprintf(out, "    sub rsp, 32\n") < 0) return false;
+#endif
+    return fprintf(out,
+                   "    call puts\n"
+                   "    %s\n"
+                   "    call fflush\n"
+                   "    call abort\n"
+                   "    ud2\n",
+                   DIRECT_ARG0_ZERO) >= 0;
+}
+
+bool mir_x86_64_direct_emit(MirModule* module, const char* output_path,
+                            FILE* diag) {
+    FILE* out;
+    MirFunction* func;
+    DirectEmit em;
+    size_t raw_frame, frame_size = 0;
+    int max_phis = 0;
+    uint32_t temp_base;
+    bool ok = true;
+    bool reserve_call;
+
+    if (!diag) diag = stderr;
+    if (!module || !output_path ||
+        !mir_x86_64_direct_validate(module, diag)) return false;
+    func = module->func_list;
+    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+        int n = count_phis(bb);
+        if (n > max_phis) max_phis = n;
+    }
+    temp_base = func->next_value_id;
+    if (temp_base > UINT32_MAX - (uint32_t)max_phis) {
+        fprintf(diag, "MIR_X86_64_DIRECT: temporary slot ids overflow\n");
+        return false;
+    }
+    if ((size_t)max_phis > (SIZE_MAX / 8u) ||
+        (size_t)temp_base > (SIZE_MAX / 8u) - (size_t)max_phis) {
+        fprintf(diag, "MIR_X86_64_DIRECT: frame size arithmetic overflow\n");
+        return false;
+    }
+    raw_frame = ((size_t)temp_base + (size_t)max_phis) * 8u;
+    reserve_call = mir_x86_64_direct_needs_failure_call(func);
+    if (!mir_x86_64_direct_compute_frame(raw_frame, reserve_call, &frame_size)) {
+        fprintf(diag,
+                "MIR_X86_64_DIRECT: frame exceeds %u bytes without stack probing\n",
+                MIR_X86_64_DIRECT_FRAME_LIMIT);
+        return false;
+    }
+
+    out = fopen(output_path, "wb");
+    if (!out) {
+        fprintf(diag, "MIR_X86_64_DIRECT: cannot open output '%s'\n", output_path);
+        return false;
+    }
+    memset(&em, 0, sizeof(em));
+    em.out = out;
+
+    ok = fprintf(out,
+                 "; direct MIR x86-64 (stack SSA, edge phi copies)\n"
+                 "; narrow signed slots are sign-extended; unsigned slots are zero-extended\n"
+                 "bits 64\nsection .text\nglobal main\n\n") >= 0;
+    for (MirBlock* bb = func->block_list; ok && bb; bb = bb->next_block) {
+        char label[64];
+        if (!block_label(label, sizeof(label), func, bb)) { ok = false; break; }
+        if (bb == func->entry_block) {
+            ok = fprintf(out, "%s:\n    push rbp\n    mov rbp, rsp\n", label) >= 0;
+            if (ok && frame_size)
+                ok = fprintf(out, "    sub rsp, %" PRIu64 "\n", (uint64_t)frame_size) >= 0;
+        } else {
+            ok = fprintf(out, "%s:\n", label) >= 0;
+        }
+        for (MirInst* inst = bb->first; ok && inst; inst = inst->next) {
+            if (inst->opcode == MIR_BR || inst->opcode == MIR_CONDBR ||
+                inst->opcode == MIR_RET || inst->opcode == MIR_RET_VOID) {
+                ok = emit_terminator(&em, func, bb, inst, temp_base);
+                break;
+            }
+            ok = emit_instruction(&em, func, inst);
+        }
+    }
+    if (ok) ok = emit_failure_runtime(out, &em);
+#if !defined(_WIN32)
+    if (ok) ok = fprintf(out, "\nsection .note.GNU-stack noalloc noexec nowrite progbits\n") >= 0;
+#endif
+    if (ok) ok = fprintf(out, "\n") >= 0;
+    if (fflush(out) != 0 || ferror(out)) ok = false;
+    if (fclose(out) != 0) ok = false;
+    if (!ok) {
+        fprintf(diag, "MIR_X86_64_DIRECT: failed while writing '%s'\n", output_path);
+        remove(output_path);
+    }
+    return ok;
+}
