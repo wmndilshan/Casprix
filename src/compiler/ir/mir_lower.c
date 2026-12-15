@@ -16,6 +16,7 @@
  */
 
 #include "mir_lower.h"
+#include "compiler/sema/type_compat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -712,6 +713,28 @@ static MirValueId lower_closure_value_call(MirLowerCtx* ctx, Expr* expr, Symbol*
     return mir_build_call_indirect(&ctx->builder, fn_ptr, args, total_args, ret_type);
 }
 
+/* Same-signedness integer widening is an implicit language conversion.
+ * Canonical MIR has to carry it. Narrowing and signedness changes are
+ * left unchanged so the direct backend still rejects them. */
+static MirValueId widen_integer_arg(MirLowerCtx* ctx, MirValueId value,
+                                    DataType from, DataType to) {
+    int from_rank;
+    int to_rank;
+    if (value == MIR_VALUE_NONE || from == to)
+        return value;
+    if (type_conversion_kind(from, to) != TYPE_CONV_IMPLICIT)
+        return value;
+    from_rank = type_int_rank(from);
+    to_rank = type_int_rank(to);
+    if (from_rank < 0 || to_rank <= from_rank)
+        return value;
+    if (type_is_unsigned(from))
+        return mir_build_zext(&ctx->builder, value, lower_type(ctx, to));
+    if (type_is_signed(from) || from == TYPE_CHAR)
+        return mir_build_sext(&ctx->builder, value, lower_type(ctx, to));
+    return value;
+}
+
 static MirValueId lower_call(MirLowerCtx* ctx, Expr* expr) {
     CallExpr* call = &expr->as.call;
     Symbol* direct_symbol = NULL;
@@ -779,6 +802,16 @@ static MirValueId lower_call(MirLowerCtx* ctx, Expr* expr) {
     if (call->name && ctx->symtable) {
         direct_symbol = lookup_symbol(ctx->symtable, call->name);
         if (direct_symbol && direct_symbol->kind == SYMBOL_FUNCTION) {
+            if (args && direct_symbol->param_types && direct_symbol->param_count > 0) {
+                int n = call->arg_count < direct_symbol->param_count
+                    ? call->arg_count : direct_symbol->param_count;
+                for (int i = 0; i < n; i++) {
+                    DataType from = call->arguments[i]
+                        ? call->arguments[i]->data_type : TYPE_ERROR;
+                    args[i] = widen_integer_arg(ctx, args[i], from,
+                                                direct_symbol->param_types[i]);
+                }
+            }
             return mir_build_call(&ctx->builder, call->name, args, call->arg_count, ret_type);
         }
     }
