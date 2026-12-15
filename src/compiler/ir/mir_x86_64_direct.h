@@ -36,7 +36,31 @@ bool mir_x86_64_direct_needs_failure_call(const MirFunction* func);
 bool mir_x86_64_direct_compute_frame(size_t slot_bytes, bool reserve_call,
                                      size_t* frame_out);
 
-/* Emit NASM syntax for the validated one-function scalar subset. */
+/* Host integer ABI used by this build. Register arguments are ordinary
+ * integer or boolean scalars. Stack arguments follow shadow_bytes.
+ * incoming_stack_bias is the rbp offset of the first stack argument
+ * after the callee has executed push rbp; mov rbp, rsp. */
+typedef struct MirX86_64DirectAbi {
+    const char* name;
+    int reg_arg_count;
+    const char* arg_reg[6];
+    int shadow_bytes;
+    int incoming_stack_bias;
+} MirX86_64DirectAbi;
+
+const MirX86_64DirectAbi* mir_x86_64_direct_host_abi(void);
+
+/* 16-byte-aligned outgoing call area for this function, or 0 when it
+ * makes no calls. Checked arithmetic keeps the historical 48-byte
+ * reserve when that is larger than the ABI area. SIZE_MAX means the
+ * size cannot be represented. */
+size_t mir_x86_64_direct_outgoing_bytes(const MirFunction* func);
+
+bool mir_x86_64_direct_compute_frame_with_outgoing(size_t slot_bytes,
+                                                   size_t outgoing,
+                                                   size_t* frame_out);
+
+/* Emit NASM syntax for the supported scalar module. */
 bool mir_x86_64_direct_emit(MirModule* module, const char* output_path,
                             FILE* diag);
 

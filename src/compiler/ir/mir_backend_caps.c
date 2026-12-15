@@ -22,8 +22,8 @@ static bool direct_frame_exceeds_guard_page(MirFunction* func, size_t* aligned_o
         return true;
     }
     raw = ((size_t)func->next_value_id + (size_t)max_phis) * 8u;
-    if (!mir_x86_64_direct_compute_frame(
-            raw, mir_x86_64_direct_needs_failure_call(func), &aligned)) {
+    if (!mir_x86_64_direct_compute_frame_with_outgoing(
+            raw, mir_x86_64_direct_outgoing_bytes(func), &aligned)) {
         if (aligned_out) *aligned_out = aligned ? aligned : SIZE_MAX;
         return true;
     }
@@ -116,6 +116,7 @@ static bool opcode_supported_mir_x86_64_direct(MirOpcode op) {
         case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT: case MIR_CMP_LE:
         case MIR_CMP_GT: case MIR_CMP_GE:
         case MIR_BR: case MIR_CONDBR: case MIR_PHI:
+        case MIR_CALL:
         case MIR_RET: case MIR_RET_VOID:
             return true;
         default:
@@ -176,35 +177,102 @@ static bool direct_fail(FILE* diag, MirInst* inst, const char* reason) {
     return false;
 }
 
-bool mir_x86_64_direct_validate(MirModule* module, FILE* diag) {
-    MirFunction* func;
-    MirBlock* block;
-    unsigned char* defined;
-    uint32_t max_id;
-    int func_count = 0;
-    int inst_count = 0;
-    bool saw_return = false;
-    MirInst* previous = NULL;
+static bool direct_symbol_ok(const char* name) {
+    if (!name || name[0] == '\0') return false;
+    if (strncmp(name, "__casprix", 9) == 0) return false;
+    if (!((name[0] >= 'A' && name[0] <= 'Z') ||
+          (name[0] >= 'a' && name[0] <= 'z') || name[0] == '_'))
+        return false;
+    for (const char* p = name + 1; *p; p++) {
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+              (*p >= '0' && *p <= '9') || *p == '_'))
+            return false;
+    }
+    return true;
+}
 
+static bool direct_scalar_type(MirType* type) {
+    return type && (type->kind == MIR_TYPE_BOOL || direct_type_is_integer(type));
+}
+
+static bool direct_validate_defined(MirFunction* func, FILE* diag);
+
+bool mir_x86_64_direct_validate(MirModule* module, FILE* diag) {
+    int defined_main = 0;
+    int seen = 0;
     if (!diag) diag = stderr;
     if (!module) {
         fprintf(diag, "MIR_CAPABILITY: direct x86-64 backend received a null module\n");
-        return false;
-    }
-    func = module->func_list;
-    for (MirFunction* f = func; f; f = f->next_func) func_count++;
-    if (module->func_count != 1 || func_count != 1 || !func ||
-        !func->name || strcmp(func->name, "main") != 0 || func->is_extern ||
-        func->is_async || func->param_count != 0) {
-        fprintf(diag,
-                "MIR_CAPABILITY: direct x86-64 backend requires exactly one defined, "
-                "parameterless main function\n");
         return false;
     }
     if (module->global_count != 0) {
         fprintf(diag, "MIR_CAPABILITY: direct x86-64 backend does not support globals\n");
         return false;
     }
+    for (MirFunction* f = module->func_list; f; f = f->next_func) seen++;
+    if (seen != module->func_count || seen < 1) {
+        fprintf(diag, "MIR_CAPABILITY: direct x86-64 backend requires a defined main function\n");
+        return false;
+    }
+    for (MirFunction* f = module->func_list; f; f = f->next_func) {
+        if (!direct_symbol_ok(f->name)) {
+            fprintf(diag, "MIR_CAPABILITY: direct x86-64 function symbol is not usable\n");
+            return false;
+        }
+        for (MirFunction* other = f->next_func; other; other = other->next_func) {
+            if (other->name && strcmp(other->name, f->name) == 0) {
+                fprintf(diag, "MIR_CAPABILITY: direct x86-64 duplicate function symbol\n");
+                return false;
+            }
+        }
+        if (!f->return_type ||
+            !(f->return_type->kind == MIR_TYPE_VOID || direct_scalar_type(f->return_type))) {
+            fprintf(diag, "MIR_CAPABILITY: direct x86-64 function '%s' return type is not a supported scalar\n",
+                    f->name);
+            return false;
+        }
+        if (f->param_count < 0 || (f->param_count > 0 && !f->params)) {
+            fprintf(diag, "MIR_CAPABILITY: direct x86-64 function '%s' has a malformed parameter list\n",
+                    f->name);
+            return false;
+        }
+        for (int i = 0; i < f->param_count; i++) {
+            if (!direct_scalar_type(f->params[i].type)) {
+                fprintf(diag, "MIR_CAPABILITY: direct x86-64 function '%s' parameter is not a supported scalar\n",
+                        f->name);
+                return false;
+            }
+        }
+        if (f->is_extern) {
+            if (f->is_async || f->block_count != 0 || f->entry_block) {
+                fprintf(diag, "MIR_CAPABILITY: direct x86-64 extern '%s' is not a scalar declaration\n",
+                        f->name);
+                return false;
+            }
+            continue;
+        }
+        if (f->is_async) {
+            fprintf(diag, "MIR_CAPABILITY: direct x86-64 backend rejects async function '%s'\n", f->name);
+            return false;
+        }
+        if (strcmp(f->name, "main") == 0) defined_main++;
+        if (!direct_validate_defined(f, diag)) return false;
+    }
+    if (defined_main != 1) {
+        fprintf(diag, "MIR_CAPABILITY: direct x86-64 backend requires exactly one defined main function\n");
+        return false;
+    }
+    return true;
+}
+
+static bool direct_validate_defined(MirFunction* func, FILE* diag) {
+    MirBlock* block;
+    unsigned char* defined;
+    uint32_t max_id;
+    int inst_count = 0;
+    bool saw_return = false;
+    MirInst* previous = NULL;
+
     if (!func->return_type ||
         !(func->return_type->kind == MIR_TYPE_VOID ||
           func->return_type->kind == MIR_TYPE_BOOL ||
@@ -237,6 +305,16 @@ bool mir_x86_64_direct_validate(MirModule* module, FILE* diag) {
     if (!defined) {
         fprintf(diag, "MIR_CAPABILITY: unable to allocate validation state\n");
         return false;
+    }
+    for (int p = 0; p < func->param_count; p++) {
+        MirValueId id = func->params[p].value_id;
+        if (id == MIR_VALUE_NONE || id >= max_id || defined[id]) {
+            free(defined);
+            fprintf(diag, "MIR_CAPABILITY: direct x86-64 function '%s' parameter is not a distinct SSA value\n",
+                    func->name);
+            return false;
+        }
+        defined[id] = 1;
     }
     {
         int seen_blocks = 0;
@@ -411,10 +489,56 @@ bool mir_x86_64_direct_validate(MirModule* module, FILE* diag) {
                     }
                 }
                 break;
+            case MIR_CALL: {
+                MirFunction* callee;
+                if (!inst->as.call.func_name || inst->as.call.callee != MIR_VALUE_NONE ||
+                    (inst->as.call.n_args > 0 && !inst->as.call.args)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "indirect or malformed call");
+                }
+                callee = mir_module_find_function(func->parent, inst->as.call.func_name);
+                if (!callee || callee->is_async) {
+                    free(defined);
+                    return direct_fail(diag, inst, "unresolved call");
+                }
+                if (inst->as.call.n_args != callee->param_count) {
+                    free(defined);
+                    return direct_fail(diag, inst, "call argument count mismatch");
+                }
+                for (int a = 0; a < inst->as.call.n_args; a++) {
+                    MirValueId id = inst->as.call.args[a];
+                    MirType* arg_type;
+                    if (id == MIR_VALUE_NONE || id >= max_id) {
+                        free(defined);
+                        return direct_fail(diag, inst, "invalid or non-dominating SSA operand");
+                    }
+                    arg_type = mir_function_value_type(func, id);
+                    if (!arg_type || !callee->params[a].type ||
+                        arg_type->kind != callee->params[a].type->kind) {
+                        free(defined);
+                        return direct_fail(diag, inst, "call argument type mismatch");
+                    }
+                }
+                if (!callee->return_type) {
+                    free(defined);
+                    return direct_fail(diag, inst, "call return type is missing");
+                }
+                if (callee->return_type->kind == MIR_TYPE_VOID) {
+                    if (inst->result != MIR_VALUE_NONE) {
+                        free(defined);
+                        return direct_fail(diag, inst, "void call has a result");
+                    }
+                } else if (!result_type || result_type->kind != callee->return_type->kind ||
+                           inst->result == MIR_VALUE_NONE) {
+                    free(defined);
+                    return direct_fail(diag, inst, "call result type mismatch");
+                }
+                break;
+            }
             case MIR_RET_VOID:
                 if (func->return_type->kind != MIR_TYPE_VOID) {
                     free(defined);
-                    return direct_fail(diag, inst, "void return from non-void main");
+                    return direct_fail(diag, inst, "void return from non-void function");
                 }
                 saw_return = true;
                 terminated = true;
@@ -526,7 +650,9 @@ bool mir_x86_64_direct_validate(MirModule* module, FILE* diag) {
             defined[inst->result] = 1;
         } else if (inst->opcode != MIR_NOP && inst->opcode != MIR_DEBUGLOC &&
                    inst->opcode != MIR_RET && inst->opcode != MIR_RET_VOID &&
-                   inst->opcode != MIR_BR && inst->opcode != MIR_CONDBR) {
+                   inst->opcode != MIR_BR && inst->opcode != MIR_CONDBR &&
+                   !(inst->opcode == MIR_CALL && inst->type &&
+                     inst->type->kind == MIR_TYPE_VOID)) {
             free(defined);
             return direct_fail(diag, inst, "value-producing instruction has no result");
         }
@@ -549,7 +675,8 @@ bool mir_x86_64_direct_validate(MirModule* module, FILE* diag) {
     }
     if (!saw_return) {
         free(defined);
-        fprintf(diag, "MIR_CAPABILITY: direct x86-64 main has no return\n");
+        fprintf(diag, "MIR_CAPABILITY: direct x86-64 function '%s' has no return\n",
+                func->name);
         return false;
     }
     for (block = func->block_list; block; block = block->next_block) {
@@ -574,6 +701,15 @@ bool mir_x86_64_direct_validate(MirModule* module, FILE* diag) {
                     uses[0] = inst->as.binary.lhs;
                     uses[1] = inst->as.binary.rhs;
                     nuses = 2;
+                    break;
+                case MIR_CALL:
+                    for (int a = 0; a < inst->as.call.n_args; a++) {
+                        MirValueId id = inst->as.call.args[a];
+                        if (id >= max_id || !defined[id]) {
+                            free(defined);
+                            return direct_fail(diag, inst, "invalid or undefined SSA operand");
+                        }
+                    }
                     break;
                 case MIR_PHI:
                     for (int e = 0; e < inst->as.phi.n_edges; e++) {

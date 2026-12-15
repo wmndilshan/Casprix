@@ -18,12 +18,29 @@
 
 typedef struct DirectEmit {
     FILE* out;
+    MirModule* module;
     unsigned seq;
     bool fail_div0;
     bool fail_mod0;
     bool fail_overflow;
     bool fail_shift;
+    const char* externs[64];
+    int n_externs;
 } DirectEmit;
+
+#if defined(_WIN32)
+static const MirX86_64DirectAbi DIRECT_HOST_ABI = {
+    "win64", 4, {"rcx", "rdx", "r8", "r9", NULL, NULL}, 32, 48
+};
+#else
+static const MirX86_64DirectAbi DIRECT_HOST_ABI = {
+    "sysv", 6, {"rdi", "rsi", "rdx", "rcx", "r8", "r9"}, 0, 16
+};
+#endif
+
+const MirX86_64DirectAbi* mir_x86_64_direct_host_abi(void) {
+    return &DIRECT_HOST_ABI;
+}
 
 bool mir_x86_64_direct_needs_failure_call(const MirFunction* func) {
     if (!func) return false;
@@ -38,18 +55,17 @@ bool mir_x86_64_direct_needs_failure_call(const MirFunction* func) {
     return false;
 }
 
-bool mir_x86_64_direct_compute_frame(size_t slot_bytes, bool reserve_call,
-                                     size_t* frame_out) {
-    size_t need = slot_bytes;
+bool mir_x86_64_direct_compute_frame_with_outgoing(size_t slot_bytes,
+                                                   size_t outgoing,
+                                                   size_t* frame_out) {
+    size_t need;
     size_t aligned;
     if (frame_out) *frame_out = 0;
-    if (reserve_call) {
-        if (need > SIZE_MAX - (size_t)MIR_X86_64_DIRECT_CALL_RESERVE) {
-            if (frame_out) *frame_out = SIZE_MAX;
-            return false;
-        }
-        need += (size_t)MIR_X86_64_DIRECT_CALL_RESERVE;
+    if (outgoing == SIZE_MAX || slot_bytes > SIZE_MAX - outgoing) {
+        if (frame_out) *frame_out = SIZE_MAX;
+        return false;
     }
+    need = slot_bytes + outgoing;
     if (need > SIZE_MAX - 15u) {
         if (frame_out) *frame_out = SIZE_MAX;
         return false;
@@ -58,6 +74,48 @@ bool mir_x86_64_direct_compute_frame(size_t slot_bytes, bool reserve_call,
     if (frame_out) *frame_out = aligned;
     return slot_bytes <= (size_t)MIR_X86_64_DIRECT_FRAME_LIMIT &&
            aligned <= (size_t)MIR_X86_64_DIRECT_FRAME_LIMIT;
+}
+
+bool mir_x86_64_direct_compute_frame(size_t slot_bytes, bool reserve_call,
+                                     size_t* frame_out) {
+    return mir_x86_64_direct_compute_frame_with_outgoing(
+        slot_bytes,
+        reserve_call ? (size_t)MIR_X86_64_DIRECT_CALL_RESERVE : 0,
+        frame_out);
+}
+
+size_t mir_x86_64_direct_outgoing_bytes(const MirFunction* func) {
+    const MirX86_64DirectAbi* abi = &DIRECT_HOST_ABI;
+    int max_stack = 0;
+    bool user_call = false;
+    bool failure;
+    size_t bytes;
+    if (!func) return 0;
+    failure = mir_x86_64_direct_needs_failure_call(func);
+    for (const MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+        for (const MirInst* inst = bb->first; inst; inst = inst->next) {
+            int stack;
+            if (inst->opcode != MIR_CALL || inst->as.call.n_args <= abi->reg_arg_count)
+                continue;
+            user_call = true;
+            stack = inst->as.call.n_args - abi->reg_arg_count;
+            if (stack > max_stack) max_stack = stack;
+        }
+    }
+    for (const MirBlock* bb = func->block_list; bb && !user_call; bb = bb->next_block) {
+        for (const MirInst* inst = bb->first; inst; inst = inst->next) {
+            if (inst->opcode == MIR_CALL) user_call = true;
+        }
+    }
+    if (!user_call && !failure) return 0;
+    if ((size_t)max_stack > (SIZE_MAX / 8u)) return SIZE_MAX;
+    if ((size_t)abi->shadow_bytes > SIZE_MAX - (size_t)max_stack * 8u) return SIZE_MAX;
+    bytes = (size_t)abi->shadow_bytes + (size_t)max_stack * 8u;
+    if (failure && bytes < (size_t)MIR_X86_64_DIRECT_CALL_RESERVE)
+        bytes = (size_t)MIR_X86_64_DIRECT_CALL_RESERVE;
+    if (bytes > SIZE_MAX - 15u) return SIZE_MAX;
+    if (bytes == 0) return 0;
+    return (bytes + 15u) & ~(size_t)15u;
 }
 
 static bool emit_load(FILE* out, const char* reg, MirValueId value) {
@@ -93,8 +151,9 @@ static bool emit_normalize_rax(FILE* out, MirType* type) {
         case MIR_TYPE_U32: return fprintf(out, "    mov eax, eax\n") >= 0;
         case MIR_TYPE_I64:
         case MIR_TYPE_U64:
-        case MIR_TYPE_BOOL:
             return true;
+        case MIR_TYPE_BOOL:
+            return fprintf(out, "    and eax, 1\n") >= 0;
         default:
             return false;
     }
@@ -138,16 +197,20 @@ static int count_phis(MirBlock* block) {
     return n;
 }
 
+static bool label_fits(int wrote, size_t n) {
+    return wrote > 0 && (size_t)wrote < n;
+}
+
 static bool block_label(char* buf, size_t n, MirFunction* func, MirBlock* block) {
     if (block == func->entry_block)
-        return snprintf(buf, n, "main") > 0;
-    return snprintf(buf, n, "Lmain_bb_%u", block->id) > 0;
+        return label_fits(snprintf(buf, n, "%s", func->name), n);
+    return label_fits(snprintf(buf, n, "L%s_bb_%u", func->name, block->id), n);
 }
 
 static bool edge_label(char* buf, size_t n, MirBlock* pred, MirBlock* succ) {
     if (count_phis(succ) == 0)
-        return snprintf(buf, n, "Lmain_bb_%u", succ->id) > 0;
-    return snprintf(buf, n, "Lmain_e_%u_%u", pred->id, succ->id) > 0;
+        return label_fits(snprintf(buf, n, "L%s_bb_%u", succ->parent->name, succ->id), n);
+    return label_fits(snprintf(buf, n, "L%s_e_%u_%u", succ->parent->name, pred->id, succ->id), n);
 }
 
 static bool emit_parallel_phi_copies(FILE* out, MirFunction* func,
@@ -298,6 +361,8 @@ static bool emit_convert(DirectEmit* em, MirFunction* func, MirInst* inst) {
     return emit_store_normalized(em, inst->result, inst->type);
 }
 
+static bool emit_call(DirectEmit* em, MirFunction* func, MirInst* inst);
+
 static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
     const char* mnemonic;
     MirType* lhs_type;
@@ -373,9 +438,69 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
         case MIR_RET_VOID:
             return fprintf(em->out, "    xor eax, eax\n    mov rsp, rbp\n"
                                     "    pop rbp\n    ret\n") >= 0;
+        case MIR_CALL:
+            return emit_call(em, func, inst);
         default:
             return false;
     }
+}
+
+static bool emit_normalize_param(FILE* out, MirType* type) {
+    if (!type) return false;
+    if (type->kind == MIR_TYPE_BOOL)
+        return fprintf(out, "    and eax, 1\n") >= 0;
+    return emit_normalize_rax(out, type);
+}
+
+static bool emit_param_spills(FILE* out, MirFunction* func) {
+    const MirX86_64DirectAbi* abi = &DIRECT_HOST_ABI;
+    for (int i = 0; i < func->param_count; i++) {
+        MirParam* param = &func->params[i];
+        if (i < abi->reg_arg_count) {
+            if (fprintf(out, "    mov rax, %s\n", abi->arg_reg[i]) < 0) return false;
+        } else if (fprintf(out, "    mov rax, qword [rbp + %d]\n",
+                           abi->incoming_stack_bias + (i - abi->reg_arg_count) * 8) < 0) {
+            return false;
+        }
+        if (!emit_normalize_param(out, param->type)) return false;
+        if (!emit_store_id(out, param->value_id)) return false;
+    }
+    return true;
+}
+
+static bool emit_call(DirectEmit* em, MirFunction* func, MirInst* inst) {
+    const MirX86_64DirectAbi* abi = &DIRECT_HOST_ABI;
+    MirFunction* callee;
+    int n_args = inst->as.call.n_args;
+    int regs;
+    int stack;
+    (void)func;
+    if (!inst->as.call.func_name || !em->module) return false;
+    callee = mir_module_find_function(em->module, inst->as.call.func_name);
+    if (!callee) return false;
+    regs = n_args < abi->reg_arg_count ? n_args : abi->reg_arg_count;
+    stack = n_args - regs;
+    for (int s = 0; s < stack; s++) {
+        if (!emit_load(em->out, "r10", inst->as.call.args[regs + s])) return false;
+        if (fprintf(em->out, "    mov qword [rsp + %d], r10\n",
+                    abi->shadow_bytes + s * 8) < 0) return false;
+    }
+    for (int r = 0; r < regs; r++) {
+        if (!emit_load(em->out, abi->arg_reg[r], inst->as.call.args[r])) return false;
+    }
+    if (callee->is_extern) {
+        int seen = 0;
+        for (int i = 0; i < em->n_externs; i++) {
+            if (strcmp(em->externs[i], callee->name) == 0) seen = 1;
+        }
+        if (!seen) {
+            if (em->n_externs >= 64) return false;
+            em->externs[em->n_externs++] = callee->name;
+        }
+    }
+    if (fprintf(em->out, "    call %s\n", callee->name) < 0) return false;
+    if (inst->result == MIR_VALUE_NONE) return true;
+    return emit_store_normalized(em, inst->result, inst->type);
 }
 
 static bool emit_terminator(DirectEmit* em, MirFunction* func, MirBlock* block, MirInst* inst,
@@ -385,8 +510,8 @@ static bool emit_terminator(DirectEmit* em, MirFunction* func, MirBlock* block, 
         return emit_edge_body(em->out, func, block, inst->as.br.target, temp_base);
     }
     if (inst->opcode == MIR_CONDBR) {
-        char true_label[64];
-        char false_label[64];
+        char true_label[128];
+        char false_label[128];
         MirBlock* t = inst->as.condbr.true_bb;
         MirBlock* f = inst->as.condbr.false_bb;
         if (!emit_load(em->out, "rax", inst->as.condbr.cond)) return false;
@@ -461,75 +586,97 @@ static bool emit_failure_runtime(FILE* out, const DirectEmit* em) {
                    DIRECT_ARG0_ZERO) >= 0;
 }
 
-bool mir_x86_64_direct_emit(MirModule* module, const char* output_path,
-                            FILE* diag) {
-    FILE* out;
-    MirFunction* func;
-    DirectEmit em;
-    size_t raw_frame, frame_size = 0;
+static bool emit_one_function(DirectEmit* em, MirFunction* func) {
+    FILE* out = em->out;
+    size_t raw_frame;
+    size_t frame_size = 0;
+    size_t outgoing;
     int max_phis = 0;
     uint32_t temp_base;
     bool ok = true;
-    bool reserve_call;
-
-    if (!diag) diag = stderr;
-    if (!module || !output_path ||
-        !mir_x86_64_direct_validate(module, diag)) return false;
-    func = module->func_list;
     for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
         int n = count_phis(bb);
         if (n > max_phis) max_phis = n;
     }
     temp_base = func->next_value_id;
-    if (temp_base > UINT32_MAX - (uint32_t)max_phis) {
-        fprintf(diag, "MIR_X86_64_DIRECT: temporary slot ids overflow\n");
-        return false;
-    }
+    if (temp_base > UINT32_MAX - (uint32_t)max_phis) return false;
     if ((size_t)max_phis > (SIZE_MAX / 8u) ||
-        (size_t)temp_base > (SIZE_MAX / 8u) - (size_t)max_phis) {
-        fprintf(diag, "MIR_X86_64_DIRECT: frame size arithmetic overflow\n");
-        return false;
-    }
+        (size_t)temp_base > (SIZE_MAX / 8u) - (size_t)max_phis) return false;
     raw_frame = ((size_t)temp_base + (size_t)max_phis) * 8u;
-    reserve_call = mir_x86_64_direct_needs_failure_call(func);
-    if (!mir_x86_64_direct_compute_frame(raw_frame, reserve_call, &frame_size)) {
-        fprintf(diag,
-                "MIR_X86_64_DIRECT: frame exceeds %u bytes without stack probing\n",
-                MIR_X86_64_DIRECT_FRAME_LIMIT);
+    outgoing = mir_x86_64_direct_outgoing_bytes(func);
+    if (!mir_x86_64_direct_compute_frame_with_outgoing(raw_frame, outgoing, &frame_size))
         return false;
+    if (strcmp(func->name, "main") != 0) {
+        if (fprintf(out, "global %s\n", func->name) < 0) return false;
     }
-
-    out = fopen(output_path, "wb");
-    if (!out) {
-        fprintf(diag, "MIR_X86_64_DIRECT: cannot open output '%s'\n", output_path);
-        return false;
-    }
-    memset(&em, 0, sizeof(em));
-    em.out = out;
-
-    ok = fprintf(out,
-                 "; direct MIR x86-64 (stack SSA, edge phi copies)\n"
-                 "; narrow signed slots are sign-extended; unsigned slots are zero-extended\n"
-                 "bits 64\nsection .text\nglobal main\n\n") >= 0;
     for (MirBlock* bb = func->block_list; ok && bb; bb = bb->next_block) {
-        char label[64];
-        if (!block_label(label, sizeof(label), func, bb)) { ok = false; break; }
+        char label[128];
+        if (!block_label(label, sizeof(label), func, bb)) return false;
         if (bb == func->entry_block) {
             ok = fprintf(out, "%s:\n    push rbp\n    mov rbp, rsp\n", label) >= 0;
             if (ok && frame_size)
                 ok = fprintf(out, "    sub rsp, %" PRIu64 "\n", (uint64_t)frame_size) >= 0;
+            if (ok) ok = emit_param_spills(out, func);
         } else {
             ok = fprintf(out, "%s:\n", label) >= 0;
         }
         for (MirInst* inst = bb->first; ok && inst; inst = inst->next) {
             if (inst->opcode == MIR_BR || inst->opcode == MIR_CONDBR ||
                 inst->opcode == MIR_RET || inst->opcode == MIR_RET_VOID) {
-                ok = emit_terminator(&em, func, bb, inst, temp_base);
+                ok = emit_terminator(em, func, bb, inst, temp_base);
                 break;
             }
-            ok = emit_instruction(&em, func, inst);
+            ok = emit_instruction(em, func, inst);
         }
     }
+    return ok;
+}
+
+bool mir_x86_64_direct_emit(MirModule* module, const char* output_path,
+                            FILE* diag) {
+    FILE* out;
+    DirectEmit em;
+    MirFunction** order = NULL;
+    int nfuncs = 0;
+    int cursor;
+    bool ok = true;
+
+    if (!diag) diag = stderr;
+    if (!module || !output_path ||
+        !mir_x86_64_direct_validate(module, diag)) return false;
+    for (MirFunction* f = module->func_list; f; f = f->next_func) nfuncs++;
+    order = (MirFunction**)calloc((size_t)nfuncs, sizeof(*order));
+    if (!order) {
+        fprintf(diag, "MIR_X86_64_DIRECT: unable to allocate function order\n");
+        return false;
+    }
+    cursor = nfuncs;
+    for (MirFunction* f = module->func_list; f; f = f->next_func)
+        order[--cursor] = f;
+
+    out = fopen(output_path, "wb");
+    if (!out) {
+        free(order);
+        fprintf(diag, "MIR_X86_64_DIRECT: cannot open output '%s'\n", output_path);
+        return false;
+    }
+    memset(&em, 0, sizeof(em));
+    em.out = out;
+    em.module = module;
+
+    ok = fprintf(out,
+                 "; direct MIR x86-64 (stack SSA, edge phi copies)\n"
+                 "; narrow signed slots are sign-extended; unsigned slots are zero-extended\n"
+                 "; host integer ABI: %s\n"
+                 "bits 64\nsection .text\nglobal main\n\n",
+                 DIRECT_HOST_ABI.name) >= 0;
+    for (int i = 0; ok && i < nfuncs; i++) {
+        if (order[i]->is_extern) continue;
+        ok = emit_one_function(&em, order[i]);
+        if (ok) ok = fprintf(out, "\n") >= 0;
+    }
+    for (int i = 0; ok && i < em.n_externs; i++)
+        ok = fprintf(out, "extern %s\n", em.externs[i]) >= 0;
     if (ok) ok = emit_failure_runtime(out, &em);
 #if !defined(_WIN32)
     if (ok) ok = fprintf(out, "\nsection .note.GNU-stack noalloc noexec nowrite progbits\n") >= 0;
@@ -537,6 +684,7 @@ bool mir_x86_64_direct_emit(MirModule* module, const char* output_path,
     if (ok) ok = fprintf(out, "\n") >= 0;
     if (fflush(out) != 0 || ferror(out)) ok = false;
     if (fclose(out) != 0) ok = false;
+    free(order);
     if (!ok) {
         fprintf(diag, "MIR_X86_64_DIRECT: failed while writing '%s'\n", output_path);
         remove(output_path);
