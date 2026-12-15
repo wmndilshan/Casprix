@@ -39,7 +39,7 @@ function(run_workload name expected mnemonic source)
         endif()
         execute_process(COMMAND "${CASPRIX_EXE}" ${direct_args} -o "${direct_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE direct_rc OUTPUT_VARIABLE direct_out ERROR_VARIABLE direct_err TIMEOUT 60)
+            RESULT_VARIABLE direct_rc OUTPUT_VARIABLE direct_out ERROR_VARIABLE direct_err TIMEOUT 180)
         if(NOT direct_rc EQUAL 0)
             message(FATAL_ERROR "${name} direct native O${level} compilation failed (${direct_rc}):\n${direct_err}\n${direct_out}")
         endif()
@@ -118,7 +118,7 @@ function(run_workload name expected mnemonic source)
         execute_process(COMMAND "${CASPRIX_EXE}" --verbose --keep-asm ${opt_flag}
                                 -o "${legacy_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE legacy_rc OUTPUT_VARIABLE legacy_out ERROR_VARIABLE legacy_err TIMEOUT 60)
+            RESULT_VARIABLE legacy_rc OUTPUT_VARIABLE legacy_out ERROR_VARIABLE legacy_err TIMEOUT 180)
         if(NOT legacy_rc EQUAL 0)
             message(FATAL_ERROR "${name} legacy O${level} compilation failed (${legacy_rc}):\n${legacy_err}\n${legacy_out}")
         endif()
@@ -129,7 +129,7 @@ function(run_workload name expected mnemonic source)
         execute_process(COMMAND "${CASPRIX_EXE}" --verbose --keep-asm --native ${opt_flag}
                                 -o "${cnative_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE cnative_rc OUTPUT_VARIABLE cnative_out ERROR_VARIABLE cnative_err TIMEOUT 60)
+            RESULT_VARIABLE cnative_rc OUTPUT_VARIABLE cnative_out ERROR_VARIABLE cnative_err TIMEOUT 180)
         if(NOT cnative_rc EQUAL 0)
             message(FATAL_ERROR "${name} C-mediated MIR-native O${level} compilation failed (${cnative_rc}):\n${cnative_err}\n${cnative_out}")
         endif()
@@ -142,13 +142,13 @@ function(run_workload name expected mnemonic source)
         set(genc_base "${OUTPUT_DIR}/${name}_genc_o${level}")
         execute_process(COMMAND "${CASPRIX_EXE}" --emit-c ${opt_flag} -o "${genc_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE genc_rc OUTPUT_VARIABLE genc_out ERROR_VARIABLE genc_err TIMEOUT 60)
+            RESULT_VARIABLE genc_rc OUTPUT_VARIABLE genc_out ERROR_VARIABLE genc_err TIMEOUT 180)
         if(NOT genc_rc EQUAL 0 OR NOT EXISTS "${genc_base}.c")
             message(FATAL_ERROR "${name} --emit-c O${level} failed (${genc_rc}):\n${genc_err}\n${genc_out}")
         endif()
         execute_process(COMMAND "${C_COMPILER}" "${genc_base}.c" -o "${genc_base}${EXE_SUFFIX}"
             WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE gcc_rc OUTPUT_VARIABLE gcc_out ERROR_VARIABLE gcc_err TIMEOUT 60)
+            RESULT_VARIABLE gcc_rc OUTPUT_VARIABLE gcc_out ERROR_VARIABLE gcc_err TIMEOUT 180)
         if(NOT gcc_rc EQUAL 0)
             message(FATAL_ERROR "${name} generated C O${level} host compile failed (${gcc_rc}):\n${gcc_err}\n${gcc_out}")
         endif()

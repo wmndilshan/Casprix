@@ -787,6 +787,17 @@ if(BUILD_COMPILER AND TARGET casprix)
     set_tests_properties(compiler_mir_native_direct_int PROPERTIES
         TIMEOUT 3600 LABELS "compiler;native;mir;backend")
 
+    add_test(NAME compiler_mir_native_direct_call
+        COMMAND ${CMAKE_COMMAND}
+            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
+            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/mir_native_direct_call
+            -DC_COMPILER=${CMAKE_C_COMPILER}
+            -DHOST_WINDOWS=${WIN32}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_mir_native_direct_call.cmake)
+    set_tests_properties(compiler_mir_native_direct_call PROPERTIES
+        TIMEOUT 1800 LABELS "compiler;native;mir;backend")
+
     if(BUILD_COMPILER)
         file(TO_CMAKE_PATH "${CMAKE_C_COMPILER}" _direct_cfg_cc)
         file(TO_CMAKE_PATH "${CMAKE_ASM_NASM_COMPILER}" _direct_cfg_nasm)
@@ -812,6 +823,15 @@ if(BUILD_COMPILER AND TARGET casprix)
             $<$<NOT:$<BOOL:${MSVC}>>:m>)
         add_test(NAME compiler_mir_x86_64_direct_int COMMAND test_mir_x86_64_direct_int)
         set_tests_properties(compiler_mir_x86_64_direct_int PROPERTIES
+            TIMEOUT 600 LABELS "compiler;native;mir;backend")
+        add_executable(test_mir_x86_64_direct_call
+            compiler/test_mir_x86_64_direct_call.c)
+        target_include_directories(test_mir_x86_64_direct_call PRIVATE "${CMAKE_BINARY_DIR}")
+        target_link_libraries(test_mir_x86_64_direct_call PRIVATE
+            casprix_compiler casprix_compile_options casprix_include_dirs
+            $<$<NOT:$<BOOL:${MSVC}>>:m>)
+        add_test(NAME compiler_mir_x86_64_direct_call COMMAND test_mir_x86_64_direct_call)
+        set_tests_properties(compiler_mir_x86_64_direct_call PROPERTIES
             TIMEOUT 600 LABELS "compiler;native;mir;backend")
     endif()
 

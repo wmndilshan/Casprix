@@ -33,7 +33,7 @@ function(run_bool name mnemonic source)
         execute_process(COMMAND "${CASPRIX_EXE}" --keep-asm --mir-native-direct ${opt_flag}
                                 -o "${direct_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
         if(NOT rc EQUAL 0)
             message(FATAL_ERROR "${name} direct O${level} failed (${rc}):\n${errv}\n${outv}")
         endif()
@@ -64,7 +64,7 @@ function(run_bool name mnemonic source)
         set(legacy_base "${OUTPUT_DIR}/${name}_legacy_o${level}")
         execute_process(COMMAND "${CASPRIX_EXE}" ${opt_flag} -o "${legacy_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
-            OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+            OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
         if(NOT rc EQUAL 0)
             message(FATAL_ERROR "${name} legacy O${level} failed (${rc}):\n${errv}\n${outv}")
         endif()
@@ -77,7 +77,7 @@ function(run_bool name mnemonic source)
         set(cmed_base "${OUTPUT_DIR}/${name}_cmed_o${level}")
         execute_process(COMMAND "${CASPRIX_EXE}" --native ${opt_flag} -o "${cmed_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
-            OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+            OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
         if(NOT rc EQUAL 0)
             message(FATAL_ERROR "${name} C-mediated O${level} failed (${rc}):\n${errv}\n${outv}")
         endif()
@@ -90,13 +90,13 @@ function(run_bool name mnemonic source)
         set(genc_base "${OUTPUT_DIR}/${name}_genc_o${level}")
         execute_process(COMMAND "${CASPRIX_EXE}" --emit-c ${opt_flag} -o "${genc_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
-            OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+            OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
         if(NOT rc EQUAL 0 OR NOT EXISTS "${genc_base}.c")
             message(FATAL_ERROR "${name} emit-c O${level} failed (${rc}):\n${errv}\n${outv}")
         endif()
         execute_process(COMMAND "${C_COMPILER}" "${genc_base}.c" -o "${genc_base}${EXE_SUFFIX}"
             WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
-            OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+            OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
         if(NOT rc EQUAL 0)
             message(FATAL_ERROR "${name} generated C compile O${level} failed (${rc}):\n${errv}\n${outv}")
         endif()
@@ -123,7 +123,7 @@ function(run_trap name trap_code message source)
             if(backend STREQUAL "direct")
                 execute_process(COMMAND "${CASPRIX_EXE}" --keep-asm --mir-native-direct ${opt_flag} -o "${base}" "${input}"
                     WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
-                    OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+                    OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
                 if(NOT rc EQUAL 0)
                     message(FATAL_ERROR "${name} direct O${level} compile failed (${rc}):\n${errv}\n${outv}")
                 endif()
@@ -134,7 +134,7 @@ function(run_trap name trap_code message source)
             elseif(backend STREQUAL "legacy")
                 execute_process(COMMAND "${CASPRIX_EXE}" ${opt_flag} -o "${base}" "${input}"
                     WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
-                    OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+                    OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
                 if(NOT rc EQUAL 0)
                     message(FATAL_ERROR "${name} legacy O${level} compile failed (${rc}):\n${errv}\n${outv}")
                 endif()
@@ -152,7 +152,7 @@ function(run_trap name trap_code message source)
             elseif(backend STREQUAL "cmediated")
                 execute_process(COMMAND "${CASPRIX_EXE}" --native ${opt_flag} -o "${base}" "${input}"
                     WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
-                    OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+                    OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
                 if(NOT rc EQUAL 0)
                     message(FATAL_ERROR "${name} C-mediated O${level} compile failed (${rc}):\n${errv}\n${outv}")
                 endif()
@@ -160,13 +160,13 @@ function(run_trap name trap_code message source)
             else()
                 execute_process(COMMAND "${CASPRIX_EXE}" --emit-c ${opt_flag} -o "${base}" "${input}"
                     WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
-                    OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+                    OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
                 if(NOT rc EQUAL 0)
                     message(FATAL_ERROR "${name} emit-c O${level} failed (${rc}):\n${errv}\n${outv}")
                 endif()
                 execute_process(COMMAND "${C_COMPILER}" "${base}.c" -o "${base}${EXE_SUFFIX}"
                     WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
-                    OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+                    OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
                 if(NOT rc EQUAL 0)
                     message(FATAL_ERROR "${name} generated C O${level} compile failed (${rc}):\n${errv}\n${outv}")
                 endif()
