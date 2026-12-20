@@ -7,21 +7,12 @@
 #include <stdlib.h>
 
 static bool direct_frame_exceeds_guard_page(MirFunction* func, size_t* aligned_out) {
-    int max_phis = 0;
-    size_t raw;
+    size_t raw = 0;
     size_t aligned = 0;
-    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
-        int n = 0;
-        for (MirInst* inst = bb->first; inst && inst->opcode == MIR_PHI; inst = inst->next)
-            n++;
-        if (n > max_phis) max_phis = n;
-    }
-    if ((size_t)max_phis > SIZE_MAX / 8u ||
-        (size_t)func->next_value_id > (SIZE_MAX / 8u) - (size_t)max_phis) {
+    if (!mir_x86_64_direct_local_end(func, &raw)) {
         if (aligned_out) *aligned_out = SIZE_MAX;
         return true;
     }
-    raw = ((size_t)func->next_value_id + (size_t)max_phis) * 8u;
     if (!mir_x86_64_direct_compute_frame_with_outgoing(
             raw, mir_x86_64_direct_outgoing_bytes(func), &aligned)) {
         if (aligned_out) *aligned_out = aligned ? aligned : SIZE_MAX;
@@ -117,6 +108,8 @@ static bool opcode_supported_mir_x86_64_direct(MirOpcode op) {
         case MIR_CMP_GT: case MIR_CMP_GE:
         case MIR_BR: case MIR_CONDBR: case MIR_PHI:
         case MIR_CALL:
+        case MIR_ALLOCA: case MIR_LOAD: case MIR_STORE:
+        case MIR_GET_FIELD_PTR: case MIR_GET_ELEM_PTR:
         case MIR_RET: case MIR_RET_VOID:
             return true;
         default:
@@ -195,9 +188,57 @@ static bool direct_scalar_type(MirType* type) {
     return type && (type->kind == MIR_TYPE_BOOL || direct_type_is_integer(type));
 }
 
+static bool direct_same_type(MirType* a, MirType* b) {
+    if (!a || !b || a->kind != b->kind) return false;
+    if (a->kind == MIR_TYPE_PTR)
+        return direct_same_type(a->as.ptr.pointee, b->as.ptr.pointee);
+    if (a->kind == MIR_TYPE_ARRAY)
+        return a->as.array.count == b->as.array.count &&
+               direct_same_type(a->as.array.elem, b->as.array.elem);
+    if (a->kind == MIR_TYPE_STRUCT) return a == b;
+    return true;
+}
+
+static bool direct_value_type(MirType* type) {
+    return direct_scalar_type(type) || mir_x86_64_direct_supported_pointer(type);
+}
+
+/* A pointer to an array addresses its elements. The builder keeps the
+ * pointer-to-array type on GET_ELEM_PTR, and the load or store names the
+ * element width. */
+static bool direct_mem_access_ok(MirType* ptr_type, MirType* access) {
+    MirType* pointee;
+    if (!mir_x86_64_direct_supported_pointer(ptr_type) || !direct_value_type(access))
+        return false;
+    pointee = ptr_type->as.ptr.pointee;
+    if (direct_same_type(pointee, access)) return true;
+    if (!pointee || pointee->kind != MIR_TYPE_ARRAY) return false;
+    return direct_scalar_type(pointee->as.array.elem) &&
+           direct_same_type(pointee->as.array.elem, access);
+}
+
 static bool direct_validate_defined(MirFunction* func, FILE* diag);
+static bool direct_validate_module_body(MirModule* module, FILE* diag);
+static bool direct_prepare_capture(MirModule* module);
+static void direct_release_capture(void);
 
 bool mir_x86_64_direct_validate(MirModule* module, FILE* diag) {
+    bool ok;
+    if (!diag) diag = stderr;
+    if (!module) {
+        fprintf(diag, "MIR_CAPABILITY: direct x86-64 backend received a null module\n");
+        return false;
+    }
+    if (!direct_prepare_capture(module)) {
+        fprintf(diag, "MIR_CAPABILITY: direct x86-64 pointer-capture analysis failed\n");
+        return false;
+    }
+    ok = direct_validate_module_body(module, diag);
+    direct_release_capture();
+    return ok;
+}
+
+static bool direct_validate_module_body(MirModule* module, FILE* diag) {
     int defined_main = 0;
     int seen = 0;
     if (!diag) diag = stderr;
@@ -226,8 +267,8 @@ bool mir_x86_64_direct_validate(MirModule* module, FILE* diag) {
             }
         }
         if (!f->return_type ||
-            !(f->return_type->kind == MIR_TYPE_VOID || direct_scalar_type(f->return_type))) {
-            fprintf(diag, "MIR_CAPABILITY: direct x86-64 function '%s' return type is not a supported scalar\n",
+            !(f->return_type->kind == MIR_TYPE_VOID || direct_value_type(f->return_type))) {
+            fprintf(diag, "MIR_CAPABILITY: direct x86-64 function '%s' return type is not a supported scalar or pointer\n",
                     f->name);
             return false;
         }
@@ -237,8 +278,8 @@ bool mir_x86_64_direct_validate(MirModule* module, FILE* diag) {
             return false;
         }
         for (int i = 0; i < f->param_count; i++) {
-            if (!direct_scalar_type(f->params[i].type)) {
-                fprintf(diag, "MIR_CAPABILITY: direct x86-64 function '%s' parameter is not a supported scalar\n",
+            if (!direct_value_type(f->params[i].type)) {
+                fprintf(diag, "MIR_CAPABILITY: direct x86-64 function '%s' parameter is not a supported scalar or pointer\n",
                         f->name);
                 return false;
             }
@@ -265,6 +306,283 @@ bool mir_x86_64_direct_validate(MirModule* module, FILE* diag) {
     return true;
 }
 
+static MirInst* direct_def(MirFunction* func, MirValueId id) {
+    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+        for (MirInst* inst = bb->first; inst; inst = inst->next) {
+            if (inst->result == id) return inst;
+        }
+    }
+    return NULL;
+}
+
+/* 2 = address whose lifetime is the caller, a parameter, or a call that
+ * was not given a local address. 3 = address derived from a local object.
+ * A call result is local when the result is a pointer and any argument is
+ * local: identity(&x) must not look like a callee-owned pointer. */
+static bool direct_ptr_kind(const MirType* type) {
+    return type && (type->kind == MIR_TYPE_PTR ||
+                    type->kind == MIR_TYPE_REF ||
+                    type->kind == MIR_TYPE_MUT_REF);
+}
+
+static int direct_ptr_class(MirFunction* func, MirValueId id, unsigned char* state) {
+    MirInst* def;
+    if (!func || id == MIR_VALUE_NONE || id >= func->next_value_id) return 3;
+    if (state[id] == 2 || state[id] == 3) return state[id];
+    if (state[id] == 1) return 2;
+    for (int i = 0; i < func->param_count; i++) {
+        if (func->params[i].value_id == id) {
+            state[id] = 2;
+            return 2;
+        }
+    }
+    state[id] = 1;
+    def = direct_def(func, id);
+    if (!def) {
+        state[id] = 3;
+        return 3;
+    }
+    switch (def->opcode) {
+        case MIR_ALLOCA:
+            state[id] = 3;
+            return 3;
+        case MIR_GET_FIELD_PTR:
+        case MIR_GET_ELEM_PTR:
+        case MIR_COPY:
+        case MIR_MOVE:
+        case MIR_BORROW:
+        case MIR_BORROW_MUT:
+        case MIR_CAST:
+        case MIR_BITCAST: {
+            MirValueId src = (def->opcode == MIR_CAST || def->opcode == MIR_BITCAST)
+                ? def->as.unary.operand
+                : (def->opcode == MIR_GET_FIELD_PTR || def->opcode == MIR_GET_ELEM_PTR)
+                    ? def->as.gep.base
+                    : def->as.transfer.source;
+            int cls = direct_ptr_class(func, src, state);
+            state[id] = (unsigned char)cls;
+            return cls;
+        }
+        case MIR_PHI: {
+            int local = 0;
+            for (int e = 0; e < def->as.phi.n_edges; e++) {
+                if (direct_ptr_class(func, def->as.phi.edges[e].value, state) == 3)
+                    local = 1;
+            }
+            state[id] = local ? 3 : 2;
+            return state[id];
+        }
+        case MIR_CALL: {
+            int local = 0;
+            if (direct_ptr_kind(def->type) && def->as.call.args) {
+                for (int a = 0; a < def->as.call.n_args; a++) {
+                    if (direct_ptr_class(func, def->as.call.args[a], state) == 3)
+                        local = 1;
+                }
+            }
+            state[id] = local ? 3 : 2;
+            return state[id];
+        }
+        default:
+            state[id] = 3;
+            return 3;
+    }
+}
+
+static bool direct_pointer_escapes(MirFunction* func, MirValueId id) {
+    unsigned char* state;
+    int cls;
+    if (!func || func->next_value_id == 0) return true;
+    state = (unsigned char*)calloc(func->next_value_id, 1);
+    if (!state) return true;
+    cls = direct_ptr_class(func, id, state);
+    free(state);
+    return cls == 3;
+}
+
+/* Per-parameter summary: a pointer parameter is capturing when a value
+ * derived from it is stored or passed to a capturing callee parameter.
+ * Returning the pointer is not capture. Unknown and extern callees capture
+ * unless the extern carries an explicit noncapturing contract. */
+typedef struct DirectCap {
+    MirFunction* fn;
+    unsigned char* cap;
+    int n;
+} DirectCap;
+
+static DirectCap* g_caps = NULL;
+static int g_caps_n = 0;
+
+static void direct_release_capture(void) {
+    if (g_caps) {
+        for (int i = 0; i < g_caps_n; i++) free(g_caps[i].cap);
+    }
+    free(g_caps);
+    g_caps = NULL;
+    g_caps_n = 0;
+}
+
+static DirectCap* direct_cap_lookup(MirFunction* fn) {
+    for (int i = 0; i < g_caps_n; i++) {
+        if (g_caps[i].fn == fn) return &g_caps[i];
+    }
+    return NULL;
+}
+
+static bool direct_derived_from(MirFunction* fn, MirValueId id, MirValueId param,
+                                unsigned char* seen) {
+    MirInst* def;
+    if (!fn || id == MIR_VALUE_NONE || id >= fn->next_value_id) return false;
+    if (id == param) return true;
+    if (seen[id]) return false;
+    seen[id] = 1;
+    def = direct_def(fn, id);
+    if (!def) return false;
+    switch (def->opcode) {
+        case MIR_COPY:
+        case MIR_MOVE:
+        case MIR_BORROW:
+        case MIR_BORROW_MUT:
+            return direct_derived_from(fn, def->as.transfer.source, param, seen);
+        case MIR_CAST:
+        case MIR_BITCAST:
+            return direct_derived_from(fn, def->as.unary.operand, param, seen);
+        case MIR_GET_FIELD_PTR:
+        case MIR_GET_ELEM_PTR:
+            return direct_derived_from(fn, def->as.gep.base, param, seen);
+        case MIR_PHI:
+            for (int e = 0; e < def->as.phi.n_edges; e++) {
+                if (direct_derived_from(fn, def->as.phi.edges[e].value, param, seen))
+                    return true;
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+static bool direct_param_reaches_capture(MirFunction* fn, int param_index) {
+    MirValueId param;
+    unsigned char* seen;
+    if (!fn || param_index < 0 || param_index >= fn->param_count) return true;
+    if (!direct_ptr_kind(fn->params[param_index].type)) return false;
+    if (fn->next_value_id <= 0) return false;
+    param = fn->params[param_index].value_id;
+    seen = (unsigned char*)calloc((size_t)fn->next_value_id, 1);
+    if (!seen) return true;
+    for (MirBlock* bb = fn->block_list; bb; bb = bb->next_block) {
+        for (MirInst* inst = bb->first; inst; inst = inst->next) {
+            if (inst->opcode == MIR_STORE) {
+                MirType* stored = mir_function_value_type(fn, inst->as.mem.value);
+                memset(seen, 0, (size_t)fn->next_value_id);
+                if (direct_ptr_kind(stored) &&
+                    direct_derived_from(fn, inst->as.mem.value, param, seen)) {
+                    free(seen);
+                    return true;
+                }
+            } else if (inst->opcode == MIR_CALL && inst->as.call.func_name) {
+                MirFunction* callee = fn->parent
+                    ? mir_module_find_function(fn->parent, inst->as.call.func_name)
+                    : NULL;
+                for (int a = 0; a < inst->as.call.n_args; a++) {
+                    MirValueId arg = inst->as.call.args ? inst->as.call.args[a] : MIR_VALUE_NONE;
+                    MirType* ty = mir_function_value_type(fn, arg);
+                    memset(seen, 0, (size_t)fn->next_value_id);
+                    if (!direct_ptr_kind(ty) ||
+                        !direct_derived_from(fn, arg, param, seen))
+                        continue;
+                    if (!callee || callee->is_extern) {
+                        if (!callee || !callee->noncapturing) {
+                            free(seen);
+                            return true;
+                        }
+                    } else {
+                        DirectCap* summary = direct_cap_lookup(callee);
+                        if (!summary || a >= summary->n || !summary->cap ||
+                            summary->cap[a]) {
+                            free(seen);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(seen);
+    return false;
+}
+
+static bool direct_prepare_capture(MirModule* module) {
+    int defined = 0;
+    int filled = 0;
+    bool changed = true;
+    int rounds = 0;
+    int limit;
+    direct_release_capture();
+    if (!module) return false;
+    for (MirFunction* fn = module->func_list; fn; fn = fn->next_func) {
+        if (!fn->is_extern) defined++;
+    }
+    if (defined == 0) return true;
+    g_caps = (DirectCap*)calloc((size_t)defined, sizeof(DirectCap));
+    if (!g_caps) return false;
+    g_caps_n = defined;
+    for (MirFunction* fn = module->func_list; fn; fn = fn->next_func) {
+        if (fn->is_extern) continue;
+        if (fn->param_count > 0 && !fn->params) {
+            direct_release_capture();
+            return false;
+        }
+        g_caps[filled].fn = fn;
+        g_caps[filled].n = fn->param_count;
+        if (fn->param_count > 0) {
+            g_caps[filled].cap = (unsigned char*)calloc((size_t)fn->param_count, 1);
+            if (!g_caps[filled].cap) {
+                direct_release_capture();
+                return false;
+            }
+        }
+        filled++;
+    }
+    limit = defined * defined + 2;
+    while (changed && rounds < limit) {
+        changed = false;
+        rounds++;
+        for (int i = 0; i < g_caps_n; i++) {
+            MirFunction* fn = g_caps[i].fn;
+            if (!fn) continue;
+            for (int p = 0; p < g_caps[i].n; p++) {
+                if (g_caps[i].cap[p]) continue;
+                if (!direct_ptr_kind(fn->params[p].type)) continue;
+                if (direct_param_reaches_capture(fn, p)) {
+                    g_caps[i].cap[p] = 1;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (changed) {
+        for (int i = 0; i < g_caps_n; i++) {
+            MirFunction* fn = g_caps[i].fn;
+            for (int p = 0; p < g_caps[i].n; p++) {
+                if (fn && direct_ptr_kind(fn->params[p].type))
+                    g_caps[i].cap[p] = 1;
+            }
+        }
+    }
+    return true;
+}
+
+static bool direct_arg_retained(MirFunction* callee, int arg_index) {
+    DirectCap* summary;
+    if (!callee) return true;
+    if (callee->is_extern) return !callee->noncapturing;
+    summary = direct_cap_lookup(callee);
+    if (!summary || !summary->cap || arg_index < 0 || arg_index >= summary->n)
+        return true;
+    return summary->cap[arg_index] != 0;
+}
+
 static bool direct_validate_defined(MirFunction* func, FILE* diag) {
     MirBlock* block;
     unsigned char* defined;
@@ -275,9 +593,8 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
 
     if (!func->return_type ||
         !(func->return_type->kind == MIR_TYPE_VOID ||
-          func->return_type->kind == MIR_TYPE_BOOL ||
-          direct_type_is_integer(func->return_type))) {
-        fprintf(diag, "MIR_CAPABILITY: direct x86-64 main return type must be void, bool, or an integer\n");
+          direct_value_type(func->return_type))) {
+        fprintf(diag, "MIR_CAPABILITY: direct x86-64 main return type must be void, bool, an integer, or a supported pointer\n");
         return false;
     }
     if (func->block_count < 1 || !func->entry_block ||
@@ -290,15 +607,6 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
         func->next_value_id > (uint32_t)func->value_type_capacity) {
         fprintf(diag, "MIR_CAPABILITY: direct x86-64 SSA value ids are outside the allocated frame\n");
         return false;
-    }
-    {
-        size_t aligned_frame = 0;
-        if (direct_frame_exceeds_guard_page(func, &aligned_frame)) {
-            fprintf(diag,
-                    "MIR_CAPABILITY: direct x86-64 frame of %zu bytes exceeds the %u-byte guard-page limit\n",
-                    aligned_frame, MIR_X86_64_DIRECT_FRAME_LIMIT);
-            return false;
-        }
     }
     max_id = func->next_value_id;
     defined = (unsigned char*)calloc(max_id, 1);
@@ -453,11 +761,9 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                     free(defined);
                     return direct_fail(diag, inst, "phi is not grouped at the block start");
                 }
-                if (!result_type ||
-                    !(direct_type_is_integer(result_type) ||
-                      result_type->kind == MIR_TYPE_BOOL)) {
+                if (!direct_value_type(result_type)) {
                     free(defined);
-                    return direct_fail(diag, inst, "phi result is not a supported scalar");
+                    return direct_fail(diag, inst, "phi result is not a supported scalar or pointer");
                 }
                 if (!inst->as.phi.edges || inst->as.phi.n_edges != block->pred_count) {
                     free(defined);
@@ -482,7 +788,7 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                     }
                     {
                         MirType* in_type = mir_function_value_type(func, incoming);
-                        if (!in_type || in_type->kind != result_type->kind) {
+                        if (!direct_same_type(in_type, result_type)) {
                             free(defined);
                             return direct_fail(diag, inst, "phi incoming type mismatch");
                         }
@@ -513,8 +819,7 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                         return direct_fail(diag, inst, "invalid or non-dominating SSA operand");
                     }
                     arg_type = mir_function_value_type(func, id);
-                    if (!arg_type || !callee->params[a].type ||
-                        arg_type->kind != callee->params[a].type->kind) {
+                    if (!direct_same_type(arg_type, callee->params[a].type)) {
                         free(defined);
                         return direct_fail(diag, inst, "call argument type mismatch");
                     }
@@ -528,10 +833,23 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                         free(defined);
                         return direct_fail(diag, inst, "void call has a result");
                     }
-                } else if (!result_type || result_type->kind != callee->return_type->kind ||
+                } else if (!direct_same_type(result_type, callee->return_type) ||
                            inst->result == MIR_VALUE_NONE) {
                     free(defined);
                     return direct_fail(diag, inst, "call result type mismatch");
+                }
+                /* A local address may be passed only to a parameter that the
+                 * capture summary proves does not retain it. Void, integer,
+                 * and pointer returns are not evidence of noncapture. */
+                for (int a = 0; a < inst->as.call.n_args; a++) {
+                    MirType* arg_type = mir_function_value_type(func, inst->as.call.args[a]);
+                    if (direct_ptr_kind(arg_type) &&
+                        direct_pointer_escapes(func, inst->as.call.args[a]) &&
+                        direct_arg_retained(callee, a)) {
+                        free(defined);
+                        return direct_fail(diag, inst,
+                            "call may retain a local address");
+                    }
                 }
                 break;
             }
@@ -543,6 +861,80 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 saw_return = true;
                 terminated = true;
                 break;
+            case MIR_ALLOCA:
+                if (block != func->entry_block || !inst->as.alloca.alloc_type ||
+                    inst->as.alloca.count < 1 ||
+                    !mir_x86_64_direct_supported_object(inst->as.alloca.alloc_type) ||
+                    !mir_x86_64_direct_supported_pointer(result_type) ||
+                    !direct_same_type(result_type->as.ptr.pointee, inst->as.alloca.alloc_type)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "allocation is not a supported fixed stack object");
+                }
+                break;
+            case MIR_LOAD:
+                operands[0] = inst->as.mem.ptr;
+                operand_count = 1;
+                if (!direct_mem_access_ok(mir_function_value_type(func, inst->as.mem.ptr),
+                                          result_type)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "load type does not match the pointer");
+                }
+                break;
+            case MIR_STORE: {
+                MirType* ptr_type = mir_function_value_type(func, inst->as.mem.ptr);
+                MirType* val_type = mir_function_value_type(func, inst->as.mem.value);
+                operands[0] = inst->as.mem.ptr;
+                operands[1] = inst->as.mem.value;
+                operand_count = 2;
+                if (inst->result != MIR_VALUE_NONE ||
+                    !direct_mem_access_ok(ptr_type, val_type)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "store type does not match the pointer");
+                }
+                if (mir_x86_64_direct_supported_pointer(val_type) &&
+                    direct_pointer_escapes(func, inst->as.mem.value)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "pointer escapes its frame");
+                }
+                break;
+            }
+            case MIR_GET_ELEM_PTR: {
+                MirType* base_type = mir_function_value_type(func, inst->as.gep.base);
+                MirType* elem;
+                operands[0] = inst->as.gep.base;
+                operands[1] = inst->as.gep.index;
+                operand_count = 2;
+                elem = (base_type && base_type->kind == MIR_TYPE_PTR) ? base_type->as.ptr.pointee : NULL;
+                if (elem && elem->kind == MIR_TYPE_ARRAY) elem = elem->as.array.elem;
+                if (!mir_x86_64_direct_supported_pointer(base_type) ||
+                    !direct_type_is_integer(mir_function_value_type(func, inst->as.gep.index)) ||
+                    !elem || !direct_scalar_type(elem) ||
+                    !mir_x86_64_direct_supported_pointer(result_type) ||
+                    !(direct_same_type(result_type, base_type) ||
+                      direct_same_type(result_type->as.ptr.pointee, elem))) {
+                    free(defined);
+                    return direct_fail(diag, inst, "address calculation is not supported");
+                }
+                break;
+            }
+            case MIR_GET_FIELD_PTR: {
+                MirType* base_type = mir_function_value_type(func, inst->as.gep.base);
+                MirType* st = (base_type && base_type->kind == MIR_TYPE_PTR) ? base_type->as.ptr.pointee : NULL;
+                MirType* field = NULL;
+                operands[0] = inst->as.gep.base;
+                operand_count = 1;
+                if (st && st->kind == MIR_TYPE_STRUCT &&
+                    inst->as.gep.field_index >= 0 &&
+                    inst->as.gep.field_index < st->as.strct.n_fields)
+                    field = st->as.strct.fields[inst->as.gep.field_index];
+                if (!field || !mir_x86_64_direct_supported_object(field) ||
+                    !mir_x86_64_direct_supported_pointer(result_type) ||
+                    !direct_same_type(result_type->as.ptr.pointee, field)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "field address is not supported");
+                }
+                break;
+            }
             default:
                 free(defined);
                 return direct_fail(diag, inst, "unsupported instruction");
@@ -560,10 +952,8 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
 
         switch (inst->opcode) {
             case MIR_COPY:
-                if (!result_type || !lhs_type ||
-                    !(direct_type_is_integer(result_type) ||
-                      result_type->kind == MIR_TYPE_BOOL) ||
-                    result_type->kind != lhs_type->kind) {
+                if (!direct_same_type(result_type, lhs_type) ||
+                    !direct_value_type(result_type)) {
                     free(defined);
                     return direct_fail(diag, inst, "copy changes its value type");
                 }
@@ -624,9 +1014,14 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 break;
             }
             case MIR_RET:
-                if (!lhs_type || lhs_type->kind != func->return_type->kind) {
+                if (!direct_same_type(lhs_type, func->return_type)) {
                     free(defined);
                     return direct_fail(diag, inst, "return value type mismatch");
+                }
+                if (mir_x86_64_direct_supported_pointer(func->return_type) &&
+                    direct_pointer_escapes(func, inst->as.ret.value)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "pointer escapes its frame");
                 }
                 saw_return = true;
                 terminated = true;
@@ -649,6 +1044,7 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
             }
             defined[inst->result] = 1;
         } else if (inst->opcode != MIR_NOP && inst->opcode != MIR_DEBUGLOC &&
+                   inst->opcode != MIR_STORE &&
                    inst->opcode != MIR_RET && inst->opcode != MIR_RET_VOID &&
                    inst->opcode != MIR_BR && inst->opcode != MIR_CONDBR &&
                    !(inst->opcode == MIR_CALL && inst->type &&
@@ -702,6 +1098,24 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                     uses[1] = inst->as.binary.rhs;
                     nuses = 2;
                     break;
+                case MIR_LOAD:
+                    uses[0] = inst->as.mem.ptr;
+                    nuses = 1;
+                    break;
+                case MIR_STORE:
+                    uses[0] = inst->as.mem.ptr;
+                    uses[1] = inst->as.mem.value;
+                    nuses = 2;
+                    break;
+                case MIR_GET_ELEM_PTR:
+                    uses[0] = inst->as.gep.base;
+                    uses[1] = inst->as.gep.index;
+                    nuses = 2;
+                    break;
+                case MIR_GET_FIELD_PTR:
+                    uses[0] = inst->as.gep.base;
+                    nuses = 1;
+                    break;
                 case MIR_CALL:
                     for (int a = 0; a < inst->as.call.n_args; a++) {
                         MirValueId id = inst->as.call.args[a];
@@ -732,6 +1146,20 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
         }
     }
     free(defined);
+    {
+        size_t raw = 0;
+        size_t aligned_frame = 0;
+        if (!mir_x86_64_direct_local_end(func, &raw)) {
+            fprintf(diag, "MIR_CAPABILITY: direct x86-64 frame size overflows\n");
+            return false;
+        }
+        if (direct_frame_exceeds_guard_page(func, &aligned_frame)) {
+            fprintf(diag,
+                    "MIR_CAPABILITY: direct x86-64 frame of %zu bytes exceeds the %u-byte guard-page limit\n",
+                    aligned_frame, MIR_X86_64_DIRECT_FRAME_LIMIT);
+            return false;
+        }
+    }
     return true;
 }
 

@@ -1490,23 +1490,23 @@ static void test_rejections(void) {
 
     module = module_with_main(&i64, &b);
     param.name = "p";
-    param.type = mir_type_ptr(module, i64);
+    param.type = mir_type_ptr(module, mir_type_f64(module));
     param.value_id = 0;
     fn = mir_module_add_function(module, "take", i64, &param, 1);
     mir_function_add_block(fn, "entry");
     mir_builder_init(&b, module, fn);
     mir_builder_set_block(&b, fn->entry_block);
     mir_build_ret(&b, mir_build_const_int(&b, 1, i64));
-    expect_reject("abi_ptr_param", module, "scalar");
+    expect_reject("abi_ptr_param", module, "scalar or pointer");
 
     module = mir_module_create("ptrret");
     i64 = mir_type_i64(module);
-    fn = mir_module_add_function(module, "main", mir_type_ptr(module, i64), NULL, 0);
+    fn = mir_module_add_function(module, "main", mir_type_ptr(module, mir_type_f64(module)), NULL, 0);
     mir_function_add_block(fn, "entry");
     mir_builder_init(&b, module, fn);
     mir_builder_set_block(&b, fn->entry_block);
     mir_build_ret(&b, mir_build_const_int(&b, 1, i64));
-    expect_reject("abi_ptr_ret", module, "scalar");
+    expect_reject("abi_ptr_ret", module, "scalar or pointer");
 }
 
 static void test_lifecycle(void) {

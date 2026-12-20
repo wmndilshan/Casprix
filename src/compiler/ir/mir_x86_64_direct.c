@@ -26,6 +26,7 @@ typedef struct DirectEmit {
     bool fail_shift;
     const char* externs[64];
     int n_externs;
+    size_t* alloca_disp;
 } DirectEmit;
 
 #if defined(_WIN32)
@@ -116,6 +117,129 @@ size_t mir_x86_64_direct_outgoing_bytes(const MirFunction* func) {
     if (bytes > SIZE_MAX - 15u) return SIZE_MAX;
     if (bytes == 0) return 0;
     return (bytes + 15u) & ~(size_t)15u;
+}
+
+static bool align_up_size(size_t value, size_t align, size_t* out) {
+    size_t mask;
+    if (!out || align == 0 || (align & (align - 1u)) != 0) return false;
+    mask = align - 1u;
+    if (value > SIZE_MAX - mask) return false;
+    *out = (value + mask) & ~mask;
+    return true;
+}
+
+static bool object_scalar(MirType* type) {
+    return type && (type->kind == MIR_TYPE_BOOL || mir_type_is_integer(type));
+}
+
+bool mir_x86_64_direct_supported_object(MirType* type) {
+    int i;
+    if (!type) return false;
+    if (object_scalar(type)) return mir_type_size(type) > 0 && mir_type_align(type) > 0;
+    if (type->kind == MIR_TYPE_ARRAY) {
+        if (type->as.array.count < 1 || !object_scalar(type->as.array.elem)) return false;
+        if (mir_type_size(type->as.array.elem) <= 0) return false;
+        if ((size_t)mir_type_size(type->as.array.elem) >
+            SIZE_MAX / (size_t)type->as.array.count) return false;
+        return true;
+    }
+    if (type->kind != MIR_TYPE_STRUCT || type->as.strct.n_fields < 1 ||
+        !type->as.strct.fields) return false;
+    for (i = 0; i < type->as.strct.n_fields; i++) {
+        MirType* field = type->as.strct.fields[i];
+        if (!object_scalar(field) &&
+            !(field && field->kind == MIR_TYPE_ARRAY &&
+              field->as.array.count >= 1 && object_scalar(field->as.array.elem)))
+            return false;
+    }
+    return type->as.strct.size > 0 && type->as.strct.align > 0;
+}
+
+bool mir_x86_64_direct_supported_pointer(MirType* type) {
+    return type && type->kind == MIR_TYPE_PTR &&
+           mir_x86_64_direct_supported_object(type->as.ptr.pointee);
+}
+
+static bool object_measure(MirType* type, int count, size_t* size_out, size_t* align_out) {
+    size_t bytes;
+    size_t align;
+    if (!mir_x86_64_direct_supported_object(type) || count < 1) return false;
+    if (type->kind == MIR_TYPE_ARRAY) {
+        size_t elem = (size_t)mir_type_size(type->as.array.elem);
+        align = (size_t)mir_type_align(type->as.array.elem);
+        if (elem == 0 || (size_t)type->as.array.count > SIZE_MAX / elem) return false;
+        bytes = elem * (size_t)type->as.array.count;
+    } else {
+        bytes = (size_t)mir_type_size(type);
+        align = (size_t)mir_type_align(type);
+    }
+    if (bytes == 0 || align == 0 || align > 16u || (align & (align - 1u)) != 0)
+        return false;
+    if (bytes > SIZE_MAX / (size_t)count) return false;
+    if (size_out) *size_out = bytes * (size_t)count;
+    if (align_out) *align_out = align;
+    return true;
+}
+
+static int count_phis_local(const MirBlock* block) {
+    int n = 0;
+    for (const MirInst* inst = block ? block->first : NULL;
+         inst && inst->opcode == MIR_PHI; inst = inst->next) n++;
+    return n;
+}
+
+bool mir_x86_64_direct_local_end(const MirFunction* func, size_t* end_out) {
+    int max_phis = 0;
+    size_t slots;
+    size_t end;
+    if (end_out) *end_out = 0;
+    if (!func) return false;
+    for (const MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+        int n = count_phis_local(bb);
+        if (n > max_phis) max_phis = n;
+    }
+    if ((size_t)max_phis > SIZE_MAX / 8u ||
+        (size_t)func->next_value_id > (SIZE_MAX / 8u) - (size_t)max_phis)
+        return false;
+    slots = ((size_t)func->next_value_id + (size_t)max_phis) * 8u;
+    end = slots;
+    for (const MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+        for (const MirInst* inst = bb->first; inst; inst = inst->next) {
+            size_t size = 0;
+            size_t align = 0;
+            size_t top = 0;
+            if (inst->opcode != MIR_ALLOCA) continue;
+            if (bb != func->entry_block) return false;
+            if (!object_measure(inst->as.alloca.alloc_type, inst->as.alloca.count,
+                                &size, &align))
+                return false;
+            if (size > SIZE_MAX - end) return false;
+            if (!align_up_size(end + size, align, &top)) return false;
+            end = top;
+        }
+    }
+    if (end_out) *end_out = end;
+    return true;
+}
+
+static bool field_byte_offset(MirType* st, int index, size_t* offset_out) {
+    size_t cursor = 0;
+    int i;
+    if (!st || st->kind != MIR_TYPE_STRUCT || index < 0 || index >= st->as.strct.n_fields)
+        return false;
+    for (i = 0; i <= index; i++) {
+        size_t align = (size_t)mir_type_align(st->as.strct.fields[i]);
+        size_t size = (size_t)mir_type_size(st->as.strct.fields[i]);
+        size_t aligned = 0;
+        if (!align_up_size(cursor, align, &aligned)) return false;
+        if (i == index) {
+            if (offset_out) *offset_out = aligned;
+            return true;
+        }
+        if (size > SIZE_MAX - aligned) return false;
+        cursor = aligned + size;
+    }
+    return false;
 }
 
 static bool emit_load(FILE* out, const char* reg, MirValueId value) {
@@ -280,6 +404,8 @@ static bool emit_fail(DirectEmit* em, const char* label) {
 }
 
 static bool emit_store_normalized(DirectEmit* em, MirValueId result, MirType* type) {
+    if (mir_x86_64_direct_supported_pointer(type))
+        return emit_store_id(em->out, result);
     return emit_normalize_rax(em->out, type) && emit_store_id(em->out, result);
 }
 
@@ -440,6 +566,95 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
                                     "    pop rbp\n    ret\n") >= 0;
         case MIR_CALL:
             return emit_call(em, func, inst);
+        case MIR_ALLOCA: {
+            size_t disp;
+            if (!em->alloca_disp || inst->result >= func->next_value_id) return false;
+            disp = em->alloca_disp[inst->result];
+            if (disp == 0 || disp > 2147483647u) return false;
+            if (fprintf(em->out, "    lea rax, [rbp - %" PRIu64 "]\n", (uint64_t)disp) < 0)
+                return false;
+            return emit_store_id(em->out, inst->result);
+        }
+        case MIR_LOAD: {
+            MirType* loaded = inst->type;
+            if (!emit_load(em->out, "rax", inst->as.mem.ptr)) return false;
+            if (loaded && loaded->kind == MIR_TYPE_BOOL) {
+                if (fprintf(em->out, "    movzx eax, byte [rax]\n    and eax, 1\n") < 0)
+                    return false;
+            } else if (loaded && loaded->kind == MIR_TYPE_I8) {
+                if (fprintf(em->out, "    movsx rax, byte [rax]\n") < 0) return false;
+            } else if (loaded && loaded->kind == MIR_TYPE_U8) {
+                if (fprintf(em->out, "    movzx rax, byte [rax]\n") < 0) return false;
+            } else if (loaded && loaded->kind == MIR_TYPE_I16) {
+                if (fprintf(em->out, "    movsx rax, word [rax]\n") < 0) return false;
+            } else if (loaded && loaded->kind == MIR_TYPE_U16) {
+                if (fprintf(em->out, "    movzx rax, word [rax]\n") < 0) return false;
+            } else if (loaded && loaded->kind == MIR_TYPE_I32) {
+                if (fprintf(em->out, "    movsxd rax, dword [rax]\n") < 0) return false;
+            } else if (loaded && loaded->kind == MIR_TYPE_U32) {
+                if (fprintf(em->out, "    mov eax, dword [rax]\n") < 0) return false;
+            } else if (loaded && (loaded->kind == MIR_TYPE_I64 || loaded->kind == MIR_TYPE_U64 ||
+                                  mir_x86_64_direct_supported_pointer(loaded))) {
+                if (fprintf(em->out, "    mov rax, qword [rax]\n") < 0) return false;
+            } else {
+                return false;
+            }
+            return emit_store_id(em->out, inst->result);
+        }
+        case MIR_STORE: {
+            MirType* stored = mir_function_value_type(func, inst->as.mem.value);
+            const char* width = "qword";
+            if (!emit_load(em->out, "r10", inst->as.mem.ptr)) return false;
+            if (!emit_load(em->out, "rax", inst->as.mem.value)) return false;
+            if (!stored) return false;
+            if (stored->kind == MIR_TYPE_BOOL) {
+                if (fprintf(em->out, "    and eax, 1\n    mov byte [r10], al\n") < 0)
+                    return false;
+                return true;
+            }
+            if (stored->kind == MIR_TYPE_I8 || stored->kind == MIR_TYPE_U8) width = "byte";
+            else if (stored->kind == MIR_TYPE_I16 || stored->kind == MIR_TYPE_U16) width = "word";
+            else if (stored->kind == MIR_TYPE_I32 || stored->kind == MIR_TYPE_U32) width = "dword";
+            else if (stored->kind == MIR_TYPE_I64 || stored->kind == MIR_TYPE_U64 ||
+                     mir_x86_64_direct_supported_pointer(stored)) width = "qword";
+            else return false;
+            if (stored->kind == MIR_TYPE_I8 || stored->kind == MIR_TYPE_U8) {
+                return fprintf(em->out, "    mov %s [r10], al\n", width) >= 0;
+            }
+            if (stored->kind == MIR_TYPE_I16 || stored->kind == MIR_TYPE_U16) {
+                return fprintf(em->out, "    mov %s [r10], ax\n", width) >= 0;
+            }
+            if (stored->kind == MIR_TYPE_I32 || stored->kind == MIR_TYPE_U32) {
+                return fprintf(em->out, "    mov %s [r10], eax\n", width) >= 0;
+            }
+            return fprintf(em->out, "    mov %s [r10], rax\n", width) >= 0;
+        }
+        case MIR_GET_ELEM_PTR: {
+            MirType* base = mir_function_value_type(func, inst->as.gep.base);
+            MirType* elem = (base && base->kind == MIR_TYPE_PTR) ? base->as.ptr.pointee : NULL;
+            int scale;
+            if (elem && elem->kind == MIR_TYPE_ARRAY) elem = elem->as.array.elem;
+            scale = elem ? mir_type_size(elem) : 0;
+            if (scale < 1) return false;
+            if (!emit_load(em->out, "r10", inst->as.gep.base)) return false;
+            if (!emit_load(em->out, "rax", inst->as.gep.index)) return false;
+            if (scale != 1 &&
+                fprintf(em->out, "    imul rax, rax, %d\n", scale) < 0) return false;
+            if (fprintf(em->out, "    add rax, r10\n") < 0) return false;
+            return emit_store_id(em->out, inst->result);
+        }
+        case MIR_GET_FIELD_PTR: {
+            MirType* base = mir_function_value_type(func, inst->as.gep.base);
+            MirType* st = (base && base->kind == MIR_TYPE_PTR) ? base->as.ptr.pointee : NULL;
+            size_t offset = 0;
+            if (!field_byte_offset(st, inst->as.gep.field_index, &offset)) return false;
+            if (offset > (size_t)st->as.strct.size) return false;
+            if (!emit_load(em->out, "rax", inst->as.gep.base)) return false;
+            if (offset != 0 &&
+                fprintf(em->out, "    add rax, %" PRIu64 "\n", (uint64_t)offset) < 0)
+                return false;
+            return emit_store_id(em->out, inst->result);
+        }
         default:
             return false;
     }
@@ -447,6 +662,7 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
 
 static bool emit_normalize_param(FILE* out, MirType* type) {
     if (!type) return false;
+    if (mir_x86_64_direct_supported_pointer(type)) return true;
     if (type->kind == MIR_TYPE_BOOL)
         return fprintf(out, "    and eax, 1\n") >= 0;
     return emit_normalize_rax(out, type);
@@ -602,16 +818,47 @@ static bool emit_one_function(DirectEmit* em, MirFunction* func) {
     if (temp_base > UINT32_MAX - (uint32_t)max_phis) return false;
     if ((size_t)max_phis > (SIZE_MAX / 8u) ||
         (size_t)temp_base > (SIZE_MAX / 8u) - (size_t)max_phis) return false;
-    raw_frame = ((size_t)temp_base + (size_t)max_phis) * 8u;
+    if (!mir_x86_64_direct_local_end(func, &raw_frame)) return false;
+    if (func->next_value_id > 0) {
+        em->alloca_disp = (size_t*)calloc(func->next_value_id, sizeof(size_t));
+        if (!em->alloca_disp) return false;
+        {
+            size_t end = ((size_t)temp_base + (size_t)max_phis) * 8u;
+            for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+                for (MirInst* inst = bb->first; inst; inst = inst->next) {
+                    size_t size = 0;
+                    size_t align = 0;
+                    size_t top = 0;
+                    if (inst->opcode != MIR_ALLOCA) continue;
+                    if (!object_measure(inst->as.alloca.alloc_type, inst->as.alloca.count,
+                                        &size, &align)) {
+                        free(em->alloca_disp);
+                        em->alloca_disp = NULL;
+                        return false;
+                    }
+                    if (size > SIZE_MAX - end || !align_up_size(end + size, align, &top)) {
+                        free(em->alloca_disp);
+                        em->alloca_disp = NULL;
+                        return false;
+                    }
+                    em->alloca_disp[inst->result] = top;
+                    end = top;
+                }
+            }
+        }
+    }
     outgoing = mir_x86_64_direct_outgoing_bytes(func);
     if (!mir_x86_64_direct_compute_frame_with_outgoing(raw_frame, outgoing, &frame_size))
-        return false;
-    if (strcmp(func->name, "main") != 0) {
-        if (fprintf(out, "global %s\n", func->name) < 0) return false;
+        ok = false;
+    if (ok && strcmp(func->name, "main") != 0) {
+        if (fprintf(out, "global %s\n", func->name) < 0) ok = false;
     }
     for (MirBlock* bb = func->block_list; ok && bb; bb = bb->next_block) {
         char label[128];
-        if (!block_label(label, sizeof(label), func, bb)) return false;
+        if (!block_label(label, sizeof(label), func, bb)) {
+            ok = false;
+            break;
+        }
         if (bb == func->entry_block) {
             ok = fprintf(out, "%s:\n    push rbp\n    mov rbp, rsp\n", label) >= 0;
             if (ok && frame_size)
@@ -629,6 +876,8 @@ static bool emit_one_function(DirectEmit* em, MirFunction* func) {
             ok = emit_instruction(em, func, inst);
         }
     }
+    free(em->alloca_disp);
+    em->alloca_disp = NULL;
     return ok;
 }
 

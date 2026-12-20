@@ -200,6 +200,20 @@ static MirType* lower_type_info(MirLowerCtx* ctx, TypeInfo* info) {
         return NULL;
     }
 
+    if (info->base == TYPE_STATIC_ARRAY) {
+        MirType* elem;
+        if (!info->element_type || info->static_size < 1) {
+            ctx->error_count++;
+            return mir_type_void(ctx->module);
+        }
+        elem = lower_type_info(ctx, info->element_type);
+        if (!elem) {
+            ctx->error_count++;
+            return mir_type_void(ctx->module);
+        }
+        return mir_type_array(ctx->module, elem, info->static_size);
+    }
+
     if (info->base == TYPE_FUNC) {
         MirType* ret_type = info->return_type
             ? lower_type_info(ctx, info->return_type)
@@ -516,6 +530,13 @@ static MirValueId lower_variable(MirLowerCtx* ctx, Expr* expr) {
         mir_build_store(&ctx->builder, alloca_id, cleared);
         arc_owned_mark_moved(ctx, alloca_id);
         return mir_build_move(&ctx->builder, loaded);
+    }
+
+    /* The alloca result is the object's address. Aggregates have no scalar
+     * SSA form, so a use of the variable is that address. */
+    if (var_type && (var_type->kind == MIR_TYPE_ARRAY ||
+                     var_type->kind == MIR_TYPE_STRUCT)) {
+        return alloca_id;
     }
 
     return mir_build_load(&ctx->builder, alloca_id,
@@ -907,6 +928,12 @@ static MirValueId lower_member_access(MirLowerCtx* ctx, Expr* expr) {
     }
 }
 
+/* Heap arrays keep a length word in slot 0, so their source indexes are
+ * biased by one. Static arrays and slices are zero-based. */
+static bool index_uses_length_slot(DataType dt) {
+    return dt != TYPE_SLICE && dt != TYPE_STATIC_ARRAY;
+}
+
 static MirValueId lower_index(MirLowerCtx* ctx, Expr* expr) {
     IndexExpr* idx = &expr->as.index;
     MirValueId base = lower_expr(ctx, idx->array);
@@ -917,13 +944,19 @@ static MirValueId lower_index(MirLowerCtx* ctx, Expr* expr) {
         /* MIR represents slices as a pointer to their first element. The
          * source array owns the backing storage for the expression lifetime. */
         MirValueId start = lower_expr(ctx, idx->index->as.binary.left);
-        MirValueId one = mir_build_const_int(&ctx->builder, 1, int_type);
-        start = mir_build_add(&ctx->builder, start, one);
+        if (index_uses_length_slot(idx->array->data_type)) {
+            MirType* start_type = mir_function_value_type(ctx->builder.func, start);
+            MirValueId one = mir_build_const_int(&ctx->builder, 1,
+                                                 start_type ? start_type : int_type);
+            start = mir_build_add(&ctx->builder, start, one);
+        }
         return mir_build_get_elem_ptr(&ctx->builder, base, start);
     }
     MirValueId index = lower_expr(ctx, idx->index);
-    if (idx->array->data_type != TYPE_SLICE) {
-        MirValueId one = mir_build_const_int(&ctx->builder, 1, int_type);
+    if (index_uses_length_slot(idx->array->data_type)) {
+        MirType* index_type = mir_function_value_type(ctx->builder.func, index);
+        MirValueId one = mir_build_const_int(&ctx->builder, 1,
+                                             index_type ? index_type : int_type);
         index = mir_build_add(&ctx->builder, index, one);
     }
     MirValueId elem_ptr = mir_build_get_elem_ptr(&ctx->builder, base, index);
@@ -1318,9 +1351,10 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
         /* Array element assignment: arr[i] = value */
         MirValueId base = lower_expr(ctx, assign->target->as.index.array);
         MirValueId idx = lower_expr(ctx, assign->target->as.index.index);
-        if (assign->target->as.index.array->data_type != TYPE_SLICE) {
+        if (index_uses_length_slot(assign->target->as.index.array->data_type)) {
+            MirType* index_type = mir_function_value_type(ctx->builder.func, idx);
             MirValueId one = mir_build_const_int(&ctx->builder, 1,
-                                                 mir_type_i64(ctx->module));
+                index_type ? index_type : mir_type_i64(ctx->module));
             idx = mir_build_add(&ctx->builder, idx, one);
         }
         MirValueId elem_ptr = mir_build_get_elem_ptr(&ctx->builder, base, idx);

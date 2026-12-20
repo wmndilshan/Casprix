@@ -1,5 +1,6 @@
 #include "mir_backend.h"
 #include <ctype.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -194,13 +195,22 @@ static void c_emit_decl_for_value(FILE* out, MirFunction* func, MirValueId id) {
 
     if (inst->opcode == MIR_ALLOCA) {
         char ptr_buf[64];
-        int bytes = mir_type_size(inst->as.alloca.alloc_type);
-        int words;
-        if (bytes <= 0) bytes = 8;
-        words = (bytes + 7) / 8;
-        if (words <= 0) words = 1;
+        int count = inst->as.alloca.count > 0 ? inst->as.alloca.count : 1;
+        int one = mir_type_size(inst->as.alloca.alloc_type);
+        int align = mir_type_align(inst->as.alloca.alloc_type);
+        int bytes;
+        if (one < 1) one = 1;
+        if (align < 1 || (align & (align - 1)) != 0) align = 1;
+        if (align > 16) align = 16;
+        if (count < 1 || one > INT_MAX / count) {
+            fprintf(out, "#error allocation size overflow\n");
+            one = 1;
+            count = 1;
+        }
+        bytes = one * count;
         c_type_name(inst->type, ptr_buf, sizeof(ptr_buf));
-        fprintf(out, "    uint64_t cpx_v%u_storage[%d] = {0};\n", id, words);
+        fprintf(out, "    _Alignas(%d) unsigned char cpx_v%u_storage[%d] = {0};\n",
+                align, id, bytes);
         fprintf(out, "    %s cpx_v%u = (%s)cpx_v%u_storage;\n", ptr_buf, id, ptr_buf, id);
         return;
     }
@@ -563,27 +573,52 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
                 fprintf(data->out, ";\n");
                 break;
             }
-            fprintf(data->out, "    *((%s*)", type_buf);
-            c_emit_value(data->out, func, inst->as.mem.ptr, NULL);
-            fprintf(data->out, ") = ");
+            /* memcpy keeps the access defined when storage is an unsigned
+             * char object. A typed pointer cast would be an effective-type
+             * violation under C strict aliasing. */
+            fprintf(data->out, "    { %s cpx_tmp = ", type_buf);
             c_emit_value(data->out, func, inst->as.mem.value, value_type);
-            fprintf(data->out, ";\n");
+            fprintf(data->out, "; memcpy(");
+            c_emit_value(data->out, func, inst->as.mem.ptr, NULL);
+            fprintf(data->out, ", &cpx_tmp, sizeof cpx_tmp); }\n");
             break;
         case MIR_LOAD:
             c_type_name(inst->type, type_buf, sizeof(type_buf));
-            fprintf(data->out, "    cpx_v%u = *((%s*)", inst->result, type_buf);
+            fprintf(data->out, "    { %s cpx_tmp; memcpy(&cpx_tmp, ", type_buf);
             c_emit_value(data->out, func, inst->as.mem.ptr, NULL);
-            fprintf(data->out, ");\n");
+            fprintf(data->out, ", sizeof cpx_tmp); cpx_v%u = cpx_tmp; }\n",
+                    inst->result);
             break;
-        case MIR_GET_FIELD_PTR:
+        case MIR_GET_FIELD_PTR: {
+            MirType* base_type = mir_function_value_type(func, inst->as.gep.base);
+            MirType* st = (base_type && base_type->kind == MIR_TYPE_PTR)
+                ? base_type->as.ptr.pointee : NULL;
+            int off = inst->as.gep.field_index * 8;
+            if (st && st->kind == MIR_TYPE_STRUCT &&
+                inst->as.gep.field_index >= 0 &&
+                inst->as.gep.field_index < st->as.strct.n_fields) {
+                int cursor = 0;
+                for (int i = 0; i <= inst->as.gep.field_index; i++) {
+                    int al = mir_type_align(st->as.strct.fields[i]);
+                    int sz = mir_type_size(st->as.strct.fields[i]);
+                    if (al < 1) al = 1;
+                    cursor = (cursor + al - 1) & ~(al - 1);
+                    if (i == inst->as.gep.field_index) { off = cursor; break; }
+                    if (sz > 0) cursor += sz;
+                }
+            }
             fprintf(data->out, "    cpx_v%u = (void*)((uint8_t*)", inst->result);
             c_emit_value(data->out, func, inst->as.gep.base, NULL);
-            fprintf(data->out, " + (%d * 8));\n", inst->as.gep.field_index);
+            fprintf(data->out, " + %d);\n", off);
             break;
+        }
         case MIR_GET_ELEM_PTR: {
             MirType* base_type = mir_function_value_type(func, inst->as.gep.base);
             MirType* elem_type = (base_type && base_type->kind == MIR_TYPE_PTR) ? base_type->as.ptr.pointee : NULL;
-            int elem_size = mir_type_size(elem_type);
+            int elem_size;
+            if (elem_type && elem_type->kind == MIR_TYPE_ARRAY)
+                elem_type = elem_type->as.array.elem;
+            elem_size = mir_type_size(elem_type);
             if (elem_size <= 0) elem_size = 8;
             fprintf(data->out, "    cpx_v%u = (void*)((uint8_t*)", inst->result);
             c_emit_value(data->out, func, inst->as.gep.base, NULL);

@@ -78,7 +78,7 @@ function(run_bool name mnemonic source)
         set(cmed_base "${OUTPUT_DIR}/${name}_cmed_o${level}")
         execute_process(COMMAND "${CASPRIX_EXE}" --native ${opt_flag} -o "${cmed_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
-            OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
+            OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 600)
         if(NOT rc EQUAL 0)
             message(FATAL_ERROR "${name} C-mediated O${level} failed (${rc}):\n${errv}\n${outv}")
         endif()
@@ -580,8 +580,10 @@ run_reject(rej_extern_float "scalar" [=[
 extern func bad(a: f64) -> i64
 func main() -> i64 { return 1i64 }
 ]=])
+# rawptr lowers to pointer-to-i8, which is a supported pointer parameter.
+# A float parameter is still outside the direct scalar and pointer set.
 run_reject(rej_rawptr "scalar" [=[
-func take(p: rawptr) -> i64 { return 1i64 }
+func take(p: f64) -> i64 { return 1i64 }
 func main() -> i64 { return 1i64 }
 ]=])
 

@@ -29,6 +29,7 @@ typedef struct {
     int    local_count;
     int    local_capacity;
     int    frame_size;       /* Total bytes allocated for locals (rounded up to 16) */
+    int    error_count;      /* Fail-closed diagnostics; pipeline must not link */
     
     /* Codegen-time Drop Planner for emitting ARC releases */
     DropPlanner drop_ctx;

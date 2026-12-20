@@ -267,6 +267,7 @@ int mir_type_size(MirType* t) {
         case MIR_TYPE_MUT_REF:
         case MIR_TYPE_FUNC:     return 8;  /* 64-bit pointers */
         case MIR_TYPE_STRUCT:   return t->as.strct.size;
+        /* Byte size. Supported memory backends must use this size. */
         case MIR_TYPE_ARRAY:    return mir_type_size(t->as.array.elem) * t->as.array.count;
         case MIR_TYPE_SLICE:    return 16; /* ptr + len */
         case MIR_TYPE_AGGREGATE: return 0; /* depends on usage */

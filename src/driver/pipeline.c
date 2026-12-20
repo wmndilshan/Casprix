@@ -866,11 +866,19 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
             result = 74; goto done;
         }
         AssemblyGenerator asm_gen;
+        int legacy_errors;
+        int legacy_strings;
         init_asm_generator(&asm_gen, output, NULL);
         generate_assembly(&asm_gen, ctx.statements, ctx.stmt_count, ctx.analyzer.symbols);
+        legacy_errors = asm_gen.error_count;
+        legacy_strings = asm_gen.string_size;
         free_asm_generator(&asm_gen);
         fclose(output);
-        if (!g_config.compact_output) CPX_INFO("Assembly: %s (%d strings)", output_file_path, asm_gen.string_size);
+        if (legacy_errors > 0) {
+            result = 74;
+            goto done;
+        }
+        if (!g_config.compact_output) CPX_INFO("Assembly: %s (%d strings)", output_file_path, legacy_strings);
     }
     perf_end(&g_diag.perf);
     if (!g_config.compact_output) debug_phase_end("Code Generation");

@@ -430,6 +430,10 @@ struct MirFunction {
     /* For const-eval: is this function constexpr? */
     bool            is_constexpr;
     bool            is_extern;
+    /* Explicit contract: pointer parameters are borrowed for the call only.
+     * Default false. A void or integer return does not imply this, and
+     * production code does not infer it from a function name. */
+    bool            noncapturing;
     bool            is_async;
 
     MirModule*      parent;
@@ -627,6 +631,7 @@ MirValueId mir_build_sitofp(MirBuilder* b, MirValueId val, MirType* target);
 MirValueId mir_build_fptosi(MirBuilder* b, MirValueId val, MirType* target);
 
 /* Ownership / safety */
+MirValueId mir_build_copy(MirBuilder* b, MirValueId source);
 MirValueId mir_build_borrow(MirBuilder* b, MirValueId source);
 MirValueId mir_build_borrow_mut(MirBuilder* b, MirValueId source);
 MirValueId mir_build_move(MirBuilder* b, MirValueId source);

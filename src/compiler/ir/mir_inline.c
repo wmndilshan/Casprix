@@ -72,10 +72,51 @@ static int count_insts(MirFunction* func) {
     return n;
 }
 
+/* Same objects the direct backend can place in a fixed frame. Kept local so
+ * the inliner does not depend on the native backend. A pointer slot is not
+ * one of those objects; inlining it would hide the original call. */
+static bool inline_object_ok(MirType* type) {
+    if (!type) return false;
+    if (type->kind == MIR_TYPE_BOOL || mir_type_is_integer(type))
+        return mir_type_size(type) > 0;
+    if (type->kind == MIR_TYPE_ARRAY) {
+        return type->as.array.count >= 1 &&
+               inline_object_ok(type->as.array.elem) &&
+               (type->as.array.elem->kind == MIR_TYPE_BOOL ||
+                mir_type_is_integer(type->as.array.elem));
+    }
+    if (type->kind == MIR_TYPE_STRUCT && type->as.strct.n_fields >= 1 &&
+        type->as.strct.fields) {
+        for (int i = 0; i < type->as.strct.n_fields; i++) {
+            MirType* field = type->as.strct.fields[i];
+            if (!field) return false;
+            if (field->kind == MIR_TYPE_ARRAY) {
+                if (!inline_object_ok(field)) return false;
+            } else if (field->kind != MIR_TYPE_BOOL && !mir_type_is_integer(field)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool callee_objects_supported(MirFunction* callee) {
+    for (MirBlock* bb = callee->block_list; bb; bb = bb->next_block) {
+        for (MirInst* inst = bb->first; inst; inst = inst->next) {
+            if (inst->opcode == MIR_ALLOCA &&
+                !inline_object_ok(inst->as.alloca.alloc_type))
+                return false;
+        }
+    }
+    return true;
+}
+
 static bool is_inlinable(MirFunction* callee, MirInlineConfig config) {
     if (!callee || callee->is_extern) return false;
     if (!callee->entry_block) return false;  /* empty function */
     if (is_recursive(callee)) return false;
+    if (!callee_objects_supported(callee)) return false;
 
     int inst_count = count_insts(callee);
     if (inst_count > config.max_inst_count) return false;
@@ -361,6 +402,112 @@ static MirInst* clone_inst(MirArena* arena, MirInst* src,
  *              | ... callee body ... | merge_bb: phi(ret_val) | continue: ...
  * ================================================================ */
 
+static void unlink_inst(MirBlock* block, MirInst* inst) {
+    if (inst->prev) inst->prev->next = inst->next;
+    else block->first = inst->next;
+    if (inst->next) inst->next->prev = inst->prev;
+    else block->last = inst->prev;
+    if (block->inst_count > 0) block->inst_count--;
+    inst->prev = NULL;
+    inst->next = NULL;
+}
+
+static MirInst* inline_def(MirFunction* fn, MirValueId id) {
+    for (MirBlock* bb = fn->block_list; bb; bb = bb->next_block) {
+        for (MirInst* inst = bb->first; inst; inst = inst->next) {
+            if (inst->result == id) return inst;
+        }
+    }
+    return NULL;
+}
+
+static bool inline_from_entry_alloca(MirFunction* fn, MirValueId id, unsigned char* seen) {
+    MirInst* def;
+    if (!fn || id == MIR_VALUE_NONE || id >= fn->next_value_id || seen[id]) return false;
+    seen[id] = 1;
+    def = inline_def(fn, id);
+    if (!def) return false;
+    if (def->opcode == MIR_ALLOCA) {
+        if (!fn->entry_block) return false;
+        for (MirInst* inst = fn->entry_block->first; inst; inst = inst->next)
+            if (inst == def) return true;
+        return false;
+    }
+    if (def->opcode == MIR_COPY || def->opcode == MIR_MOVE ||
+        def->opcode == MIR_BORROW || def->opcode == MIR_BORROW_MUT)
+        return inline_from_entry_alloca(fn, def->as.transfer.source, seen);
+    if (def->opcode == MIR_CAST || def->opcode == MIR_BITCAST)
+        return inline_from_entry_alloca(fn, def->as.unary.operand, seen);
+    if (def->opcode == MIR_GET_ELEM_PTR || def->opcode == MIR_GET_FIELD_PTR)
+        return inline_from_entry_alloca(fn, def->as.gep.base, seen);
+    if (def->opcode == MIR_PHI) {
+        for (int e = 0; e < def->as.phi.n_edges; e++) {
+            if (inline_from_entry_alloca(fn, def->as.phi.edges[e].value, seen))
+                return true;
+        }
+    }
+    return false;
+}
+
+/* An address that leaves the callee cannot share one hoisted caller slot.
+ * Leaving it at the inlined site makes the fixed-frame backend reject the
+ * function instead of extending the object's lifetime. */
+static bool inlined_alloca_escapes(MirFunction* callee) {
+    unsigned char* seen;
+    bool escapes = false;
+    if (!callee || callee->next_value_id <= 0) return true;
+    seen = (unsigned char*)calloc((size_t)callee->next_value_id, 1);
+    if (!seen) return true;
+    for (MirBlock* bb = callee->block_list; bb && !escapes; bb = bb->next_block) {
+        for (MirInst* inst = bb->first; inst && !escapes; inst = inst->next) {
+            if (inst->opcode == MIR_RET && inst->as.ret.value != MIR_VALUE_NONE) {
+                memset(seen, 0, (size_t)callee->next_value_id);
+                escapes = inline_from_entry_alloca(callee, inst->as.ret.value, seen);
+            } else if (inst->opcode == MIR_STORE) {
+                memset(seen, 0, (size_t)callee->next_value_id);
+                escapes = inline_from_entry_alloca(callee, inst->as.mem.value, seen);
+            } else if (inst->opcode == MIR_CALL) {
+                for (int a = 0; a < inst->as.call.n_args && !escapes; a++) {
+                    memset(seen, 0, (size_t)callee->next_value_id);
+                    escapes = inline_from_entry_alloca(callee, inst->as.call.args[a], seen);
+                }
+            }
+        }
+    }
+    free(seen);
+    return escapes;
+}
+
+/* Fixed stack objects belong in the caller entry. Cloning them at the
+ * call site makes a once-per-invocation object look dynamically allocated.
+ * Only addresses that stay inside the callee are hoisted. */
+static void hoist_inlined_allocas(MirFunction* caller, MirBlock* inline_entry) {
+    MirBlock* entry = caller ? caller->entry_block : NULL;
+    MirInst* pos;
+    MirInst* inst;
+
+    if (!entry || !inline_entry || entry == inline_entry) return;
+
+    pos = entry->first;
+    while (pos && pos->opcode == MIR_PHI) pos = pos->next;
+
+    inst = inline_entry->first;
+    while (inst) {
+        MirInst* next = inst->next;
+        if (inst->opcode == MIR_ALLOCA) {
+            unlink_inst(inline_entry, inst);
+            inst->next = pos;
+            inst->prev = pos ? pos->prev : entry->last;
+            if (inst->prev) inst->prev->next = inst;
+            else entry->first = inst;
+            if (pos) pos->prev = inst;
+            else entry->last = inst;
+            entry->inst_count++;
+        }
+        inst = next;
+    }
+}
+
 static bool inline_call_site(MirModule* module, MirFunction* caller,
                               MirBlock* call_bb, MirInst* call_inst,
                               MirFunction* callee,
@@ -502,6 +649,8 @@ static bool inline_call_site(MirModule* module, MirFunction* caller,
 
     /* ── 6. Replace the CALL instruction with a branch to inline entry ── */
     MirBlock* inline_entry = block_remap_get(br, callee->entry_block->id);
+    if (!inlined_alloca_escapes(callee))
+        hoist_inlined_allocas(caller, inline_entry);
 
     /* Remove CALL from call_bb */
     if (call_inst->prev) call_inst->prev->next = NULL;
