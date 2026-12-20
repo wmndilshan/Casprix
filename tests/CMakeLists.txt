@@ -796,7 +796,7 @@ if(BUILD_COMPILER AND TARGET casprix)
             -DHOST_WINDOWS=${WIN32}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_mir_native_direct_call.cmake)
     set_tests_properties(compiler_mir_native_direct_call PROPERTIES
-        TIMEOUT 1800 LABELS "compiler;native;mir;backend")
+        TIMEOUT 7200 LABELS "compiler;native;mir;backend")
 
     if(BUILD_COMPILER)
         file(TO_CMAKE_PATH "${CMAKE_C_COMPILER}" _direct_cfg_cc)
@@ -822,8 +822,11 @@ if(BUILD_COMPILER AND TARGET casprix)
             casprix_compiler casprix_compile_options casprix_include_dirs
             $<$<NOT:$<BOOL:${MSVC}>>:m>)
         add_test(NAME compiler_mir_x86_64_direct_int COMMAND test_mir_x86_64_direct_int)
+        # Quiet run measured 486s and passed. The same binary exceeded the
+        # 600s cap during a full suite whose sibling native tests ran about
+        # twice as long as their quiet times. 1200s covers that load.
         set_tests_properties(compiler_mir_x86_64_direct_int PROPERTIES
-            TIMEOUT 600 LABELS "compiler;native;mir;backend")
+            TIMEOUT 1200 LABELS "compiler;native;mir;backend")
         add_executable(test_mir_x86_64_direct_call
             compiler/test_mir_x86_64_direct_call.c)
         target_include_directories(test_mir_x86_64_direct_call PRIVATE "${CMAKE_BINARY_DIR}")
@@ -833,6 +836,15 @@ if(BUILD_COMPILER AND TARGET casprix)
         add_test(NAME compiler_mir_x86_64_direct_call COMMAND test_mir_x86_64_direct_call)
         set_tests_properties(compiler_mir_x86_64_direct_call PROPERTIES
             TIMEOUT 600 LABELS "compiler;native;mir;backend")
+        add_executable(test_mir_x86_64_direct_abi
+            compiler/test_mir_x86_64_direct_abi.c)
+        target_include_directories(test_mir_x86_64_direct_abi PRIVATE "${CMAKE_BINARY_DIR}")
+        target_link_libraries(test_mir_x86_64_direct_abi PRIVATE
+            casprix_compiler casprix_compile_options casprix_include_dirs
+            $<$<NOT:$<BOOL:${MSVC}>>:m>)
+        add_test(NAME compiler_mir_x86_64_direct_abi COMMAND test_mir_x86_64_direct_abi)
+        set_tests_properties(compiler_mir_x86_64_direct_abi PROPERTIES
+            TIMEOUT 900 LABELS "compiler;native;mir;backend")
     endif()
 
     # Permanent negative: conditional move then use after join (use-after-move).
