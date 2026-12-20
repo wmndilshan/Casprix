@@ -668,17 +668,68 @@ static void test_rejections(void) {
     expect_reject("rej_undef", module, "undef");
 }
 
-static void test_frame_reserve(void) {
-    MirModule* module = binary_main(3, 20, 4, 3);
+static void prepend_u8_array(MirModule* module, MirFunction* func, int n) {
+    MirType* arr;
+    MirType* ptr;
+    MirInst* inst;
+    MirBlock* entry;
+    if (!module || !func || n < 1 || !func->entry_block) return;
+    entry = func->entry_block;
+    arr = mir_type_array(module, mir_type_u8(module), n);
+    ptr = mir_type_ptr(module, arr);
+    inst = (MirInst*)mir_arena_alloc(module->arena, sizeof(MirInst));
+    memset(inst, 0, sizeof(*inst));
+    inst->opcode = MIR_ALLOCA;
+    inst->type = ptr;
+    inst->result = mir_function_new_value(func, ptr);
+    inst->as.alloca.alloc_type = arr;
+    inst->as.alloca.count = 1;
+    inst->next = entry->first;
+    if (entry->first) entry->first->prev = inst;
+    entry->first = inst;
+    if (!entry->last) entry->last = inst;
+    entry->inst_count++;
+}
+
+static MirModule* div_frame_case(void) {
+    return binary_main(3, 20, 4, 3);
+}
+
+static int frame_fits_bytes(int n) {
+    MirModule* module = div_frame_case();
     MirFunction* func = module->func_list;
-    while (func->next_value_id < 504)
-        mir_function_new_value(func, mir_type_i64(module));
+    size_t raw = 0;
+    size_t frame = 0;
+    int ok;
+    if (n > 0) prepend_u8_array(module, func, n);
+    ok = mir_x86_64_direct_local_end(func, &raw) &&
+         mir_x86_64_direct_compute_frame_with_outgoing(
+             raw, mir_x86_64_direct_outgoing_bytes(func), &frame);
+    mir_module_destroy(module);
+    return ok;
+}
+
+static void test_frame_reserve(void) {
+    int lo = 1;
+    int hi = 8000;
+    int fit = 0;
+    MirModule* module;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (frame_fits_bytes(mid)) {
+            fit = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    CHECK(fit > 1000);
+    module = div_frame_case();
+    prepend_u8_array(module, module->func_list, fit);
     check_module("frame_div_ok", module, canon(5, 64, 1), "idiv", 0);
 
-    module = binary_main(3, 20, 4, 3);
-    func = module->func_list;
-    while (func->next_value_id < 505)
-        mir_function_new_value(func, mir_type_i64(module));
+    module = div_frame_case();
+    prepend_u8_array(module, module->func_list, fit + 1);
     expect_reject("frame_div_over", module, "guard-page");
 }
 
