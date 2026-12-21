@@ -31,3 +31,26 @@ The functional change that can affect cycle latency is the CVM and native
 class threshold of 1. Small programs collect immediately after a surviving
 scanned release. That is a correctness choice for lifecycle observation,
 not an optimization.
+
+## Post-Restructuring Windows x64 Verification (Current Tree)
+
+Measured with a standalone test-only C driver (`build/bench_tmp/bench_managed.c`,
+uncommitted) compiled with `gcc -O2` and linked against
+`build/dev/libcasprix_runtime.a` on Windows x64 (MinGW GCC 12.2.0).
+One warmup run was discarded; 5 measured runs used 200,000 leaf operations
+and 10,000 two-object cycles.
+
+| Metric | Median | Min | Max |
+| --- | ---: | ---: | ---: |
+| Leaf alloc + release | 353.2 ns | 341.2 ns | 494.8 ns |
+| Retain | 34.9 ns | 33.1 ns | 43.7 ns |
+| Release (non-final) | 34.7 ns | 32.0 ns | 46.5 ns |
+| Two-object cycle create + reclaim | 1548.8 ns | 1485.6 ns | 1672.4 ns |
+
+Long-running stability checks (same binary, observed before exit):
+
+| Iterations | Live delta | Destructors | Expected | Result |
+| ---: | ---: | ---: | ---: | --- |
+| 100 | 0 | 200 | 200 | PASS |
+| 1,000 | 0 | 2,000 | 2,000 | PASS |
+| 10,000 | 0 | 20,000 | 20,000 | PASS |
