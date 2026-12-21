@@ -208,6 +208,54 @@ static void log_external_command(const DriverArgv* args) {
     fputc('\n', stderr);
 }
 
+static const char* const k_inline_runtime_sources[] = {
+    "runtime/memory/arc.c", "runtime/memory/cycle_gc.c",
+    "runtime/memory/ownership.c", "runtime/memory/memory.c",
+    "runtime/memory/tlocal_heap.c", "runtime/memory/native_class.c",
+    "runtime/object.c", "src/support/arena.c"
+};
+
+static const char* const k_inline_ai_sources[] = {
+    "runtime/ai/core/tensor.c", "runtime/ai/core/autograd.c",
+    "runtime/ai/core/bindings.c"
+};
+
+static void append_inline_runtime_includes(DriverArgv* args, const char* root,
+                                           bool have_root, char inc_bufs[3][1200]) {
+    if (have_root && root && root[0]) {
+        snprintf(inc_bufs[0], sizeof(inc_bufs[0]), "-I%s/runtime", root);
+        snprintf(inc_bufs[1], sizeof(inc_bufs[1]), "-I%s/runtime/memory", root);
+        snprintf(inc_bufs[2], sizeof(inc_bufs[2]), "-I%s/src", root);
+        argv_add(args, inc_bufs[0]);
+        argv_add(args, inc_bufs[1]);
+        argv_add(args, inc_bufs[2]);
+    } else {
+        argv_add(args, "-Iruntime");
+        argv_add(args, "-Iruntime/memory");
+        argv_add(args, "-Isrc");
+    }
+}
+
+static void append_inline_runtime_sources(DriverArgv* args, const char* root,
+                                          bool have_root, bool include_ai,
+                                          char source_bufs[12][1200]) {
+    size_t basic_count = sizeof(k_inline_runtime_sources) / sizeof(k_inline_runtime_sources[0]);
+    size_t ai_count = include_ai
+        ? sizeof(k_inline_ai_sources) / sizeof(k_inline_ai_sources[0])
+        : 0;
+    for (size_t i = 0; i < basic_count + ai_count; ++i) {
+        const char* suffix = i < basic_count
+            ? k_inline_runtime_sources[i]
+            : k_inline_ai_sources[i - basic_count];
+        if (have_root && root && root[0]) {
+            snprintf(source_bufs[i], sizeof(source_bufs[i]), "%s/%s", root, suffix);
+            argv_add(args, source_bufs[i]);
+        } else {
+            argv_add(args, suffix);
+        }
+    }
+}
+
 static bool runtime_archive_matches_build(const char* archive_path) {
     if (!archive_path || !*archive_path) return false;
     size_t n = strlen(archive_path);
@@ -726,8 +774,9 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
                 const char* opt_flags = g_config.optimize ? "-O2" : "-g";
                 char rt_path[1024] = "";
                 char root[1024] = "";
-                char inline_sources[8][1200];
-                size_t source_count = 0;
+                char inline_sources[12][1200];
+                char inc_bufs[3][1200];
+                bool have_root = false;
                 char final_path[1200], temp_path[1300];
                 bool have_rt = find_prebuilt_lib_path("libcasprix_runtime.a",
                                                      rt_path, sizeof(rt_path));
@@ -749,18 +798,8 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
                     if (!g_config.keep_asm_file) remove(c_path);
                     result = 74; goto done;
                 }
-                if (!have_rt && find_source_root_for_runtime(root, sizeof(root))) {
-                    static const char* suffixes[] = {
-                        "runtime/memory/arc.c", "runtime/memory/cycle_gc.c",
-                        "runtime/memory/ownership.c", "runtime/memory/memory.c",
-                        "runtime/memory/tlocal_heap.c", "runtime/memory/native_class.c",
-                        "runtime/object.c", "src/support/arena.c"
-                    };
-                    for (size_t i = 0; i < 8; ++i) {
-                        snprintf(inline_sources[i], sizeof(inline_sources[i]),
-                                 "%s/%s", root, suffixes[i]);
-                        source_count++;
-                    }
+                if (!have_rt) {
+                    have_root = find_source_root_for_runtime(root, sizeof(root));
                 }
 
                 DriverArgv args = {0};
@@ -770,18 +809,14 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
                     argv_add(&args, CASPRIX_EXTERNAL_SANITIZER_FLAGS);
                     argv_add(&args, "-fno-omit-frame-pointer");
                 }
-                if (!have_rt && root[0]) {
-                    char inc_runtime[1200], inc_memory[1200], inc_src[1200];
-                    snprintf(inc_runtime, sizeof(inc_runtime), "-I%s/runtime", root);
-                    snprintf(inc_memory, sizeof(inc_memory), "-I%s/runtime/memory", root);
-                    snprintf(inc_src, sizeof(inc_src), "-I%s/src", root);
-                    argv_add(&args, inc_runtime);
-                    argv_add(&args, inc_memory);
-                    argv_add(&args, inc_src);
+                if (!have_rt && have_root) {
+                    append_inline_runtime_includes(&args, root, true, inc_bufs);
                 }
 #ifdef _WIN32
                 argv_add(&args, c_path);
-                for (size_t i = 0; i < source_count; ++i) argv_add(&args, inline_sources[i]);
+                if (!have_rt && have_root) {
+                    append_inline_runtime_sources(&args, root, true, false, inline_sources);
+                }
                 argv_add(&args, "-o");
                 argv_add(&args, temp_path);
                 if (have_rt) argv_add(&args, rt_path);
@@ -791,7 +826,9 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
 #else
                 argv_add(&args, "-no-pie");
                 argv_add(&args, c_path);
-                for (size_t i = 0; i < source_count; ++i) argv_add(&args, inline_sources[i]);
+                if (!have_rt && have_root) {
+                    append_inline_runtime_sources(&args, root, true, false, inline_sources);
+                }
                 argv_add(&args, "-o");
                 argv_add(&args, temp_path);
                 if (have_rt) argv_add(&args, rt_path);
@@ -1115,42 +1152,11 @@ int pipeline_link(const char* obj_file_path, const char* asm_file_path,
 
     char root[1024] = "";
     char inline_sources[12][1200];
+    char inc_bufs[3][1200];
     if (!have_rt) {
         bool have_root = find_source_root_for_runtime(root, sizeof(root));
-        static const char* basic_sources[] = {
-            "runtime/memory/arc.c", "runtime/memory/cycle_gc.c",
-            "runtime/memory/ownership.c", "runtime/memory/memory.c",
-            "runtime/memory/tlocal_heap.c", "runtime/memory/native_class.c",
-            "runtime/object.c", "src/support/arena.c"
-        };
-        static const char* ai_sources[] = {
-            "runtime/ai/core/tensor.c", "runtime/ai/core/autograd.c",
-            "runtime/ai/core/bindings.c"
-        };
-        size_t basic_count = sizeof(basic_sources) / sizeof(basic_sources[0]);
-        for (size_t i = 0; i < basic_count + (need_ai_core ? 3u : 0u); ++i) {
-            const char* suffix = i < basic_count ? basic_sources[i] : ai_sources[i - basic_count];
-            if (have_root) {
-                snprintf(inline_sources[i], sizeof(inline_sources[i]),
-                         "%s/%s", root, suffix);
-                argv_add(&args, inline_sources[i]);
-            } else {
-                argv_add(&args, suffix);
-            }
-        }
-        if (have_root) {
-            char inc_runtime[1200], inc_memory[1200], inc_src[1200];
-            snprintf(inc_runtime, sizeof(inc_runtime), "-I%s/runtime", root);
-            snprintf(inc_memory, sizeof(inc_memory), "-I%s/runtime/memory", root);
-            snprintf(inc_src, sizeof(inc_src), "-I%s/src", root);
-            argv_add(&args, inc_runtime);
-            argv_add(&args, inc_memory);
-            argv_add(&args, inc_src);
-        } else {
-            argv_add(&args, "-Iruntime");
-            argv_add(&args, "-Iruntime/memory");
-            argv_add(&args, "-Isrc");
-        }
+        append_inline_runtime_sources(&args, root, have_root, need_ai_core, inline_sources);
+        append_inline_runtime_includes(&args, root, have_root, inc_bufs);
     }
 
     argv_add(&args, "-o");
