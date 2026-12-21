@@ -291,22 +291,30 @@ if(BUILD_COMPILER)
     )
 
     # `src/driver/pipeline.c` (inside casprix_compiler) calls into the CVM
-    # engine + JIT bridge for the `--execute` flag. These four runtime sources
-    # provide those symbols. They are compiled directly into the driver
-    # executable (mirroring the GNU Makefile's CVM_EXEC_OBJECTS) rather than
-    # pulled from casprix_runtime — that library is heavier (pthread/ws2_32/
-    # net/llm/…) and is defined later in this file. _GNU_SOURCE (needed by
-    # jit_bridge.c for MAP_ANONYMOUS) comes from casprix_compile_options.
+    # engine + JIT bridge for the `--execute` flag. These runtime sources
+    # provide CVM execution plus the shared ARC/cycle-collector contract.
+    # They are compiled directly into the driver executable (mirroring the
+    # GNU Makefile's CVM_EXEC_OBJECTS) rather than pulled from casprix_runtime
+    # — that library is heavier (pthread/ws2_32/net/llm/…) and is defined
+    # later in this file. _GNU_SOURCE (needed by jit_bridge.c for
+    # MAP_ANONYMOUS) comes from casprix_compile_options.
     set(CASPRIX_CVM_EXEC_SOURCES
         runtime/vm/cvm_engine.c
         runtime/vm/jit_bridge.c
         runtime/io/direct_io.c
         runtime/io/fast_format.c
         runtime/memory/arc.c
+        runtime/memory/cycle_gc.c
+        runtime/memory/memory.c
+        runtime/memory/ownership.c
+        runtime/memory/tlocal_heap.c
     )
 
     add_executable(casprix src/main.c ${CASPRIX_CVM_EXEC_SOURCES})
-    target_include_directories(casprix PRIVATE ${CMAKE_SOURCE_DIR}/runtime)
+    target_include_directories(casprix PRIVATE
+        ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory
+    )
     target_link_libraries(casprix PRIVATE
         casprix_compiler
         casprix_compile_options

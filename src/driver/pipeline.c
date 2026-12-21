@@ -726,7 +726,7 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
                 const char* opt_flags = g_config.optimize ? "-O2" : "-g";
                 char rt_path[1024] = "";
                 char root[1024] = "";
-                char inline_sources[4][1200];
+                char inline_sources[8][1200];
                 size_t source_count = 0;
                 char final_path[1200], temp_path[1300];
                 bool have_rt = find_prebuilt_lib_path("libcasprix_runtime.a",
@@ -752,9 +752,11 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
                 if (!have_rt && find_source_root_for_runtime(root, sizeof(root))) {
                     static const char* suffixes[] = {
                         "runtime/memory/arc.c", "runtime/memory/cycle_gc.c",
-                        "runtime/memory/ownership.c", "runtime/object.c"
+                        "runtime/memory/ownership.c", "runtime/memory/memory.c",
+                        "runtime/memory/tlocal_heap.c", "runtime/memory/native_class.c",
+                        "runtime/object.c", "src/support/arena.c"
                     };
-                    for (size_t i = 0; i < 4; ++i) {
+                    for (size_t i = 0; i < 8; ++i) {
                         snprintf(inline_sources[i], sizeof(inline_sources[i]),
                                  "%s/%s", root, suffixes[i]);
                         source_count++;
@@ -767,6 +769,15 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
                 if (CASPRIX_EXTERNAL_SANITIZER_FLAGS[0]) {
                     argv_add(&args, CASPRIX_EXTERNAL_SANITIZER_FLAGS);
                     argv_add(&args, "-fno-omit-frame-pointer");
+                }
+                if (!have_rt && root[0]) {
+                    char inc_runtime[1200], inc_memory[1200], inc_src[1200];
+                    snprintf(inc_runtime, sizeof(inc_runtime), "-I%s/runtime", root);
+                    snprintf(inc_memory, sizeof(inc_memory), "-I%s/runtime/memory", root);
+                    snprintf(inc_src, sizeof(inc_src), "-I%s/src", root);
+                    argv_add(&args, inc_runtime);
+                    argv_add(&args, inc_memory);
+                    argv_add(&args, inc_src);
                 }
 #ifdef _WIN32
                 argv_add(&args, c_path);
@@ -1109,7 +1120,8 @@ int pipeline_link(const char* obj_file_path, const char* asm_file_path,
         static const char* basic_sources[] = {
             "runtime/memory/arc.c", "runtime/memory/cycle_gc.c",
             "runtime/memory/ownership.c", "runtime/memory/memory.c",
-            "runtime/memory/native_class.c", "runtime/object.c"
+            "runtime/memory/tlocal_heap.c", "runtime/memory/native_class.c",
+            "runtime/object.c", "src/support/arena.c"
         };
         static const char* ai_sources[] = {
             "runtime/ai/core/tensor.c", "runtime/ai/core/autograd.c",
@@ -1125,6 +1137,19 @@ int pipeline_link(const char* obj_file_path, const char* asm_file_path,
             } else {
                 argv_add(&args, suffix);
             }
+        }
+        if (have_root) {
+            char inc_runtime[1200], inc_memory[1200], inc_src[1200];
+            snprintf(inc_runtime, sizeof(inc_runtime), "-I%s/runtime", root);
+            snprintf(inc_memory, sizeof(inc_memory), "-I%s/runtime/memory", root);
+            snprintf(inc_src, sizeof(inc_src), "-I%s/src", root);
+            argv_add(&args, inc_runtime);
+            argv_add(&args, inc_memory);
+            argv_add(&args, inc_src);
+        } else {
+            argv_add(&args, "-Iruntime");
+            argv_add(&args, "-Iruntime/memory");
+            argv_add(&args, "-Isrc");
         }
     }
 

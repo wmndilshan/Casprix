@@ -82,12 +82,11 @@ static bool opcode_supported_emit_c(MirOpcode op) {
 }
 
 static bool opcode_supported_mir_c_native(MirOpcode op) {
-    /* Executable MIR→C→native path: no managed heap until ARC emission is real. */
-    if (op == MIR_OBJ_ALLOC || op == MIR_ARC_RETAIN ||
-        op == MIR_ARC_RELEASE || op == MIR_DROP ||
-        op == MIR_CALL_VIRTUAL || op == MIR_SUSPEND)
+    /* Ordinary class allocation uses the shared native class runtime.
+     * DROP, virtual calls, and suspend remain unsupported. */
+    if (op == MIR_DROP || op == MIR_CALL_VIRTUAL || op == MIR_SUSPEND)
         return false;
-    return opcode_supported_emit_c(op) && op != MIR_OBJ_ALLOC;
+    return opcode_supported_emit_c(op);
 }
 
 static bool opcode_supported_mir_x86_asm(MirOpcode op) {
@@ -1336,8 +1335,9 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
         }
         if (direct_frame_exceeds_guard_page(func, &aligned_frame)) {
             fprintf(diag,
-                    "MIR_CAPABILITY: direct x86-64 frame of %zu bytes exceeds the %u-byte guard-page limit\n",
-                    aligned_frame, MIR_X86_64_DIRECT_FRAME_LIMIT);
+                    "MIR_CAPABILITY: direct x86-64 frame of %llu bytes exceeds the %llu-byte guard-page limit\n",
+                    (unsigned long long)aligned_frame,
+                    (unsigned long long)MIR_X86_64_DIRECT_FRAME_LIMIT);
             return false;
         }
     }
@@ -1347,6 +1347,31 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
 static bool instruction_supported(MirFunction* func, MirInst* inst,
                                   MirCapabilityProfile profile) {
     if (!opcode_ok(profile, inst->opcode)) return false;
+    if (profile == MIR_CAP_EMIT_C || profile == MIR_CAP_MIR_C_NATIVE) {
+        if (inst->opcode == MIR_OBJ_ALLOC) {
+            const char* name = inst->as.obj_alloc.class_name;
+            int size = inst->as.obj_alloc.size;
+            int count = inst->as.obj_alloc.managed_field_count;
+            int* offsets = inst->as.obj_alloc.managed_offsets;
+            if (!name || !name[0] || name[0] == '$' || name[0] == '_') return false;
+            if (size < 16 || count < 0 || count > 64 || (count > 0 && !offsets))
+                return false;
+            for (int i = 0; i < count; i++) {
+                int off = offsets[i];
+                if (off < (int)sizeof(void*) || off % (int)sizeof(void*) != 0 ||
+                    off > size || (int)sizeof(void*) > size - off) return false;
+                for (int j = 0; j < i; j++)
+                    if (offsets[j] == off) return false;
+            }
+        }
+        if (inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE) {
+            MirType* type = mir_function_value_type(func, inst->as.refop.ptr);
+            if (!type || (type->kind != MIR_TYPE_PTR && type->kind != MIR_TYPE_REF &&
+                          type->kind != MIR_TYPE_MUT_REF)) return false;
+        }
+        return true;
+    }
+
     if (profile != MIR_CAP_CVM) return true;
 
     if (inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE ||
