@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include <stdlib.h>
 #include <string.h>
 #include "compiler/sema/semantic.h"
 #include "compiler/sema/escape_analysis.h"
@@ -68,6 +69,7 @@ void init_semantic_analyzer(SemanticAnalyzer* analyzer) {
     analyzer->module_aliases = NULL;
     analyzer->module_alias_count = 0;
     analyzer->in_lvalue = false;
+    analyzer->in_index_base = false;
     init_closure_analyzer();
 
     /* Initialize memory-model analysis subsystems */
@@ -621,7 +623,8 @@ static void analyze_variable_expr(SemanticAnalyzer* analyzer, Expr* expr) {
      * definitely initialized before use as an rvalue. Assignment targets are
      * exempt — they establish initialization. */
     if (symbol->kind == SYMBOL_VARIABLE && !symbol->is_initialized &&
-        !analyzer->in_lvalue) {
+        !analyzer->in_lvalue &&
+        !(analyzer->in_index_base && symbol->type == TYPE_STATIC_ARRAY)) {
         char msg[256];
         snprintf(msg, sizeof(msg),
                  "Use of possibly uninitialized variable '%s'", var->name);
@@ -1101,11 +1104,90 @@ static void analyze_new_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     expr->class_name = strdup(class_sym->name);
 }
 
+/* Constant-index tracking covers every element up to this bound. Larger
+ * arrays stay untracked: only a whole-object initializer marks them. */
+#define STATIC_ARRAY_TRACK_MAX 4096
+
+static int static_array_track_len(const Symbol* symbol) {
+    if (!symbol || symbol->type != TYPE_STATIC_ARRAY) return 0;
+    if (symbol->array_len < 1 || symbol->array_len > STATIC_ARRAY_TRACK_MAX) return 0;
+    return symbol->array_len;
+}
+
+static int static_array_extra_bytes(const Symbol* symbol) {
+    int n = static_array_track_len(symbol);
+    if (n <= 64) return 0;
+    return (n - 64 + 7) / 8;
+}
+
+static uint64_t static_array_full_mask(int n) {
+    if (n <= 0) return 0;
+    if (n >= 64) return ~(uint64_t)0;
+    return ((uint64_t)1 << n) - (uint64_t)1;
+}
+
+static bool static_array_elem_set(const Symbol* symbol, int index) {
+    if (!symbol || index < 0 || index >= static_array_track_len(symbol)) return false;
+    if (index < 64)
+        return (symbol->elem_init & ((uint64_t)1 << index)) != 0;
+    if (!symbol->elem_extra) return false;
+    int bit = index - 64;
+    return (symbol->elem_extra[bit / 8] & (uint8_t)(1u << (bit % 8))) != 0;
+}
+
+static void static_array_mark_elem(Symbol* symbol, int index) {
+    if (!symbol || index < 0 || index >= static_array_track_len(symbol)) return;
+    if (index < 64) {
+        symbol->elem_init |= (uint64_t)1 << index;
+        return;
+    }
+    if (!symbol->elem_extra) return;
+    int bit = index - 64;
+    symbol->elem_extra[bit / 8] |= (uint8_t)(1u << (bit % 8));
+}
+
+static void static_array_fill_elems(Symbol* symbol) {
+    int n = static_array_track_len(symbol);
+    int bytes;
+    int rem;
+    if (n <= 0) return;
+    symbol->elem_init = static_array_full_mask(n);
+    bytes = static_array_extra_bytes(symbol);
+    if (bytes <= 0 || !symbol->elem_extra) return;
+    memset(symbol->elem_extra, 0xff, (size_t)bytes);
+    rem = (n - 64) % 8;
+    if (rem)
+        symbol->elem_extra[bytes - 1] = (uint8_t)((1u << rem) - 1u);
+}
+
+static bool static_array_elems_complete(const Symbol* symbol) {
+    int n = static_array_track_len(symbol);
+    if (n <= 0) return false;
+    if ((symbol->elem_init & static_array_full_mask(n)) != static_array_full_mask(n))
+        return false;
+    for (int index = 64; index < n; index++) {
+        if (!static_array_elem_set(symbol, index)) return false;
+    }
+    return true;
+}
+
+static bool literal_index(const Expr* index, int64_t* out) {
+    if (!index || index->type != EXPR_LITERAL || !out) return false;
+    if (index->as.literal.type == TYPE_F32 || index->as.literal.type == TYPE_F64 ||
+        index->as.literal.type == TYPE_BOOL || index->as.literal.type == TYPE_STRING ||
+        index->as.literal.type == TYPE_CHAR)
+        return false;
+    *out = index->as.literal.value.int_value;
+    return true;
+}
+
 static void analyze_index_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     IndexExpr* index_expr = &expr->as.index;
+    bool saved_base = analyzer->in_index_base;
 
-    // Analyze array expression
+    analyzer->in_index_base = true;
     analyze_expr(analyzer, index_expr->array);
+    analyzer->in_index_base = saved_base;
 
     // Analyze index expression
     analyze_expr(analyzer, index_expr->index);
@@ -1125,9 +1207,34 @@ static void analyze_index_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         return;
     }
 
-    // For now, we'll assume arrays contain Int (simplified)
-    // In a full implementation, we'd track the element type
+    /* Heap arrays stay untyped at the source level and are treated as int.
+     * A static array uses the element type recorded on its declaration. */
     expr->data_type = TYPE_INT;
+    if (index_expr->array->data_type == TYPE_STATIC_ARRAY &&
+        index_expr->array->type == EXPR_VARIABLE &&
+        index_expr->array->as.variable.name) {
+        Symbol* array_sym = lookup_symbol(analyzer->symbols,
+                                           index_expr->array->as.variable.name);
+        if (array_sym && array_sym->array_type_info &&
+            array_sym->array_type_info->element_type)
+            expr->data_type = array_sym->array_type_info->element_type->base;
+        if (!analyzer->in_lvalue && array_sym &&
+            array_sym->kind == SYMBOL_VARIABLE && !array_sym->is_initialized) {
+            int n = static_array_track_len(array_sym);
+            int64_t k = 0;
+            bool written = false;
+            if (n > 0 && literal_index(index_expr->index, &k) && k >= 0 && k < n)
+                written = static_array_elem_set(array_sym, (int)k);
+            if (!written) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "Use of possibly uninitialized array element '%s'",
+                         index_expr->array->as.variable.name);
+                report_semantic_error(expr->line, expr->column, msg);
+                expr->data_type = TYPE_ERROR;
+            }
+        }
+    }
 }
 
 static void analyze_array_literal_expr(SemanticAnalyzer* analyzer, Expr* expr) {
@@ -1931,6 +2038,25 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         return;
     }
 
+    {
+        Symbol* created = lookup_symbol(analyzer->symbols, decl->name);
+        if (created && decl->type == TYPE_STATIC_ARRAY && decl->type_info) {
+            int n = decl->type_info->static_size;
+            created->array_type_info = decl->type_info;
+            created->array_len = 0;
+            if (n > 0 && n <= STATIC_ARRAY_TRACK_MAX) {
+                if (n > 64) {
+                    int bytes = (n - 64 + 7) / 8;
+                    created->elem_extra = (uint8_t*)calloc((size_t)bytes, 1);
+                    if (!created->elem_extra) n = 0;
+                }
+                created->array_len = n;
+                if (decl->initializer && n > 0)
+                    static_array_fill_elems(created);
+            }
+        }
+    }
+
     // Mark as initialized if there's an initializer expression. Even when the
     // initializer has a type error, the binding was written and must not be
     // reported as uninitialized (type errors are reported separately).
@@ -2091,6 +2217,36 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         report_type_error(stmt->line, stmt->column, msg);
     }
 
+    /* An element write initializes the local array object. */
+    if (assign->target->type == EXPR_INDEX &&
+        assign->target->as.index.array &&
+        assign->target->as.index.array->type == EXPR_VARIABLE &&
+        assign->target->as.index.array->as.variable.name) {
+        Symbol* symbol = lookup_symbol(analyzer->symbols,
+                                       assign->target->as.index.array->as.variable.name);
+        if (symbol && symbol->kind == SYMBOL_VARIABLE) {
+            if (!symbol->is_mutable) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "Cannot assign to immutable binding '%s'",
+                         assign->target->as.index.array->as.variable.name);
+                report_semantic_error(stmt->line, stmt->column, msg);
+            } else if (symbol->type == TYPE_STATIC_ARRAY) {
+                /* One element store does not initialize the other elements.
+                 * A dynamic index does not initialize any constant element. */
+                int n = static_array_track_len(symbol);
+                int64_t k = 0;
+                if (n > 0 && literal_index(assign->target->as.index.index, &k) &&
+                    k >= 0 && k < n)
+                    static_array_mark_elem(symbol, (int)k);
+                if (static_array_elems_complete(symbol))
+                    symbol->is_initialized = true;
+            } else {
+                symbol->is_initialized = true;
+            }
+        }
+    }
+
     // Mark variable as initialized if the target is a simple variable
     if (assign->target->type == EXPR_VARIABLE) {
         Symbol* symbol = lookup_symbol(analyzer->symbols, assign->target->as.variable.name);
@@ -2156,6 +2312,9 @@ static void analyze_print_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 typedef struct {
     Symbol** syms;
     bool*    flags;
+    uint64_t* bits;
+    uint8_t** extra;
+    int*     extra_n;
     int      count;
 } InitFlagSnap;
 
@@ -2163,28 +2322,62 @@ static void init_flags_capture(SymbolTable* table, InitFlagSnap* snap) {
     snap->count = 0;
     snap->syms = NULL;
     snap->flags = NULL;
+    snap->bits = NULL;
+    snap->extra = NULL;
+    snap->extra_n = NULL;
     if (!table || table->count <= 0) return;
     snap->syms = (Symbol**)malloc((size_t)table->count * sizeof(Symbol*));
     snap->flags = (bool*)malloc((size_t)table->count * sizeof(bool));
-    if (!snap->syms || !snap->flags) {
+    snap->bits = (uint64_t*)malloc((size_t)table->count * sizeof(uint64_t));
+    snap->extra = (uint8_t**)calloc((size_t)table->count, sizeof(uint8_t*));
+    snap->extra_n = (int*)calloc((size_t)table->count, sizeof(int));
+    if (!snap->syms || !snap->flags || !snap->bits || !snap->extra || !snap->extra_n) {
         free(snap->syms);
         free(snap->flags);
+        free(snap->bits);
+        free(snap->extra);
+        free(snap->extra_n);
         snap->syms = NULL;
         snap->flags = NULL;
+        snap->bits = NULL;
+        snap->extra = NULL;
+        snap->extra_n = NULL;
         return;
     }
     snap->count = table->count;
     for (int i = 0; i < table->count; i++) {
-        snap->syms[i] = table->symbols[i];
-        snap->flags[i] = table->symbols[i]->is_initialized;
+        Symbol* sym = table->symbols[i];
+        int bytes = static_array_extra_bytes(sym);
+        snap->syms[i] = sym;
+        snap->flags[i] = sym->is_initialized;
+        snap->bits[i] = sym->elem_init;
+        snap->extra_n[i] = bytes;
+        if (bytes > 0 && sym->elem_extra) {
+            snap->extra[i] = (uint8_t*)malloc((size_t)bytes);
+            if (!snap->extra[i]) {
+                snap->extra_n[i] = 0;
+                continue;
+            }
+            memcpy(snap->extra[i], sym->elem_extra, (size_t)bytes);
+        }
     }
+}
+
+static void init_extra_restore_one(Symbol* sym, const uint8_t* bytes, int n) {
+    int have = static_array_extra_bytes(sym);
+    if (!sym || !sym->elem_extra || have <= 0 || !bytes || n <= 0) return;
+    if (n > have) n = have;
+    memcpy(sym->elem_extra, bytes, (size_t)n);
 }
 
 static void init_flags_restore(const InitFlagSnap* snap) {
     if (!snap) return;
     for (int i = 0; i < snap->count; i++) {
-        if (snap->syms[i])
-            snap->syms[i]->is_initialized = snap->flags[i];
+        if (!snap->syms[i]) continue;
+        snap->syms[i]->is_initialized = snap->flags[i];
+        snap->syms[i]->elem_init = snap->bits ? snap->bits[i] : 0;
+        if (snap->extra && snap->extra_n)
+            init_extra_restore_one(snap->syms[i], snap->extra[i], snap->extra_n[i]);
     }
 }
 
@@ -2194,6 +2387,14 @@ static bool init_flags_lookup(const InitFlagSnap* snap, Symbol* sym) {
         if (snap->syms[i] == sym) return snap->flags[i];
     }
     return false;
+}
+
+static uint64_t init_bits_lookup(const InitFlagSnap* snap, Symbol* sym) {
+    if (!snap || !sym || !snap->bits) return 0;
+    for (int i = 0; i < snap->count; i++) {
+        if (snap->syms[i] == sym) return snap->bits[i];
+    }
+    return 0;
 }
 
 static void init_flags_merge(const InitFlagSnap* pre,
@@ -2207,24 +2408,61 @@ static void init_flags_merge(const InitFlagSnap* pre,
         if (!sym) continue;
         if (pre->flags[i]) {
             sym->is_initialized = true;
+            sym->elem_init = pre->bits ? pre->bits[i] : sym->elem_init;
+            if (pre->extra && pre->extra_n)
+                init_extra_restore_one(sym, pre->extra[i], pre->extra_n[i]);
             continue;
         }
         bool t = init_flags_lookup(then_s, sym);
         if (!has_else) {
-            sym->is_initialized = false; /* fall-through may skip init */
+            /* A write on only one side of a conditional is not definite. */
+            sym->is_initialized = false;
+            sym->elem_init = pre->bits ? pre->bits[i] : 0;
+            if (pre->extra && pre->extra_n)
+                init_extra_restore_one(sym, pre->extra[i], pre->extra_n[i]);
         } else {
             bool e = init_flags_lookup(else_s, sym);
-            sym->is_initialized = t && e;
+            int bytes = static_array_extra_bytes(sym);
+            sym->elem_init = init_bits_lookup(then_s, sym) & init_bits_lookup(else_s, sym);
+            if (bytes > 0 && sym->elem_extra && then_s && else_s &&
+                then_s->extra && else_s->extra) {
+                const uint8_t* tb = NULL;
+                const uint8_t* eb = NULL;
+                for (int j = 0; j < then_s->count; j++) {
+                    if (then_s->syms[j] == sym) tb = then_s->extra[j];
+                }
+                for (int j = 0; j < else_s->count; j++) {
+                    if (else_s->syms[j] == sym) eb = else_s->extra[j];
+                }
+                if (tb && eb) {
+                    for (int b = 0; b < bytes; b++)
+                        sym->elem_extra[b] = (uint8_t)(tb[b] & eb[b]);
+                } else {
+                    memset(sym->elem_extra, 0, (size_t)bytes);
+                }
+            }
+            sym->is_initialized = static_array_track_len(sym) > 0
+                ? static_array_elems_complete(sym)
+                : (t && e);
         }
     }
 }
 
 static void init_flags_free(InitFlagSnap* snap) {
     if (!snap) return;
+    if (snap->extra) {
+        for (int i = 0; i < snap->count; i++) free(snap->extra[i]);
+    }
     free(snap->syms);
     free(snap->flags);
+    free(snap->bits);
+    free(snap->extra);
+    free(snap->extra_n);
     snap->syms = NULL;
     snap->flags = NULL;
+    snap->bits = NULL;
+    snap->extra = NULL;
+    snap->extra_n = NULL;
     snap->count = 0;
 }
 
@@ -2519,6 +2757,11 @@ static void analyze_for_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         }
     }
     
+    /* A for-loop may execute zero times. Writes that exist only in the
+     * increment or body do not initialize storage after the loop. */
+    InitFlagSnap loop_entry;
+    init_flags_capture(analyzer->symbols, &loop_entry);
+
     // Analyze increment
     if (for_stmt->increment) {
         analyze_stmt(analyzer, for_stmt->increment);
@@ -2534,6 +2777,8 @@ static void analyze_for_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     // Exit loop
     analyzer->loop_depth--;
+    init_flags_restore(&loop_entry);
+    init_flags_free(&loop_entry);
 
     exit_scope(analyzer->symbols, &analyzer->scope_depth);
 }
@@ -2555,6 +2800,11 @@ static void analyze_while_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             "While condition must be boolean");
     }
     
+    /* A while-loop may execute zero times. Restore the entry initialization
+     * state so a write that occurs only in the body is not definite. */
+    InitFlagSnap loop_entry;
+    init_flags_capture(analyzer->symbols, &loop_entry);
+
     // Enter loop - increment loop_depth for break/continue validation
     analyzer->loop_depth++;
     
@@ -2564,6 +2814,8 @@ static void analyze_while_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     // Exit loop
     analyzer->loop_depth--;
+    init_flags_restore(&loop_entry);
+    init_flags_free(&loop_entry);
 }
 
 /* ─── for-in loop ─── */
@@ -2594,9 +2846,13 @@ static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         if (loop_var) loop_var->is_initialized = true;
     }
 
+    InitFlagSnap loop_entry;
+    init_flags_capture(analyzer->symbols, &loop_entry);
     analyzer->loop_depth++;
     if (fi->body) analyze_loop_body_fixpoint(analyzer, fi->body);
     analyzer->loop_depth--;
+    init_flags_restore(&loop_entry);
+    init_flags_free(&loop_entry);
 
     exit_scope(analyzer->symbols, &scope);
 }

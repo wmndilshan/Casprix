@@ -9,6 +9,7 @@
 static void emit_asm(AssemblyGenerator* gen, const char* format, ...);
 static void emit_load_var(AssemblyGenerator* gen, const char* name, const char* reg);
 static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* reg, SymbolTable* symbols);
+static void reject_static_array(AssemblyGenerator* gen);
 static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* symbols);
 static void collect_strings(AssemblyGenerator* gen, Expr* expr);
 static void collect_strings_from_stmt(AssemblyGenerator* gen, Stmt* stmt);
@@ -304,6 +305,7 @@ void init_asm_generator(AssemblyGenerator* gen, FILE* output, void* unused) {
     gen->local_count = 0;
     gen->local_capacity = 0;
     gen->frame_size = 0;
+    gen->error_count = 0;
     drop_planner_init(&gen->drop_ctx);
 }
 
@@ -1904,6 +1906,12 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
         case EXPR_INDEX: {
             IndexExpr* index_expr = &expr->as.index;
 
+            if (index_expr->array && index_expr->array->data_type == TYPE_STATIC_ARRAY) {
+                reject_static_array(gen);
+                emit_asm(gen, "    xor %s, %s\n", reg, reg);
+                break;
+            }
+
             if (index_expr->index && index_expr->index->type == EXPR_BINARY &&
                 (index_expr->index->as.binary.operator == TOKEN_RANGE ||
                  index_expr->index->as.binary.operator == TOKEN_RANGE_INCLUSIVE)) {
@@ -2108,8 +2116,18 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
     }
 }
 
+static void reject_static_array(AssemblyGenerator* gen) {
+    fprintf(stderr, "legacy native backend rejects static arrays\n");
+    gen->error_count++;
+}
+
 static void generate_asm_declaration(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* symbols) {
     DeclarationStmt* decl = &stmt->as.declaration;
+
+    if (decl->type == TYPE_STATIC_ARRAY) {
+        reject_static_array(gen);
+        return;
+    }
 
     if (decl->initializer) {
         generate_asm_expr(gen, decl->initializer, "rax", symbols);
@@ -2185,6 +2203,10 @@ static void generate_asm_assignment(AssemblyGenerator* gen, Stmt* stmt, SymbolTa
     } else if (assign->target->type == EXPR_INDEX) {
         // Array index assignment: arr[i] = value
         IndexExpr* index_expr = &assign->target->as.index;
+        if (index_expr->array && index_expr->array->data_type == TYPE_STATIC_ARRAY) {
+            reject_static_array(gen);
+            return;
+        }
 
         // Save the value to assign
         emit_asm(gen, "    push rax  ; Save value to assign\n");

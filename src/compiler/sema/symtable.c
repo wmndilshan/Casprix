@@ -24,6 +24,7 @@ void free_symbol_table(SymbolTable* table) {
             ownership_info_free(table->symbols[i]->ownership_data);
             table->symbols[i]->ownership_data = NULL;
         }
+        free(table->symbols[i]->elem_extra);
         if (table->symbols[i]->enum_name) free(table->symbols[i]->enum_name);
         if (table->symbols[i]->kind == SYMBOL_CLASS && table->symbols[i]->class_info) {
             ClassSymbol* cls = table->symbols[i]->class_info;
@@ -96,6 +97,10 @@ bool add_symbol(SymbolTable* table, const char* name, SymbolKind kind,
     symbol->is_initialized = false;
     symbol->is_mutable = true;
     symbol->is_const = false;
+    symbol->array_type_info = NULL;
+    symbol->elem_init = 0;
+    symbol->elem_extra = NULL;
+    symbol->array_len = 0;
     symbol->param_types = NULL;
     symbol->param_count = 0;
     symbol->return_type = TYPE_ERROR;
@@ -177,6 +182,7 @@ void exit_scope(SymbolTable* table, int* scope_depth) {
             ownership_info_free(symbol->ownership_data);
             symbol->ownership_data = NULL;
         }
+        free(symbol->elem_extra);
         free(symbol);
     }
     (*scope_depth)--;

@@ -492,6 +492,13 @@ MirValueId mir_build_borrow_mut(MirBuilder* b, MirValueId source) {
     return emit(b, inst);
 }
 
+MirValueId mir_build_copy(MirBuilder* b, MirValueId source) {
+    MirType* type = mir_function_value_type(b->func, source);
+    MirInst* inst = alloc_inst(b, MIR_COPY, type);
+    inst->as.transfer.source = source;
+    return emit(b, inst);
+}
+
 MirValueId mir_build_move(MirBuilder* b, MirValueId source) {
     MirType* type = mir_function_value_type(b->func, source);
     MirInst* inst = alloc_inst(b, MIR_MOVE, type);

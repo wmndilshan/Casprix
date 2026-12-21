@@ -21,6 +21,19 @@
  * Functions without a checked operation do not reserve it. */
 #define MIR_X86_64_DIRECT_CALL_RESERVE 48u
 
+/* Addressable locals sit below the SSA and PHI slots and above the
+ * outgoing-call area. An alloca result is the address of that object.
+ * The object is not written until a store. Fixed allocas are rejected
+ * outside the entry block so a loop cannot reuse one slot as a fresh
+ * dynamic allocation. */
+
+bool mir_x86_64_direct_supported_object(MirType* type);
+bool mir_x86_64_direct_supported_pointer(MirType* type);
+
+/* Byte length of the SSA, PHI, and local-object region. False when an
+ * allocation size, alignment, or offset overflows or is unsupported. */
+bool mir_x86_64_direct_local_end(const MirFunction* func, size_t* end_out);
+
 /* Narrow integers stay in the existing 8-byte SSA slots.
  * Signed values are stored sign-extended to 64 bits.
  * Unsigned values are stored zero-extended to 64 bits.

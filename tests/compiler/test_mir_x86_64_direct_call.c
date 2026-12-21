@@ -676,7 +676,8 @@ static void test_rejections(void) {
     module = mir_module_create("ptr");
     i64 = mir_type_i64(module);
     param.name = "a";
-    param.type = mir_type_ptr(module, i64);
+    /* Pointer-to-i64 is a supported parameter. Pointer-to-f64 is not. */
+    param.type = mir_type_ptr(module, mir_type_f64(module));
     param.value_id = 0;
     func = mir_module_add_function(module, "bad", i64, &param, 1);
     mir_function_add_block(func, "entry");

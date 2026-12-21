@@ -46,6 +46,7 @@
 #include "../io/fast_format.h"
 #include "../memory/arc.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -352,6 +353,207 @@ static inline void cvm_reg_set(CvmState* vm, CvmFrame* frame, MirValueId id, Cvm
         return;
     }
     frame->regs[id] = value;
+}
+
+/* Canonical MIR memory is byte-addressed. Object size and alignment come
+ * from mir_type_size / mir_type_align. Pointer-to-array element scale is the
+ * element size, and pointer-to-struct field offsets use that align-and-add
+ * layout. Pointer-to-i8 stays word-scaled: heap arrays keep their length
+ * slot and class objects keep field_index * 8. */
+static size_t cvm_alloca_bytes(const MirInst* inst) {
+    int count = inst && inst->as.alloca.count > 0 ? inst->as.alloca.count : 1;
+    int sz = inst ? mir_type_size(inst->as.alloca.alloc_type) : 0;
+    if (sz < 1) sz = 8;
+    if (count < 1) return 0;
+    if ((size_t)sz > SIZE_MAX / (size_t)count) return 0;
+    return (size_t)sz * (size_t)count;
+}
+
+static int cvm_mem_width(const MirType* ty) {
+    if (!ty) return 8;
+    switch (ty->kind) {
+        case MIR_TYPE_BOOL:
+        case MIR_TYPE_I8:
+        case MIR_TYPE_U8:  return 1;
+        case MIR_TYPE_I16:
+        case MIR_TYPE_U16: return 2;
+        case MIR_TYPE_I32:
+        case MIR_TYPE_U32:
+        case MIR_TYPE_F32: return 4;
+        default:           return 8;
+    }
+}
+
+static uint64_t cvm_load_bits(const void* ptr, const MirType* ty) {
+    uint64_t v = 0;
+    memcpy(&v, ptr, (size_t)cvm_mem_width(ty));
+    if (!ty) return v;
+    switch (ty->kind) {
+        case MIR_TYPE_BOOL: return v & 1u;
+        case MIR_TYPE_I8:   return (uint64_t)(int64_t)(int8_t)v;
+        case MIR_TYPE_U8:   return v & 0xffu;
+        case MIR_TYPE_I16:  return (uint64_t)(int64_t)(int16_t)v;
+        case MIR_TYPE_U16:  return v & 0xffffu;
+        case MIR_TYPE_I32:  return (uint64_t)(int64_t)(int32_t)v;
+        case MIR_TYPE_U32:  return v & 0xffffffffu;
+        default:            return v;
+    }
+}
+
+static void cvm_store_bits(void* ptr, uint64_t v, const MirType* ty) {
+    if (ty && ty->kind == MIR_TYPE_BOOL) v &= 1u;
+    memcpy(ptr, &v, (size_t)cvm_mem_width(ty));
+}
+
+/* 1 = address of a typed alloca (byte layout of the pointee).
+ * 2 = address of an OBJ_ALLOC heap object (word slots, length at 0).
+ * 0 = representation not proved. Callers trap instead of guessing. */
+enum { CVM_ORIGIN_UNKNOWN = 0, CVM_ORIGIN_TYPED = 1, CVM_ORIGIN_HEAP = 2 };
+
+static MirInst* cvm_def(MirFunction* func, MirValueId id) {
+    if (!func || id == MIR_VALUE_NONE) return NULL;
+    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+        for (MirInst* inst = bb->first; inst; inst = inst->next) {
+            if (inst->result == id) return inst;
+        }
+    }
+    return NULL;
+}
+
+static int cvm_pointer_origin(MirFunction* func, MirValueId id,
+                              unsigned char* color, int* memo, int depth) {
+    MirInst* def;
+    if (depth > 64) return CVM_ORIGIN_UNKNOWN;
+    if (!func || id == MIR_VALUE_NONE || id >= func->next_value_id)
+        return CVM_ORIGIN_UNKNOWN;
+    if (color[id] == 2) return memo[id];
+    if (color[id] == 1) return CVM_ORIGIN_UNKNOWN;
+    color[id] = 1;
+    def = cvm_def(func, id);
+    int origin = CVM_ORIGIN_UNKNOWN;
+    if (def) {
+        switch (def->opcode) {
+            case MIR_OBJ_ALLOC:
+                origin = CVM_ORIGIN_HEAP;
+                break;
+            case MIR_ALLOCA:
+                origin = CVM_ORIGIN_TYPED;
+                break;
+            case MIR_COPY:
+            case MIR_MOVE:
+            case MIR_BORROW:
+            case MIR_BORROW_MUT:
+                origin = cvm_pointer_origin(func, def->as.transfer.source, color, memo, depth + 1);
+                break;
+            case MIR_CAST:
+            case MIR_BITCAST:
+                origin = cvm_pointer_origin(func, def->as.unary.operand, color, memo, depth + 1);
+                break;
+            case MIR_GET_ELEM_PTR:
+            case MIR_GET_FIELD_PTR:
+                origin = cvm_pointer_origin(func, def->as.gep.base, color, memo, depth + 1);
+                break;
+            case MIR_PHI: {
+                int acc = -1;
+                if (!def->as.phi.edges) break;
+                for (int e = 0; e < def->as.phi.n_edges; e++) {
+                    int one = cvm_pointer_origin(func, def->as.phi.edges[e].value, color, memo, depth + 1);
+                    if (acc < 0) acc = one;
+                    else if (acc != one) acc = CVM_ORIGIN_UNKNOWN;
+                }
+                origin = acc < 0 ? CVM_ORIGIN_UNKNOWN : acc;
+                break;
+            }
+            case MIR_LOAD: {
+                int acc = -1;
+                for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+                    for (MirInst* inst = bb->first; inst; inst = inst->next) {
+                        if (inst->opcode != MIR_STORE || inst->as.mem.ptr != def->as.mem.ptr)
+                            continue;
+                        int one = cvm_pointer_origin(func, inst->as.mem.value, color, memo, depth + 1);
+                        if (acc < 0) acc = one;
+                        else if (acc != one) acc = CVM_ORIGIN_UNKNOWN;
+                    }
+                }
+                origin = acc < 0 ? CVM_ORIGIN_UNKNOWN : acc;
+                break;
+            }
+            default:
+                origin = CVM_ORIGIN_UNKNOWN;
+                break;
+        }
+    }
+    memo[id] = origin;
+    color[id] = 2;
+    return origin;
+}
+
+static int cvm_pointer_origin_of(MirFunction* func, MirValueId id) {
+    unsigned char* color;
+    int* memo;
+    int origin;
+    if (!func || func->next_value_id <= 0) return CVM_ORIGIN_UNKNOWN;
+    color = (unsigned char*)calloc((size_t)func->next_value_id, 1);
+    memo = (int*)calloc((size_t)func->next_value_id, sizeof(int));
+    if (!color || !memo) {
+        free(color);
+        free(memo);
+        return CVM_ORIGIN_UNKNOWN;
+    }
+    origin = cvm_pointer_origin(func, id, color, memo, 0);
+    free(color);
+    free(memo);
+    return origin;
+}
+
+static uint64_t cvm_elem_scale(MirFunction* func, MirValueId base) {
+    MirType* bt = mir_function_value_type(func, base);
+    MirType* pointee = (bt && bt->kind == MIR_TYPE_PTR) ? bt->as.ptr.pointee : NULL;
+    int sz;
+    int origin;
+    if (pointee && pointee->kind == MIR_TYPE_ARRAY) {
+        sz = mir_type_size(pointee->as.array.elem);
+        return sz > 0 ? (uint64_t)sz : 0u;
+    }
+    /* Heap objects are word-addressed. A typed alloca uses the pointee's
+     * byte size. An unproved i8* is not assumed to be a heap array. */
+    origin = cvm_pointer_origin_of(func, base);
+    if (origin == CVM_ORIGIN_HEAP) return 8u;
+    if (origin == CVM_ORIGIN_TYPED && pointee) {
+        sz = mir_type_size(pointee);
+        return sz > 0 ? (uint64_t)sz : 0u;
+    }
+    return 0u;
+}
+
+static bool cvm_field_index_ok(MirFunction* func, MirValueId base, int index) {
+    MirType* bt;
+    MirType* pointee;
+    if (index < 0) return false;
+    bt = mir_function_value_type(func, base);
+    pointee = (bt && bt->kind == MIR_TYPE_PTR) ? bt->as.ptr.pointee : NULL;
+    if (pointee && pointee->kind == MIR_TYPE_STRUCT)
+        return index < pointee->as.strct.n_fields;
+    return true;
+}
+
+static uint64_t cvm_field_offset(MirFunction* func, MirValueId base, int index) {
+    MirType* bt = mir_function_value_type(func, base);
+    MirType* pointee = (bt && bt->kind == MIR_TYPE_PTR) ? bt->as.ptr.pointee : NULL;
+    if (pointee && pointee->kind == MIR_TYPE_STRUCT &&
+        index >= 0 && index < pointee->as.strct.n_fields) {
+        int off = 0;
+        for (int i = 0; i <= index; i++) {
+            int al = mir_type_align(pointee->as.strct.fields[i]);
+            int sz = mir_type_size(pointee->as.strct.fields[i]);
+            if (al < 1) al = 1;
+            off = (off + al - 1) & ~(al - 1);
+            if (i == index) return (uint64_t)off;
+            if (sz > 0) off += sz;
+        }
+    }
+    if (index < 0) return 0;
+    return (uint64_t)(uint32_t)index * 8u;
 }
 
 static bool cvm_frame_track_alloca(CvmFrame* frame, void* mem) {
@@ -784,8 +986,12 @@ op_global_addr: {
 
 op_alloca: {
     /* Heap-allocate a slot (in a real VM this would use a bump allocator) */
-    int sz = inst->as.alloca.count > 0 ? inst->as.alloca.count : 1;
-    void* mem = calloc((size_t)sz, 8);
+    size_t nbytes = cvm_alloca_bytes(inst);
+    if (CVM_UNLIKELY(nbytes == 0)) {
+        vm->trap_code = 1;
+        goto done;
+    }
+    void* mem = calloc(1, nbytes);
     if (CVM_UNLIKELY(!mem || !cvm_frame_track_alloca(frame, mem))) {
         free(mem);
         vm->trap_code = 1;
@@ -798,8 +1004,7 @@ op_alloca: {
 op_load: {
     void* ptr = (void*)(uintptr_t)REG(inst->as.mem.ptr);
     if (ptr) {
-        uint64_t val; memcpy(&val, ptr, sizeof(val));
-        SET(inst->result, val);
+        SET(inst->result, cvm_load_bits(ptr, inst->type));
     } else {
         cvm_diag(vm, "[CVM] null dereference in %s\n", func->name);
         vm->trap_code = 3;
@@ -811,8 +1016,8 @@ op_load: {
 op_store: {
     void* ptr = (void*)(uintptr_t)REG(inst->as.mem.ptr);
     if (ptr) {
-        uint64_t val = REG(inst->as.mem.value);
-        memcpy(ptr, &val, sizeof(val));
+        cvm_store_bits(ptr, REG(inst->as.mem.value),
+                       mir_function_value_type(func, inst->as.mem.value));
     }
     NEXT_INST();
 }
@@ -833,11 +1038,11 @@ op_obj_alloc: {
 
 op_get_field_ptr: {
     uintptr_t base = (uintptr_t)REG(inst->as.gep.base);
-    if (CVM_UNLIKELY(inst->as.gep.field_index < 0)) {
+    if (CVM_UNLIKELY(!cvm_field_index_ok(func, inst->as.gep.base, inst->as.gep.field_index))) {
         vm->trap_code = 6;
         goto done;
     }
-    uint64_t off = (uint64_t)(uint32_t)inst->as.gep.field_index * 8u;
+    uint64_t off = cvm_field_offset(func, inst->as.gep.base, inst->as.gep.field_index);
     SET(inst->result, (CvmReg)(base + (uintptr_t)off));
     NEXT_INST();
 }
@@ -845,7 +1050,12 @@ op_get_field_ptr: {
 op_get_elem_ptr: {
     uintptr_t base = (uintptr_t)REG(inst->as.gep.base);
     uint64_t idx = (uint64_t)REG(inst->as.gep.index);
-    SET(inst->result, (CvmReg)(base + (uintptr_t)(idx * 8u)));
+    uint64_t scale = cvm_elem_scale(func, inst->as.gep.base);
+    if (CVM_UNLIKELY(scale == 0 || idx > UINT64_MAX / scale)) {
+        vm->trap_code = 6;
+        goto done;
+    }
+    SET(inst->result, (CvmReg)(base + (uintptr_t)(idx * scale)));
     NEXT_INST();
 }
 
@@ -1043,8 +1253,9 @@ done:
                     break;
                 }
                 case MIR_ALLOCA: {
-                    int sz = inst->as.alloca.count > 0 ? inst->as.alloca.count : 1;
-                    void* mem = calloc((size_t)sz, 8);
+                    size_t nbytes = cvm_alloca_bytes(inst);
+                    if (nbytes == 0) { vm->trap_code = 1; goto done_sw; }
+                    void* mem = calloc(1, nbytes);
                     if (!mem || !cvm_frame_track_alloca(frame, mem)) {
                         free(mem);
                         vm->trap_code = 1;
@@ -1065,21 +1276,29 @@ done:
                 }
                 case MIR_LOAD: {
                     void* ptr = (void*)(uintptr_t)REG(inst->as.mem.ptr);
-                    if (ptr) { uint64_t v; memcpy(&v, ptr, 8); SET(inst->result, v); }
+                    if (ptr) SET(inst->result, cvm_load_bits(ptr, inst->type));
                     break;
                 }
                 case MIR_STORE: {
                     void* ptr = (void*)(uintptr_t)REG(inst->as.mem.ptr);
-                    if (ptr) { uint64_t v = REG(inst->as.mem.value); memcpy(ptr, &v, 8); }
+                    if (ptr) cvm_store_bits(ptr, REG(inst->as.mem.value),
+                                            mir_function_value_type(func, inst->as.mem.value));
                     break;
                 }
                 case MIR_GET_FIELD_PTR: {
                     uint8_t* b = (uint8_t*)(uintptr_t)REG(inst->as.gep.base);
-                    SET(inst->result, (CvmReg)(uintptr_t)(b + (ptrdiff_t)inst->as.gep.field_index * 8)); break;
+                    if (!cvm_field_index_ok(func, inst->as.gep.base, inst->as.gep.field_index)) {
+                        vm->trap_code = 6; goto done_sw;
+                    }
+                    uint64_t off = cvm_field_offset(func, inst->as.gep.base, inst->as.gep.field_index);
+                    SET(inst->result, (CvmReg)(uintptr_t)(b + off)); break;
                 }
                 case MIR_GET_ELEM_PTR: {
                     uint8_t* b = (uint8_t*)(uintptr_t)REG(inst->as.gep.base);
-                    SET(inst->result, (CvmReg)(uintptr_t)(b + (int64_t)REG(inst->as.gep.index) * 8)); break;
+                    uint64_t idx = (uint64_t)REG(inst->as.gep.index);
+                    uint64_t scale = cvm_elem_scale(func, inst->as.gep.base);
+                    if (scale == 0 || idx > UINT64_MAX / scale) { vm->trap_code = 6; goto done_sw; }
+                    SET(inst->result, (CvmReg)(uintptr_t)(b + idx * scale)); break;
                 }
                 case MIR_COPY:      SET(inst->result, REG(inst->as.transfer.source)); break;
                 case MIR_BORROW:

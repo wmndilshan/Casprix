@@ -1225,17 +1225,156 @@ static void test_recursion(void) {
     }
 }
 
-static uint32_t largest_frame_id(MirFunction* fn, size_t outgoing) {
-    uint32_t id = fn->next_value_id;
-    size_t frame = 0;
-    while (id < 800 && mir_x86_64_direct_compute_frame_with_outgoing(
-               (size_t)(id + 1u) * 8u, outgoing, &frame))
-        id++;
-    return id;
+static MirFunction* find_main_fn(MirModule* module) {
+    for (MirFunction* func = module ? module->func_list : NULL; func; func = func->next_func) {
+        if (func->name && strcmp(func->name, "main") == 0) return func;
+    }
+    return NULL;
 }
 
-static void pad_to(MirFunction* fn, MirType* i64, uint32_t id) {
-    while (fn->next_value_id < id) mir_function_new_value(fn, i64);
+static void prepend_u8_array(MirModule* module, MirFunction* func, int n) {
+    MirType* arr;
+    MirType* ptr;
+    MirInst* inst;
+    MirBlock* entry;
+    if (!module || !func || n < 1 || !func->entry_block) return;
+    entry = func->entry_block;
+    arr = mir_type_array(module, mir_type_u8(module), n);
+    ptr = mir_type_ptr(module, arr);
+    inst = (MirInst*)mir_arena_alloc(module->arena, sizeof(MirInst));
+    memset(inst, 0, sizeof(*inst));
+    inst->opcode = MIR_ALLOCA;
+    inst->type = ptr;
+    inst->result = mir_function_new_value(func, ptr);
+    inst->as.alloca.alloc_type = arr;
+    inst->as.alloca.count = 1;
+    inst->next = entry->first;
+    if (entry->first) entry->first->prev = inst;
+    entry->first = inst;
+    if (!entry->last) entry->last = inst;
+    entry->inst_count++;
+}
+
+static MirModule* abi_frame_zero(void) {
+    MirBuilder b;
+    MirType* i64;
+    MirModule* module = module_with_main(&i64, &b);
+    MirFunction* zero = add_same(module, "zero", mir_type_void(module), 0);
+    MirBlock* entry = mir_function_add_block(zero, "entry");
+    MirBuilder zb;
+    mir_builder_init(&zb, module, zero);
+    mir_builder_set_block(&zb, entry);
+    mir_build_ret_void(&zb);
+    mir_build_call(&b, "zero", NULL, 0, mir_type_void(module));
+    mir_build_ret(&b, mir_build_const_int(&b, 7, i64));
+    return module;
+}
+
+static MirModule* abi_frame_ten(void) {
+    MirBuilder b;
+    MirType* i64;
+    MirModule* module = module_with_main(&i64, &b);
+    int64_t seq[10];
+    int i;
+    emit_mix_fn(module, "fold10", i64, 10, 0);
+    for (i = 0; i < 10; i++) seq[i] = 1;
+    mir_build_ret(&b, call_consts(&b, "fold10", i64, seq, 10));
+    return module;
+}
+
+static MirModule* abi_frame_fail(void) {
+    MirBuilder b;
+    MirType* i64;
+    MirModule* module = module_with_main(&i64, &b);
+    MirFunction* zero = add_same(module, "zero", mir_type_void(module), 0);
+    MirBlock* entry = mir_function_add_block(zero, "entry");
+    MirBlock* bad;
+    MirBlock* ok;
+    MirBuilder zb;
+    MirFunction* divfn;
+    mir_builder_init(&zb, module, zero);
+    mir_builder_set_block(&zb, entry);
+    mir_build_ret_void(&zb);
+    divfn = b.func;
+    bad = mir_function_add_block(divfn, "bad");
+    ok = mir_function_add_block(divfn, "ok");
+    mir_build_condbr(&b, mir_build_const_bool(&b, false), bad, ok);
+    mir_builder_set_block(&b, bad);
+    mir_build_ret(&b, mir_build_div(&b, mir_build_const_int(&b, 1, i64),
+                                    mir_build_const_int(&b, 0, i64)));
+    mir_builder_set_block(&b, ok);
+    mir_build_call(&b, "zero", NULL, 0, mir_type_void(module));
+    mir_build_ret(&b, mir_build_const_int(&b, 7, i64));
+    return module;
+}
+
+static int frame_fits_bytes(MirModule* (*build)(void), int n) {
+    MirModule* module = build();
+    MirFunction* func = find_main_fn(module);
+    size_t raw = 0;
+    size_t frame = 0;
+    int ok;
+    if (n > 0) prepend_u8_array(module, func, n);
+    ok = func && mir_x86_64_direct_local_end(func, &raw) &&
+         mir_x86_64_direct_compute_frame_with_outgoing(
+             raw, mir_x86_64_direct_outgoing_bytes(func), &frame);
+    mir_module_destroy(module);
+    return ok;
+}
+
+static int largest_fitting_bytes(MirModule* (*build)(void)) {
+    int lo = 1;
+    int hi = 8000;
+    int best = 0;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (frame_fits_bytes(build, mid)) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return best;
+}
+
+static void test_call_marshal(void) {
+    MirModule* module = mir_module_create("marshal");
+    MirType* i64 = mir_type_i64(module);
+    MirFunction* pack = add_same(module, "pack", i64, 4);
+    MirFunction* mainf = mir_module_add_function(module, "main", i64, NULL, 0);
+    MirBlock* entry = mir_function_add_block(pack, "entry");
+    MirBuilder b;
+    MirValueId acc, three, args[4], held[8], sum;
+    int i;
+    mir_builder_init(&b, module, pack);
+    mir_builder_set_block(&b, entry);
+    acc = mir_build_const_int(&b, 0, i64);
+    three = mir_build_const_int(&b, 10, i64);
+    for (i = 0; i < 4; i++) {
+        acc = mir_build_mul(&b, acc, three);
+        acc = mir_build_add(&b, acc, pack->params[i].value_id);
+    }
+    mir_build_ret(&b, acc);
+    entry = mir_function_add_block(mainf, "entry");
+    mir_builder_init(&b, module, mainf);
+    mir_builder_set_block(&b, entry);
+    args[0] = mir_build_const_int(&b, 11, i64);
+    args[1] = mir_build_const_int(&b, 22, i64);
+    args[2] = mir_build_const_int(&b, 33, i64);
+    args[3] = mir_build_const_int(&b, 44, i64);
+    for (i = 0; i < 8; i++)
+        held[i] = mir_build_const_int(&b, 100 + i, i64);
+    {
+        MirValueId rev[4] = { args[3], args[2], args[1], args[0] };
+        sum = mir_build_call(&b, "pack", rev, 4, i64);
+    }
+    for (i = 0; i < 8; i++)
+        sum = mir_build_add(&b, sum, held[i]);
+    mir_build_ret(&b, sum);
+    /* pack folds as acc = acc*10 + arg: 44,33,22,11 -> 47531; plus 100..107. */
+    if (emit_asm("abi_marshal", module, 0, "call pack"))
+        CHECK(link_observe("abi_marshal", NULL, 48359, "casprix_result"));
 }
 
 static void test_frames(void) {
@@ -1244,108 +1383,56 @@ static void test_frames(void) {
     MirType* i64;
     MirModule* module;
     MirFunction* mainf;
-    MirFunction* zero;
     size_t outgoing;
-    uint32_t id;
+    int fit;
     int i;
 
-    module = module_with_main(&i64, &b);
-    zero = add_same(module, "zero", mir_type_void(module), 0);
-    {
-        MirBlock* entry = mir_function_add_block(zero, "entry");
-        MirBuilder zb;
-        mir_builder_init(&zb, module, zero);
-        mir_builder_set_block(&zb, entry);
-        mir_build_ret_void(&zb);
-    }
-    mir_build_call(&b, "zero", NULL, 0, mir_type_void(module));
-    mir_build_ret(&b, mir_build_const_int(&b, 7, i64));
-    mainf = b.func;
+    module = abi_frame_zero();
+    mainf = find_main_fn(module);
     outgoing = mir_x86_64_direct_outgoing_bytes(mainf);
     if (abi->shadow_bytes == 32) CHECK(outgoing == 32);
     else CHECK(outgoing == 0);
-    id = largest_frame_id(mainf, outgoing);
-    pad_to(mainf, i64, id);
-    printf("frame zero-arg boundary id=%u outgoing=%llu\n", id, (unsigned long long)outgoing);
+    mir_module_destroy(module);
+    fit = largest_fitting_bytes(abi_frame_zero);
+    CHECK(fit > 1000);
+    module = abi_frame_zero();
+    prepend_u8_array(module, find_main_fn(module), fit);
+    printf("frame zero-arg boundary bytes=%d outgoing=%llu\n", fit, (unsigned long long)outgoing);
     if (emit_asm("abi_frame_ok", module, 0, NULL))
         CHECK(link_observe("abi_frame_ok", NULL, 7, "casprix_result"));
 
-    module = module_with_main(&i64, &b);
-    zero = add_same(module, "zero", mir_type_void(module), 0);
-    {
-        MirBlock* entry = mir_function_add_block(zero, "entry");
-        MirBuilder zb;
-        mir_builder_init(&zb, module, zero);
-        mir_builder_set_block(&zb, entry);
-        mir_build_ret_void(&zb);
-    }
-    mir_build_call(&b, "zero", NULL, 0, mir_type_void(module));
-    mir_build_ret(&b, mir_build_const_int(&b, 7, i64));
-    mainf = b.func;
-    outgoing = mir_x86_64_direct_outgoing_bytes(mainf);
-    id = largest_frame_id(mainf, outgoing);
-    pad_to(mainf, i64, id + 1);
+    module = abi_frame_zero();
+    prepend_u8_array(module, find_main_fn(module), fit + 1);
     expect_reject("abi_frame_over", module, "guard-page");
 
-    module = module_with_main(&i64, &b);
-    emit_mix_fn(module, "fold10", i64, 10, 0);
-    {
-        int64_t seq[10];
-        for (i = 0; i < 10; i++) seq[i] = 1;
-        mir_build_ret(&b, call_consts(&b, "fold10", i64, seq, 10));
-    }
-    mainf = b.func;
+    module = abi_frame_ten();
+    mainf = find_main_fn(module);
     outgoing = mir_x86_64_direct_outgoing_bytes(mainf);
     if (abi->shadow_bytes == 32) CHECK(outgoing == 80);
     else CHECK(outgoing == 32);
-    id = largest_frame_id(mainf, outgoing);
-    pad_to(mainf, i64, id);
-    printf("frame ten-arg boundary id=%u outgoing=%llu\n", id, (unsigned long long)outgoing);
+    mir_module_destroy(module);
+    fit = largest_fitting_bytes(abi_frame_ten);
+    CHECK(fit > 1000);
+    module = abi_frame_ten();
+    prepend_u8_array(module, find_main_fn(module), fit);
+    printf("frame ten-arg boundary bytes=%d outgoing=%llu\n", fit, (unsigned long long)outgoing);
     if (emit_asm("abi_frame10_ok", module, 0, HOST_STACK_ARG))
         CHECK(link_observe("abi_frame10_ok", NULL, 29524, "casprix_result"));
 
-    module = module_with_main(&i64, &b);
-    emit_mix_fn(module, "fold10", i64, 10, 0);
-    {
-        int64_t seq[10];
-        for (i = 0; i < 10; i++) seq[i] = 1;
-        (void)call_consts(&b, "fold10", i64, seq, 10);
-        mir_build_ret(&b, mir_build_const_int(&b, 1, i64));
-    }
-    mainf = b.func;
-    outgoing = mir_x86_64_direct_outgoing_bytes(mainf);
-    id = largest_frame_id(mainf, outgoing);
-    pad_to(mainf, i64, id + 1);
+    module = abi_frame_ten();
+    prepend_u8_array(module, find_main_fn(module), fit + 1);
     expect_reject("abi_frame10_over", module, "guard-page");
 
-    module = module_with_main(&i64, &b);
-    zero = add_same(module, "zero", mir_type_void(module), 0);
-    {
-        MirBlock* entry = mir_function_add_block(zero, "entry");
-        MirBlock* bad;
-        MirBlock* ok;
-        MirBuilder zb;
-        MirFunction* divfn;
-        mir_builder_init(&zb, module, zero);
-        mir_builder_set_block(&zb, entry);
-        mir_build_ret_void(&zb);
-        divfn = b.func;
-        bad = mir_function_add_block(divfn, "bad");
-        ok = mir_function_add_block(divfn, "ok");
-        mir_build_condbr(&b, mir_build_const_bool(&b, false), bad, ok);
-        mir_builder_set_block(&b, bad);
-        mir_build_ret(&b, mir_build_div(&b, mir_build_const_int(&b, 1, i64),
-                                        mir_build_const_int(&b, 0, i64)));
-        mir_builder_set_block(&b, ok);
-        mir_build_call(&b, "zero", NULL, 0, mir_type_void(module));
-        mir_build_ret(&b, mir_build_const_int(&b, 7, i64));
-    }
-    mainf = b.func;
+    module = abi_frame_fail();
+    mainf = find_main_fn(module);
     outgoing = mir_x86_64_direct_outgoing_bytes(mainf);
     CHECK(outgoing == 48);
-    id = largest_frame_id(mainf, outgoing);
-    pad_to(mainf, i64, id);
-    printf("frame failure-call boundary id=%u outgoing=%llu\n", id, (unsigned long long)outgoing);
+    mir_module_destroy(module);
+    fit = largest_fitting_bytes(abi_frame_fail);
+    CHECK(fit > 1000);
+    module = abi_frame_fail();
+    prepend_u8_array(module, find_main_fn(module), fit);
+    printf("frame failure-call boundary bytes=%d outgoing=%llu\n", fit, (unsigned long long)outgoing);
     if (emit_asm("abi_frame_fail_ok", module, 0, NULL))
         CHECK(link_observe("abi_frame_fail_ok", NULL, 7, "casprix_result"));
 
@@ -1490,23 +1577,23 @@ static void test_rejections(void) {
 
     module = module_with_main(&i64, &b);
     param.name = "p";
-    param.type = mir_type_ptr(module, i64);
+    param.type = mir_type_ptr(module, mir_type_f64(module));
     param.value_id = 0;
     fn = mir_module_add_function(module, "take", i64, &param, 1);
     mir_function_add_block(fn, "entry");
     mir_builder_init(&b, module, fn);
     mir_builder_set_block(&b, fn->entry_block);
     mir_build_ret(&b, mir_build_const_int(&b, 1, i64));
-    expect_reject("abi_ptr_param", module, "scalar");
+    expect_reject("abi_ptr_param", module, "scalar or pointer");
 
     module = mir_module_create("ptrret");
     i64 = mir_type_i64(module);
-    fn = mir_module_add_function(module, "main", mir_type_ptr(module, i64), NULL, 0);
+    fn = mir_module_add_function(module, "main", mir_type_ptr(module, mir_type_f64(module)), NULL, 0);
     mir_function_add_block(fn, "entry");
     mir_builder_init(&b, module, fn);
     mir_builder_set_block(&b, fn->entry_block);
     mir_build_ret(&b, mir_build_const_int(&b, 1, i64));
-    expect_reject("abi_ptr_ret", module, "scalar");
+    expect_reject("abi_ptr_ret", module, "scalar or pointer");
 }
 
 static void test_lifecycle(void) {
@@ -1587,6 +1674,7 @@ int main(void) {
     test_host_interop();
     test_alignment_and_registers();
     test_recursion();
+    test_call_marshal();
     test_frames();
     test_rejections();
     test_lifecycle();

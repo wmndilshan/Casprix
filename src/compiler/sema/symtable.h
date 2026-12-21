@@ -87,6 +87,13 @@ typedef struct {
     bool is_initialized;
     bool is_mutable;
     bool is_const;
+    /* Borrowed static-array type. elem_init tracks constant indexes 0..63.
+     * elem_extra tracks indexes 64..n-1. A single element store does not
+     * mark the whole object initialized. */
+    struct TypeInfo* array_type_info;
+    uint64_t elem_init;
+    uint8_t* elem_extra;
+    int array_len;
 
     // For functions
     DataType* param_types;

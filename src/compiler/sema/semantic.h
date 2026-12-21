@@ -19,6 +19,7 @@ typedef struct {
     char** module_aliases;  // Import aliases available for qualified calls
     int module_alias_count;
     bool in_lvalue;  // True while analysing an assignment target
+    bool in_index_base; /* True while analysing the array of an index expression */
 } SemanticAnalyzer;
 
 void init_semantic_analyzer(SemanticAnalyzer* analyzer);
