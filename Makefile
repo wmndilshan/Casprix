@@ -155,6 +155,7 @@ MIR_SOURCES = \
     $(SRC_DIR)/compiler/ir/mir_builder.c \
     $(SRC_DIR)/compiler/ir/mir_printer.c \
     $(SRC_DIR)/compiler/ir/mir_lower.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_ownership.c \
     $(SRC_DIR)/compiler/ir/mir_opt.c \
     $(SRC_DIR)/compiler/ir/mir_consteval.c \
     $(SRC_DIR)/compiler/ir/mir_borrow.c \

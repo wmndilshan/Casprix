@@ -15,7 +15,7 @@
  *   |captures| => expr   →  struct_init env; call.indirect
  */
 
-#include "mir_lower.h"
+#include "mir_lower_internal.h"
 #include "compiler/sema/type_compat.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,98 +53,6 @@ static void var_map_set(MirLowerCtx* ctx, const char* name,
     ctx->var_map[ctx->var_map_count].type = type;
     ctx->var_map[ctx->var_map_count].arc_owned = false;
     ctx->var_map_count++;
-}
-
-static bool type_is_arc_class(MirLowerCtx* ctx, DataType dt, const char* class_name) {
-    ClassSymbol* cs;
-    if (dt != TYPE_CLASS && dt != TYPE_STRING && dt != TYPE_STRBUF && dt != TYPE_SLICE)
-        return false;
-    if (dt != TYPE_CLASS) return true;
-    if (!ctx->symtable || !class_name) return true;
-    cs = lookup_class(ctx->symtable, class_name);
-    if (cs && cs->is_enum) return false;
-    return true;
-}
-
-static void arc_owned_push(MirLowerCtx* ctx, MirValueId alloca_id) {
-    if (alloca_id == MIR_VALUE_NONE) return;
-    if (ctx->arc_owned_count >= ctx->arc_owned_capacity) {
-        ctx->arc_owned_capacity = ctx->arc_owned_capacity ? ctx->arc_owned_capacity * 2 : 32;
-        ctx->arc_owned = realloc(ctx->arc_owned,
-                         (size_t)ctx->arc_owned_capacity * sizeof(ctx->arc_owned[0]));
-    }
-    ctx->arc_owned[ctx->arc_owned_count].alloca_id = alloca_id;
-    ctx->arc_owned[ctx->arc_owned_count].scope_depth = ctx->arc_scope_depth;
-    ctx->arc_owned[ctx->arc_owned_count].moved = false;
-    ctx->arc_owned_count++;
-}
-
-static void arc_owned_mark_moved(MirLowerCtx* ctx, MirValueId alloca_id) {
-    for (int i = ctx->arc_owned_count - 1; i >= 0; i--) {
-        if (ctx->arc_owned[i].alloca_id == alloca_id) {
-            ctx->arc_owned[i].moved = true;
-            return;
-        }
-    }
-}
-
-static void arc_owned_mark_unmoved(MirLowerCtx* ctx, MirValueId alloca_id) {
-    for (int i = ctx->arc_owned_count - 1; i >= 0; i--) {
-        if (ctx->arc_owned[i].alloca_id == alloca_id) {
-            ctx->arc_owned[i].moved = false;
-            return;
-        }
-    }
-}
-
-static void emit_arc_release_slot(MirLowerCtx* ctx, MirValueId alloca_id) {
-    MirType* ptr_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
-    MirValueId val = mir_build_load(&ctx->builder, alloca_id, ptr_ty);
-    mir_build_arc_release(&ctx->builder, val);
-}
-
-/* Emit releases for owned slots at scope_depth >= min_depth.
- * skip_alloca is not released (ownership transferred by return). */
-static void emit_arc_releases_from(MirLowerCtx* ctx, int min_depth,
-                                  MirValueId skip_alloca) {
-    if (mir_block_is_terminated(ctx->builder.current_block)) return;
-    for (int i = ctx->arc_owned_count - 1; i >= 0; i--) {
-        if (ctx->arc_owned[i].scope_depth < min_depth) break;
-        if (ctx->arc_owned[i].moved) continue;
-        if (ctx->arc_owned[i].alloca_id == skip_alloca) continue;
-        emit_arc_release_slot(ctx, ctx->arc_owned[i].alloca_id);
-    }
-}
-
-static void arc_scope_pop_to(MirLowerCtx* ctx, int new_depth) {
-    while (ctx->arc_owned_count > 0 &&
-           ctx->arc_owned[ctx->arc_owned_count - 1].scope_depth > new_depth) {
-        ctx->arc_owned_count--;
-    }
-    ctx->arc_scope_depth = new_depth;
-}
-
-static bool expr_transfers_fresh_arc(Expr* expr) {
-    if (!expr) return false;
-    if (expr->type == EXPR_NEW) return true;
-    if (expr->type == EXPR_CALL &&
-        (expr->data_type == TYPE_CLASS || expr->data_type == TYPE_STRING ||
-         expr->data_type == TYPE_STRBUF || expr->data_type == TYPE_SLICE))
-        return true;
-    if (expr->type == EXPR_VARIABLE && expr->as.variable.is_move) return true;
-    if (expr->type == EXPR_UNARY && expr->as.unary.operator == TOKEN_MOVE) return true;
-    return false;
-}
-
-static void store_arc_owned(MirLowerCtx* ctx, MirValueId alloca_id,
-                            MirValueId value, bool value_is_fresh) {
-    MirType* ptr_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
-    MirValueId old = mir_build_load(&ctx->builder, alloca_id, ptr_ty);
-    if (!value_is_fresh) {
-        mir_build_arc_retain(&ctx->builder, value);
-    }
-    mir_build_store(&ctx->builder, alloca_id, value);
-    mir_build_arc_release(&ctx->builder, old);
 }
 
 static MirValueId var_map_get(MirLowerCtx* ctx, const char* name, MirType** out_type) {
@@ -528,7 +436,7 @@ static MirValueId lower_variable(MirLowerCtx* ctx, Expr* expr) {
         MirValueId cleared = mir_build_const_null(&ctx->builder,
             mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
         mir_build_store(&ctx->builder, alloca_id, cleared);
-        arc_owned_mark_moved(ctx, alloca_id);
+        mir_lower_arc_owned_mark_moved(ctx, alloca_id);
         return mir_build_move(&ctx->builder, loaded);
     }
 
@@ -1043,7 +951,7 @@ static MirValueId lower_new(MirLowerCtx* ctx, Expr* expr) {
             for (int fi = 0; fi < cs->field_count && managed_count < 64; fi++) {
                 FieldSymbol* f = &cs->fields[fi];
                 if (f->is_static || f->offset < 0) continue;
-                if (type_is_arc_class(ctx, f->type, f->class_name)) {
+                if (mir_lower_type_is_arc_class(ctx, f->type, f->class_name)) {
                     managed_offsets[managed_count++] = f->offset;
                 }
             }
@@ -1266,19 +1174,19 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
     var_map_set(ctx, decl->name, alloca_id, var_type);
 
     {
-        bool arc = type_is_arc_class(ctx, decl->type, decl->class_name);
+        bool arc = mir_lower_type_is_arc_class(ctx, decl->type, decl->class_name);
         if (arc) {
             for (int i = 0; i < ctx->var_map_count; i++) {
                 if (ctx->var_map[i].alloca_id == alloca_id)
                     ctx->var_map[i].arc_owned = true;
             }
-            arc_owned_push(ctx, alloca_id);
+            mir_lower_arc_owned_push(ctx, alloca_id);
         }
 
         if (decl->initializer) {
             MirValueId init_val = lower_expr(ctx, decl->initializer);
             if (arc) {
-                bool fresh = expr_transfers_fresh_arc(decl->initializer);
+                bool fresh = mir_lower_expr_transfers_fresh_arc(decl->initializer);
                 if (!fresh) mir_build_arc_retain(&ctx->builder, init_val);
                 mir_build_store(&ctx->builder, alloca_id, init_val);
             } else {
@@ -1309,10 +1217,10 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
                 }
             }
             if (arc) {
-                store_arc_owned(ctx, alloca_id, value,
-                                expr_transfers_fresh_arc(assign->value));
+                mir_lower_store_arc_owned(ctx, alloca_id, value,
+                                          mir_lower_expr_transfers_fresh_arc(assign->value));
                 /* Reinitialization after move restores destruction obligation. */
-                arc_owned_mark_unmoved(ctx, alloca_id);
+                mir_lower_arc_owned_mark_unmoved(ctx, alloca_id);
             } else {
                 mir_build_store(&ctx->builder, alloca_id, value);
             }
@@ -1337,13 +1245,9 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
         MirValueId value = lower_expr(ctx, assign->value);
         DataType field_dt = assign->target->data_type;
         const char* field_class = assign->target->class_name;
-        if (type_is_arc_class(ctx, field_dt, field_class)) {
-            MirType* ptr_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
-            MirValueId old = mir_build_load(&ctx->builder, field_ptr, ptr_ty);
-            if (!expr_transfers_fresh_arc(assign->value))
-                mir_build_arc_retain(&ctx->builder, value);
-            mir_build_store(&ctx->builder, field_ptr, value);
-            mir_build_arc_release(&ctx->builder, old);
+        if (mir_lower_type_is_arc_class(ctx, field_dt, field_class)) {
+            mir_lower_store_arc_owned(ctx, field_ptr, value,
+                                      mir_lower_expr_transfers_fresh_arc(assign->value));
         } else {
             mir_build_store(&ctx->builder, field_ptr, value);
         }
@@ -1655,7 +1559,7 @@ static void lower_return(MirLowerCtx* ctx, Stmt* stmt) {
         }
     }
 
-    emit_arc_releases_from(ctx, 0, MIR_VALUE_NONE);
+    mir_lower_emit_arc_releases_from(ctx, 0, MIR_VALUE_NONE);
 
     if (ret->value) {
         mir_build_ret(&ctx->builder, val);
@@ -1699,9 +1603,9 @@ static void lower_block(MirLowerCtx* ctx, Stmt* stmt) {
 
     /* Scope exit: release ARC locals declared in this block. */
     if (!mir_block_is_terminated(ctx->builder.current_block)) {
-        emit_arc_releases_from(ctx, saved_depth + 1, MIR_VALUE_NONE);
+        mir_lower_emit_arc_releases_from(ctx, saved_depth + 1, MIR_VALUE_NONE);
     }
-    arc_scope_pop_to(ctx, saved_depth);
+    mir_lower_arc_scope_pop_to(ctx, saved_depth);
 }
 
 static void lower_stmt(MirLowerCtx* ctx, Stmt* stmt) {
@@ -1818,12 +1722,12 @@ MirFunction* mir_lower_function(MirLowerCtx* ctx, Stmt* func_stmt) {
         /* Match native: only OWNED class/string params are dropped by the callee. */
         if (i < f->param_count &&
             f->parameters[i].ownership == OWNERSHIP_OWNED &&
-            type_is_arc_class(ctx, f->parameters[i].type, f->parameters[i].class_name)) {
+            mir_lower_type_is_arc_class(ctx, f->parameters[i].type, f->parameters[i].class_name)) {
             for (int vi = 0; vi < ctx->var_map_count; vi++) {
                 if (ctx->var_map[vi].alloca_id == param_alloca)
                     ctx->var_map[vi].arc_owned = true;
             }
-            arc_owned_push(ctx, param_alloca);
+            mir_lower_arc_owned_push(ctx, param_alloca);
         }
     }
 
@@ -1834,7 +1738,7 @@ MirFunction* mir_lower_function(MirLowerCtx* ctx, Stmt* func_stmt) {
 
     /* Ensure function is terminated */
     if (!mir_block_is_terminated(ctx->builder.current_block)) {
-        emit_arc_releases_from(ctx, 0, MIR_VALUE_NONE);
+        mir_lower_emit_arc_releases_from(ctx, 0, MIR_VALUE_NONE);
         if (ret_type->kind == MIR_TYPE_VOID) {
             mir_build_ret_void(&ctx->builder);
         } else {
@@ -1916,19 +1820,19 @@ static void lower_class(MirLowerCtx* ctx, Stmt* stmt) {
             /* `this` is not owned by the method; OWNED params are. */
             if (j > 0 && (j - 1) < m->param_count &&
                 m->parameters[j - 1].ownership == OWNERSHIP_OWNED &&
-                type_is_arc_class(ctx, m->parameters[j - 1].type,
-                                  m->parameters[j - 1].class_name)) {
+                mir_lower_type_is_arc_class(ctx, m->parameters[j - 1].type,
+                                            m->parameters[j - 1].class_name)) {
                 for (int vi = 0; vi < ctx->var_map_count; vi++) {
                     if (ctx->var_map[vi].alloca_id == pa)
                         ctx->var_map[vi].arc_owned = true;
                 }
-                arc_owned_push(ctx, pa);
+                mir_lower_arc_owned_push(ctx, pa);
             }
         }
 
         if (m->body) lower_stmt(ctx, m->body);
         if (!mir_block_is_terminated(ctx->builder.current_block)) {
-            emit_arc_releases_from(ctx, 0, MIR_VALUE_NONE);
+            mir_lower_emit_arc_releases_from(ctx, 0, MIR_VALUE_NONE);
             mir_build_ret_void(&ctx->builder);
         }
 
@@ -2101,7 +2005,7 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
 
             /* Ensure the entry function is terminated */
             if (!mir_block_is_terminated(ctx.builder.current_block)) {
-                emit_arc_releases_from(&ctx, 0, MIR_VALUE_NONE);
+                mir_lower_emit_arc_releases_from(&ctx, 0, MIR_VALUE_NONE);
                 mir_build_ret_void(&ctx.builder);
             }
 
