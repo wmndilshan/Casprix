@@ -134,7 +134,7 @@ static void native_cycle_clear(void* obj, void (*collect_white_child)(void* chil
             if (collect_white_child) collect_white_child(child);
             continue;
         }
-        if (arc_is_deallocating(child)) continue;
+        if (arc_is_deallocating(child) || arc_strong_count(child) <= 0) continue;
         /* Child releases during collection follow the CVM contract:
          * arc_release_survived, not a new suspect registration. */
         (void)arc_release_survived(child);
@@ -169,7 +169,9 @@ static void native_dtor(void* obj) {
         *slot = NULL;
         if (!child) continue;
         if (cycle_finalize) continue;
-        (void)arc_release_survived(child);
+        /* Surviving scanned children must be eligible cycle suspects.
+         * Collector-internal cycle-clear still uses arc_release_survived. */
+        mem_arc_release(native_mm(), child);
     }
     class_info_release(info);
 }
@@ -208,6 +210,32 @@ void casprix_native_arc_retain(void* obj) {
 void casprix_native_arc_release(void* obj) {
     if (!obj) return;
     mem_arc_release(native_mm(), obj);
+}
+
+void casprix_managed_arc_retain(void* obj) {
+    casprix_native_arc_retain(obj);
+}
+
+void casprix_managed_arc_release(void* obj) {
+    casprix_native_arc_release(obj);
+}
+
+int casprix_managed_collect_cycles(void) {
+    return casprix_native_collect_cycles();
+}
+
+void casprix_cycle_clear_managed_child(void* child,
+                                       void (*collect_white_child)(void* child)) {
+    ArcHeader* header;
+    if (!child) return;
+    header = arc_get_header(child);
+    if (!header) return;
+    if (header->color == ARC_COLOR_WHITE) {
+        if (collect_white_child) collect_white_child(child);
+        return;
+    }
+    if (arc_is_deallocating(child) || arc_strong_count(child) <= 0) return;
+    (void)arc_release_survived(child);
 }
 
 int casprix_native_collect_cycles(void) {

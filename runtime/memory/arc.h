@@ -140,7 +140,8 @@ void* arc_retain(void* obj);
 
 // Decrement strong reference count
 // Calls destructor and frees when count reaches 0
-// If cycle collector is active and object has scanner, may buffer as suspect
+// Low-level primitive: does NOT register cycle suspects.
+// Managed program releases must call mem_arc_release() (or backend adapter).
 void arc_release(void* obj);
 
 // Release and report whether the object survived the decrement.

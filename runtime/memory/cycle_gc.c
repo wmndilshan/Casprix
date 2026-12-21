@@ -45,19 +45,45 @@ static void cycle_mark_gray(void* obj) {
     }
 }
 
-// Re-increment trial counts for objects that aren't garbage
+// Re-increment trial counts for objects that aren't garbage.
+// This visitor is ScanBlack for children: trial deletion decremented those
+// children, so restore must put the counts back. A surviving suspect root
+// was never trial-decremented and must not be incremented here.
 static void cycle_scan_restore(void* field_ptr) {
     if (!field_ptr || arc_is_deallocating(field_ptr)) return;
     ArcHeader* header = arc_get_header(field_ptr);
+    if (!header) return;
+    if (header->color == ARC_COLOR_GREEN) {
+        return;
+    }
+
+    /* Trial deletion decremented this edge. Restore the count even when the
+     * child is already black: another surviving parent may have blackened it
+     * before this incoming edge was restored. */
+    header->strong_count++;
+    if (header->color == ARC_COLOR_BLACK) {
+        return;
+    }
+
+    header->color = ARC_COLOR_BLACK;
+    if (header->scanner) {
+        header->scanner(field_ptr, cycle_scan_restore);
+    }
+}
+
+static void cycle_scan_black(void* obj) {
+    ArcHeader* header;
+
+    if (!obj || arc_is_deallocating(obj)) return;
+    header = arc_get_header(obj);
     if (!header) return;
     if (header->color == ARC_COLOR_BLACK || header->color == ARC_COLOR_GREEN) {
         return;
     }
 
-    header->strong_count++;
     header->color = ARC_COLOR_BLACK;
     if (header->scanner) {
-        header->scanner(field_ptr, cycle_scan_restore);
+        header->scanner(obj, cycle_scan_restore);
     }
 }
 
@@ -69,13 +95,69 @@ static void cycle_scan_live(void* obj) {
     if (!header || header->color != ARC_COLOR_GRAY) return;
 
     if (header->strong_count > 0) {
-        cycle_scan_restore(obj);
+        cycle_scan_black(obj);
         return;
     }
 
     header->color = ARC_COLOR_WHITE;
     if (header->scanner) {
         header->scanner(obj, cycle_scan_live);
+    }
+}
+
+/* Trial deletion decremented every non-green child, including edges from
+ * objects that later proved garbage. ScanBlack restores edges only from
+ * surviving parents. Casprix cycle-clear then releases surviving children,
+ * so those white-parent edges must be restored first or the child is
+ * decremented twice. */
+static void cycle_restore_white_child(void* field_ptr) {
+    ArcHeader* header;
+
+    if (!field_ptr || arc_is_deallocating(field_ptr)) return;
+    header = arc_get_header(field_ptr);
+    if (!header) return;
+    if (header->color == ARC_COLOR_WHITE || header->color == ARC_COLOR_GRAY ||
+        header->color == ARC_COLOR_GREEN) {
+        return;
+    }
+    header->strong_count++;
+}
+
+static void cycle_restore_white_graph(void* obj);
+static void cycle_reset_white_graph(void* obj);
+
+static void cycle_restore_white_visit(void* field_ptr) {
+    cycle_restore_white_graph(field_ptr);
+}
+
+static void cycle_reset_white_visit(void* field_ptr) {
+    cycle_reset_white_graph(field_ptr);
+}
+
+static void cycle_restore_white_graph(void* obj) {
+    ArcHeader* header;
+
+    if (!obj || arc_is_deallocating(obj)) return;
+    header = arc_get_header(obj);
+    if (!header || header->color != ARC_COLOR_WHITE) return;
+
+    header->color = ARC_COLOR_GRAY;
+    if (header->scanner) {
+        header->scanner(obj, cycle_restore_white_child);
+        header->scanner(obj, cycle_restore_white_visit);
+    }
+}
+
+static void cycle_reset_white_graph(void* obj) {
+    ArcHeader* header;
+
+    if (!obj || arc_is_deallocating(obj)) return;
+    header = arc_get_header(obj);
+    if (!header || header->color != ARC_COLOR_GRAY) return;
+
+    header->color = ARC_COLOR_WHITE;
+    if (header->scanner) {
+        header->scanner(obj, cycle_reset_white_visit);
     }
 }
 
@@ -240,6 +322,19 @@ int cycle_gc_collect(CycleCollector* cc) {
             header->flags &= ~ARC_FLAG_BUFFERED;
             cc->suspects[i] = NULL;
         }
+    }
+
+    /* Restore trial decrements on edges from garbage parents to survivors
+     * before cycle-clear releases those surviving children. */
+    for (int i = 0; i < cc->suspect_count; i++) {
+        void* obj = cc->suspects[i];
+        if (!obj) continue;
+        cycle_restore_white_graph(obj);
+    }
+    for (int i = 0; i < cc->suspect_count; i++) {
+        void* obj = cc->suspects[i];
+        if (!obj) continue;
+        cycle_reset_white_graph(obj);
     }
 
     // Phase 3: Collect white (garbage) objects

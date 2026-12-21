@@ -45,6 +45,8 @@
 #include "../io/direct_io.h"
 #include "../io/fast_format.h"
 #include "../memory/arc.h"
+#include "../memory/cycle_gc.h"
+#include "../memory/memory.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -326,6 +328,8 @@ static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
                                      int n_managed);
 static void cvm_heap_object_untrack(CvmState* vm, void* obj);
 static void cvm_arc_release_managed(CvmState* vm, void* obj);
+static MemoryManager* cvm_mm(void);
+static void cvm_collect_cycles(void);
 
 static CvmReg* cvm_global_addr(CvmState* vm, const char* name) {
     if (!vm || !vm->module || !name) return NULL;
@@ -1569,9 +1573,57 @@ static CvmReg cvm_dispatch_call(CvmState* vm, CvmFrame* caller_frame,
  * Public API implementation
  * ───────────────────────────────────────────────────────────── */
 
+/* Process-lifetime collector for CVM managed objects. Threshold 1 matches
+ * the native class runtime so a surviving scanned object is collected
+ * without waiting for a large suspect buffer. The collector itself is the
+ * existing Bacon-Rajan implementation behind mem_arc_release. */
+static MemoryManager* g_cvm_mm = NULL;
+
+static MemoryManager* cvm_mm(void) {
+    CycleGCConfig config;
+    if (g_cvm_mm) return g_cvm_mm;
+    config.collection_threshold = 1;
+    config.max_suspects = CYCLE_GC_DEFAULT_MAX_SUSPECTS;
+    config.enabled = true;
+    g_cvm_mm = mem_init_with_config(config);
+    return g_cvm_mm;
+}
+
+static void cvm_collect_cycles(void) {
+    MemoryManager* mm = cvm_mm();
+    if (mm && mm->cycle_collector)
+        (void)cycle_gc_collect(mm->cycle_collector);
+}
+
+static void cvm_report_arc_stats(void) {
+    const char* flag = getenv("CASPRIX_CVM_ARC_STATS");
+    ArcStats stats;
+    CycleGCStats gc;
+    MemoryManager* mm;
+    if (!flag || !flag[0] || flag[0] == '0') return;
+    stats = arc_get_stats();
+    mm = g_cvm_mm;
+    gc = (mm && mm->cycle_collector) ? cycle_gc_get_stats(mm->cycle_collector)
+                                     : (CycleGCStats){0};
+    fprintf(stderr,
+            "CVM_ARC_STATS live_objects=%llu live_bytes=%llu allocations=%llu "
+            "releases=%llu collections=%llu suspects=%llu collected=%llu\n",
+            (unsigned long long)stats.current_objects,
+            (unsigned long long)stats.current_bytes,
+            (unsigned long long)stats.total_allocations,
+            (unsigned long long)stats.total_releases,
+            (unsigned long long)gc.collections_run,
+            (unsigned long long)gc.suspects_buffered,
+            (unsigned long long)gc.objects_collected);
+}
+
 CvmState* cvm_state_create(MirModule* module, CvmJitBridge* jit) {
     CvmState* vm = calloc(1, sizeof(CvmState));
     if (!vm) return NULL;
+    if (!cvm_mm()) {
+        free(vm);
+        return NULL;
+    }
     vm->module = module;
     vm->jit    = jit;
     vm->diag   = stderr;
@@ -1610,11 +1662,21 @@ static void cvm_live_alloc_untrack(CvmState* vm, void* obj) {
 }
 
 static void cvm_arc_release_managed(CvmState* vm, void* obj) {
+    MemoryManager* mm;
     if (!obj) return;
     /* MIR ARC_RELEASE / DROP accounts for one ownership action. Always remove
      * the allocation from emergency-cleanup tracking — even if other strong
-     * owners remain — so VM shutdown cannot release foreign references. */
-    (void)arc_release_survived(obj);
+     * owners remain — so VM shutdown cannot release foreign references.
+     *
+     * Ordinary managed releases use mem_arc_release so a surviving scanned
+     * object is registered as a cycle suspect. Destructor, cycle-clear, and
+     * collector-internal child releases stay on arc_release_survived. */
+    mm = cvm_mm();
+    if (!mm) {
+        if (vm) vm->trap_code = 1;
+        return;
+    }
+    mem_arc_release(mm, obj);
     cvm_heap_object_untrack(vm, obj);
 }
 
@@ -1697,7 +1759,7 @@ static void cvm_class_cycle_clear(void* obj, void (*collect_white_child)(void* c
             if (collect_white_child) collect_white_child(child);
             continue;
         }
-        if (arc_is_deallocating(child)) continue;
+        if (arc_is_deallocating(child) || arc_strong_count(child) <= 0) continue;
         (void)arc_release_survived(child);
     }
 }
@@ -1731,7 +1793,11 @@ static void cvm_class_dtor(void* obj) {
          * Any remaining child here during cycle finalize would be a bug;
          * skip to avoid UAF. Normal destruction still releases children. */
         if (cycle_finalize) continue;
-        (void)arc_release_survived(child);
+        /* A surviving scanned child can be the last external edge into a
+         * cycle. Ordinary destructor releases therefore use the
+         * collector-aware contract. Cycle finalization skips children
+         * because cycle-clear already broke those edges. */
+        mem_arc_release(cvm_mm(), child);
     }
     cvm_class_info_release(info);
 }
@@ -1818,6 +1884,7 @@ static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
         if (mem) arc_set_cycle_clear(mem, cvm_class_cycle_clear);
     } else if (info) {
         mem = arc_alloc_full(size, cvm_class_dtor, NULL);
+        if (mem) arc_mark_acyclic(mem);
     }
     if (!mem) {
         cvm_class_info_release(info);
@@ -1877,18 +1944,26 @@ void cvm_state_destroy(CvmState* vm) {
         if (hdr && hdr->owner_vm == vm)
             hdr->owner_vm = NULL;
     }
+    /* Collect cycles that became unreachable after MIR releases. Residual
+     * objects still owned by this VM remain rooted until the reclaim below. */
+    cvm_collect_cycles();
     /* Emergency reclaim: one residual ownership per MIR-unaccounted object. */
     while (vm->heap_obj_count > 0) {
         void* obj = vm->heap_objs[vm->heap_obj_count - 1];
+        MemoryManager* mm = cvm_mm();
         vm->heap_obj_count--;
         if (!obj) continue;
-        (void)arc_release_survived(obj);
+        if (!mm) continue;
+        mem_arc_release(mm, obj);
     }
+    /* Residual releases can drop the last external root of a cycle. */
+    cvm_collect_cycles();
     free(vm->heap_objs);
     free(vm->live_allocs);
     free(vm->globals);
     free(vm->profiles);
     free(vm);
+    cvm_report_arc_stats();
 }
 
 int64_t cvm_run(CvmState* vm, const char* entry, int64_t* args, int n_args) {

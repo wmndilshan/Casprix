@@ -40,6 +40,19 @@ void* casprix_native_obj_alloc(int32_t size, int32_t n_managed,
 void casprix_native_arc_retain(void* obj);
 void casprix_native_arc_release(void* obj);
 
+/* Shared managed-release adapter used by generated C and legacy native.
+ * These call the same MemoryManager and mem_arc_release path as the
+ * direct-native class runtime. */
+void casprix_managed_arc_retain(void* obj);
+void casprix_managed_arc_release(void* obj);
+int casprix_managed_collect_cycles(void);
+
+/* Cycle-clear helper for backends that cannot inspect ArcHeader fields.
+ * White children are collected; surviving children are released with
+ * arc_release_survived so they are not re-registered as suspects. */
+void casprix_cycle_clear_managed_child(void* child,
+                                       void (*collect_white_child)(void* child));
+
 /* Test and oracle hooks. Not part of the generated-code calling contract. */
 int casprix_native_collect_cycles(void);
 int casprix_native_live_objects(void);
