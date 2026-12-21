@@ -123,6 +123,29 @@ SCENARIOS = {
         ("unroot", "b"),
         ("collect",),
     ],
+    "cross_type_cycle": [
+        ("allocate", "A"),
+        ("allocate", "B"),
+        ("allocate", "Arr"),
+        ("allocate", "S1"),
+        ("allocate", "S2"),
+        ("root", "a", "A"),
+        ("root", "b", "B"),
+        ("root", "arr", "Arr"),
+        ("root", "s1", "S1"),
+        ("root", "s2", "S2"),
+        ("edge", "A", "str", "S1"),
+        ("edge", "A", "arr", "Arr"),
+        ("edge", "Arr", "elem0", "B"),
+        ("edge", "B", "next", "A"),
+        ("edge", "B", "str", "S2"),
+        ("unroot", "a"),
+        ("unroot", "b"),
+        ("unroot", "arr"),
+        ("unroot", "s1"),
+        ("unroot", "s2"),
+        ("collect",),
+    ],
 }
 
 
@@ -266,6 +289,7 @@ def main() -> int:
             "two_cycle": run_scenario("two_cycle"),
             "rooted_cycle": run_scenario("rooted_cycle"),
             "parent_cycle": run_scenario("parent_cycle"),
+            "cross_type_cycle": run_scenario("cross_type_cycle"),
         }
         proc = subprocess.run([args.compare_runtime], capture_output=True, text=True)
         if proc.returncode != 0:
@@ -322,6 +346,23 @@ def main() -> int:
                 },
             )
         )
+        cross_obs = observed.get("cross_type_cycle", {})
+        failures.extend(
+            f"cross_type_cycle: {e}"
+            for e in verify_trace(
+                expected["cross_type_cycle"],
+                {
+                    "live_count": cross_obs.get("live_count"),
+                    "destroyed": {
+                        "A": cross_obs.get("destroyed_a", 0),
+                        "B": cross_obs.get("destroyed_b", 0),
+                        "Arr": cross_obs.get("destroyed_arr", 0),
+                        "S1": cross_obs.get("destroyed_s1", 0),
+                        "S2": cross_obs.get("destroyed_s2", 0),
+                    },
+                },
+            )
+        )
         if failures:
             print("\n".join(failures), file=sys.stderr)
             return 1
@@ -332,6 +373,7 @@ def main() -> int:
         rooted = run_scenario("rooted_cycle")
         child = run_scenario("external_child")
         parent = run_scenario("parent_cycle")
+        cross = run_scenario("cross_type_cycle")
         failures = []
         if two["live_count"] != 0 or two["destroyed"] != {"A": 1, "B": 1}:
             failures.append(f"two_cycle {two}")
@@ -341,6 +383,10 @@ def main() -> int:
             failures.append(f"external_child {child}")
         if parent["live_count"] != 0 or parent["destroyed"] != {"A": 1, "B": 1, "Box": 1}:
             failures.append(f"parent_cycle {parent}")
+        if cross["live_count"] != 0 or cross["destroyed"] != {
+            "A": 1, "B": 1, "Arr": 1, "S1": 1, "S2": 1
+        }:
+            failures.append(f"cross_type_cycle {cross}")
         expected_bad = {
             "leak": "leak",
             "double_destroy": "double-destroy",
