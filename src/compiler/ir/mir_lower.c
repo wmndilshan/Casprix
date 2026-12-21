@@ -453,10 +453,61 @@ static MirValueId lower_variable(MirLowerCtx* ctx, Expr* expr) {
                           var_type ? var_type : mir_type_i64(ctx->module));
 }
 
+static MirValueId ensure_str_extern_call(MirLowerCtx* ctx, const char* name,
+                                         MirType* ret_type,
+                                         MirType** param_types, int n_params,
+                                         MirValueId* args) {
+    MirFunction* fn = mir_module_find_function(ctx->module, name);
+    if (!fn) {
+        MirParam* params = NULL;
+        if (n_params > 0) {
+            params = (MirParam*)mir_arena_alloc(ctx->module->arena,
+                                                (size_t)n_params * sizeof(MirParam));
+            for (int i = 0; i < n_params; i++) {
+                params[i].name = i == 0 ? "a" : "b";
+                params[i].type = param_types[i];
+                params[i].value_id = MIR_VALUE_NONE;
+            }
+        }
+        fn = mir_module_add_function(ctx->module, name, ret_type, params, n_params);
+        if (fn) {
+            fn->is_extern = true;
+            fn->noncapturing = true;
+        }
+    }
+    return mir_build_call(&ctx->builder, name, args, n_params, ret_type);
+}
+
 static MirValueId lower_binary(MirLowerCtx* ctx, Expr* expr) {
     BinaryExpr* bin = &expr->as.binary;
     MirValueId lhs = lower_expr(ctx, bin->left);
     MirValueId rhs = lower_expr(ctx, bin->right);
+
+    if (bin->left->data_type == TYPE_STRING || bin->right->data_type == TYPE_STRING) {
+        MirType* ptr_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
+        MirType* ptypes[2] = { ptr_ty, ptr_ty };
+        MirValueId args[2] = { lhs, rhs };
+        bool lhs_fresh = mir_lower_expr_transfers_fresh_arc(bin->left);
+        bool rhs_fresh = mir_lower_expr_transfers_fresh_arc(bin->right);
+        if (bin->operator == TOKEN_PLUS ||
+            bin->operator == TOKEN_EQUAL ||
+            bin->operator == TOKEN_NOT_EQUAL) {
+            MirValueId result;
+            if (bin->operator == TOKEN_PLUS) {
+                result = ensure_str_extern_call(ctx, "casprix_native_str_concat",
+                                                ptr_ty, ptypes, 2, args);
+            } else {
+                result = ensure_str_extern_call(ctx, "casprix_native_str_eq",
+                                                mir_type_bool(ctx->module), ptypes, 2, args);
+                if (bin->operator == TOKEN_NOT_EQUAL)
+                    result = mir_build_cmp_eq(&ctx->builder, result,
+                                              mir_build_const_bool(&ctx->builder, false));
+            }
+            if (lhs_fresh) mir_build_arc_release(&ctx->builder, lhs);
+            if (rhs_fresh) mir_build_arc_release(&ctx->builder, rhs);
+            return result;
+        }
+    }
 
     MirType* lhs_type = mir_function_value_type(ctx->builder.func, lhs);
     MirType* rhs_type = mir_function_value_type(ctx->builder.func, rhs);

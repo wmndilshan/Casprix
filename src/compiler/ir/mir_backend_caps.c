@@ -97,7 +97,7 @@ static bool opcode_supported_mir_x86_asm(MirOpcode op) {
 static bool opcode_supported_mir_x86_64_direct(MirOpcode op) {
     switch (op) {
         case MIR_NOP: case MIR_DEBUGLOC:
-        case MIR_CONST_INT: case MIR_CONST_BOOL: case MIR_CONST_NULL: case MIR_COPY:
+        case MIR_CONST_INT: case MIR_CONST_BOOL: case MIR_CONST_NULL: case MIR_CONST_STRING: case MIR_COPY:
         case MIR_MOVE: case MIR_BORROW: case MIR_BORROW_MUT:
         case MIR_OBJ_ALLOC: case MIR_ARC_RETAIN: case MIR_ARC_RELEASE:
         case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
@@ -269,6 +269,7 @@ static bool direct_class_object(MirFunction* func, MirValueId id, unsigned char*
     switch (def->opcode) {
         case MIR_OBJ_ALLOC:
         case MIR_CONST_NULL:
+        case MIR_CONST_STRING:
         case MIR_LOAD:
         case MIR_CALL:
             seen[id] = 2;
@@ -576,6 +577,7 @@ static int direct_ptr_class(MirFunction* func, MirValueId id, unsigned char* sta
         }
         case MIR_OBJ_ALLOC:
         case MIR_CONST_NULL:
+        case MIR_CONST_STRING:
         case MIR_LOAD:
             state[id] = 2;
             return 2;
@@ -903,6 +905,12 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                     !mir_x86_64_direct_supported_pointer(result_type)) {
                     free(defined);
                     return direct_fail(diag, inst, "null constant is not a supported pointer");
+                }
+                break;
+            case MIR_CONST_STRING:
+                if (!direct_class_pointer(result_type)) {
+                    free(defined);
+                    return direct_fail(diag, inst, "string constant is not a managed pointer");
                 }
                 break;
             case MIR_COPY:

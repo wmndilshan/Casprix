@@ -310,6 +310,7 @@ if(BUILD_COMPILER)
         ${CMAKE_SOURCE_DIR}/runtime/memory/memory.c
         ${CMAKE_SOURCE_DIR}/runtime/memory/ownership.c
         ${CMAKE_SOURCE_DIR}/runtime/memory/tlocal_heap.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/native_string.c
     )
 
     add_library(casprix_cvm_exec_objs OBJECT ${CASPRIX_CVM_EXEC_SOURCES})
@@ -368,7 +369,7 @@ if(BUILD_RUNTIME)
     endforeach()
 
     # Memory subsystem
-    foreach(_f arc ownership cycle_gc memory gc region refcount tlocal_heap native_class)
+    foreach(_f arc ownership cycle_gc memory gc region refcount tlocal_heap native_class native_string)
         if(EXISTS "${CMAKE_SOURCE_DIR}/runtime/memory/${_f}.c")
             list(APPEND RUNTIME_SOURCES "runtime/memory/${_f}.c")
         endif()

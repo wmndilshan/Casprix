@@ -87,6 +87,10 @@ void mir_lower_arc_scope_pop_to(MirLowerCtx* ctx, int new_depth) {
 bool mir_lower_expr_transfers_fresh_arc(Expr* expr) {
     if (!expr) return false;
     if (expr->type == EXPR_NEW || expr->type == EXPR_ARRAY_LITERAL) return true;
+    if (expr->type == EXPR_LITERAL && expr->as.literal.type == TYPE_STRING) return true;
+    if (expr->type == EXPR_BINARY && expr->as.binary.operator == TOKEN_PLUS &&
+        expr->data_type == TYPE_STRING)
+        return true;
     if (expr->type == EXPR_CALL &&
         (expr->data_type == TYPE_CLASS || expr->data_type == TYPE_STRING ||
          expr->data_type == TYPE_STRBUF || expr->data_type == TYPE_ARRAY))

@@ -28,6 +28,7 @@ static bool c_module_uses_managed(MirModule* module) {
             for (inst = block->first; inst; inst = inst->next) {
                 switch (inst->opcode) {
                     case MIR_OBJ_ALLOC:
+                    case MIR_CONST_STRING:
                     case MIR_ARC_RETAIN:
                     case MIR_ARC_RELEASE:
                     case MIR_DROP:
@@ -444,6 +445,7 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
         fprintf(data->out, "void casprix_native_arc_retain(void* obj);\n");
         fprintf(data->out, "void casprix_native_arc_release(void* obj);\n");
         fprintf(data->out, "int casprix_native_collect_cycles(void);\n");
+        fprintf(data->out, "char* casprix_native_str_from_cstr(const char* lit);\n");
         fprintf(data->out, "static void cpx_collect_at_exit(void) { (void)casprix_native_collect_cycles(); }\n\n");
     }
     fprintf(data->out, "void nuwan_print_int(int64_t val);\n");
@@ -568,9 +570,9 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             fprintf(data->out, "    cpx_v%u = %s;\n", inst->result, inst->as.imm_bool ? "true" : "false");
             break;
         case MIR_CONST_STRING:
-            fprintf(data->out, "    cpx_v%u = (void*)", inst->result);
+            fprintf(data->out, "    cpx_v%u = (void*)casprix_native_str_from_cstr(", inst->result);
             c_emit_escaped_string(data->out, inst->as.imm_string);
-            fprintf(data->out, ";\n");
+            fprintf(data->out, ");\n");
             break;
         case MIR_CONST_FUNC:
             fprintf(data->out, "    cpx_v%u = (void*)&%s;\n", inst->result,

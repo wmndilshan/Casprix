@@ -212,7 +212,8 @@ static const char* const k_inline_runtime_sources[] = {
     "runtime/memory/arc.c", "runtime/memory/cycle_gc.c",
     "runtime/memory/ownership.c", "runtime/memory/memory.c",
     "runtime/memory/tlocal_heap.c", "runtime/memory/native_class.c",
-    "runtime/object.c", "src/support/arena.c"
+    "runtime/memory/native_string.c", "runtime/object.c",
+    "src/support/arena.c"
 };
 
 static const char* const k_inline_ai_sources[] = {

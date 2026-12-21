@@ -58,6 +58,7 @@ static bool collect_inst(MirInst* inst, uint64_t* use, uint64_t* def, uint32_t w
         case MIR_DEBUGLOC:
         case MIR_CONST_INT:
         case MIR_CONST_BOOL:
+        case MIR_CONST_STRING:
         case MIR_ALLOCA:
             break;
         case MIR_CONDBR:

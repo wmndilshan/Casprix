@@ -376,6 +376,21 @@ static bool class_rodata(DirectEmit* em, MirInst* inst, char* name_label, size_t
     return true;
 }
 
+static bool string_rodata(DirectEmit* em, const char* text, char* label, size_t label_n) {
+    char chunk[128];
+    const unsigned char* p = (const unsigned char*)(text ? text : "");
+    unsigned id = em->seq++;
+    size_t len = strlen((const char*)p);
+    if ((int)snprintf(label, label_n, "cpx_str_%u", id) < 0) return false;
+    if ((int)snprintf(chunk, sizeof(chunk), "%s: db ", label) < 0) return false;
+    if (!append_blob(em, chunk)) return false;
+    for (size_t i = 0; i < len; i++) {
+        if ((int)snprintf(chunk, sizeof(chunk), "0x%02x, ", p[i]) < 0) return false;
+        if (!append_blob(em, chunk)) return false;
+    }
+    return append_blob(em, "0\n");
+}
+
 static bool stage_reg_arg(DirectEmit* em, int slot, const char* text) {
     const MirX86_64DirectAbi* abi = mir_x86_64_direct_host_abi();
     if (!em || slot < 0 || slot >= em->marshal_slots || !text) return false;
@@ -427,6 +442,16 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
         case MIR_CONST_NULL:
             if (fprintf(em->out, "    xor eax, eax\n") < 0) return false;
             return emit_store_id(em->out, inst->result);
+        case MIR_CONST_STRING: {
+            char str_label[40];
+            char line[96];
+            if (!string_rodata(em, inst->as.imm_string, str_label, sizeof(str_label)))
+                return false;
+            if ((int)snprintf(line, sizeof(line), "    lea rax, [rel %s]\n", str_label) < 0)
+                return false;
+            if (!stage_reg_arg(em, 0, line)) return false;
+            return emit_runtime_call(em, "casprix_native_str_from_cstr", 1, inst->result);
+        }
         case MIR_COPY:
         case MIR_MOVE:
         case MIR_BORROW:

@@ -158,6 +158,7 @@ static bool build_intervals(MirFunction* func, const MirLiveness* live,
         }
         for (MirInst* inst = bb->first; inst; inst = inst->next) {
             if (inst->opcode == MIR_CALL || inst->opcode == MIR_OBJ_ALLOC ||
+                inst->opcode == MIR_CONST_STRING ||
                 inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE) {
                 if (calls == call_cap) {
                     int* grown = (int*)realloc(calls_at, (size_t)(call_cap + 8) * sizeof(int));

@@ -223,7 +223,8 @@ CVM_EXEC_SOURCES = \
     $(RUNTIME_DIR)/memory/cycle_gc.c \
     $(RUNTIME_DIR)/memory/memory.c \
     $(RUNTIME_DIR)/memory/ownership.c \
-    $(RUNTIME_DIR)/memory/tlocal_heap.c
+    $(RUNTIME_DIR)/memory/tlocal_heap.c \
+    $(RUNTIME_DIR)/memory/native_string.c
 CVM_EXEC_OBJECTS = $(patsubst $(RUNTIME_DIR)/%.c,$(OBJ_DIR)/runtime/%.o,$(CVM_EXEC_SOURCES))
 
 # ============================================================================
@@ -244,7 +245,8 @@ RUNTIME_MEMORY = \
     $(RUNTIME_DIR)/memory/region.c \
     $(RUNTIME_DIR)/memory/refcount.c \
     $(RUNTIME_DIR)/memory/tlocal_heap.c \
-    $(RUNTIME_DIR)/memory/native_class.c
+    $(RUNTIME_DIR)/memory/native_class.c \
+    $(RUNTIME_DIR)/memory/native_string.c
 
 ifeq ($(OS),Windows_NT)
     COROUTINE_SRC = $(wildcard $(RUNTIME_DIR)/async/coroutine_win32.c)
