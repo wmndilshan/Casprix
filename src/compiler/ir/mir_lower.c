@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <limits.h>
 
 /* ================================================================
  * Internal: variable map (name → alloca value)
@@ -94,7 +95,8 @@ static MirType* lower_type(MirLowerCtx* ctx, DataType dt) {
         case TYPE_PTR:
         case TYPE_RAWPTR:
         case TYPE_REF:    return mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
-        case TYPE_CLASS:  return mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
+        case TYPE_CLASS:
+        case TYPE_ARRAY:  return mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
         case TYPE_FUNC:   return mir_type_func(ctx->module, mir_type_void(ctx->module), NULL, 0);
         case TYPE_DYN:    return mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
         default:
@@ -569,7 +571,7 @@ static MirValueId allocate_var_storage(MirLowerCtx* ctx, const char* name, MirTy
         symbol = lookup_symbol(ctx->symtable, name);
     }
     if (symbol && symbol->is_heap_allocated) {
-        return mir_build_obj_alloc(&ctx->builder, "$var", 8);
+        return mir_build_obj_alloc_kind(&ctx->builder, "$var", 8, MIR_ALLOC_VAR, NULL, 0);
     }
     return mir_build_alloca(&ctx->builder, var_type);
 }
@@ -584,7 +586,9 @@ static MirValueId build_lambda_closure_handle(MirLowerCtx* ctx, LambdaExpr* lam,
                                     mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
     }
 
-    closure_record = mir_build_obj_alloc(&ctx->builder, "$closure", (1 + lam->capture_count) * 8);
+    closure_record = mir_build_obj_alloc_kind(&ctx->builder, "$closure",
+                                              (1 + lam->capture_count) * 8,
+                                              MIR_ALLOC_CLOSURE, NULL, 0);
     fn_ptr = mir_build_const_func(&ctx->builder, lambda_name, lower_lambda_invoke_type(ctx, lam));
 
     {
@@ -836,8 +840,10 @@ static MirValueId lower_member_access(MirLowerCtx* ctx, Expr* expr) {
     }
 }
 
-/* Heap arrays keep a length word in slot 0, so their source indexes are
- * biased by one. Static arrays and slices are zero-based. */
+/* Heap arrays reserve slot 0 for the backend metadata pointer
+ * (CvmObjHeader* / CasprixNativeClassInfo*) and slot 1 for the element
+ * count, so source indexes are biased by 2. Static arrays and slices are
+ * zero-based. */
 static bool index_uses_length_slot(DataType dt) {
     return dt != TYPE_SLICE && dt != TYPE_STATIC_ARRAY;
 }
@@ -854,18 +860,18 @@ static MirValueId lower_index(MirLowerCtx* ctx, Expr* expr) {
         MirValueId start = lower_expr(ctx, idx->index->as.binary.left);
         if (index_uses_length_slot(idx->array->data_type)) {
             MirType* start_type = mir_function_value_type(ctx->builder.func, start);
-            MirValueId one = mir_build_const_int(&ctx->builder, 1,
-                                                 start_type ? start_type : int_type);
-            start = mir_build_add(&ctx->builder, start, one);
+            MirValueId bias = mir_build_const_int(&ctx->builder, 2,
+                                                  start_type ? start_type : int_type);
+            start = mir_build_add(&ctx->builder, start, bias);
         }
         return mir_build_get_elem_ptr(&ctx->builder, base, start);
     }
     MirValueId index = lower_expr(ctx, idx->index);
     if (index_uses_length_slot(idx->array->data_type)) {
         MirType* index_type = mir_function_value_type(ctx->builder.func, index);
-        MirValueId one = mir_build_const_int(&ctx->builder, 1,
-                                             index_type ? index_type : int_type);
-        index = mir_build_add(&ctx->builder, index, one);
+        MirValueId bias = mir_build_const_int(&ctx->builder, 2,
+                                              index_type ? index_type : int_type);
+        index = mir_build_add(&ctx->builder, index, bias);
     }
     MirValueId elem_ptr = mir_build_get_elem_ptr(&ctx->builder, base, index);
     MirType* elem_type = lower_type(ctx, expr->data_type);
@@ -874,18 +880,48 @@ static MirValueId lower_index(MirLowerCtx* ctx, Expr* expr) {
 
 static MirValueId lower_array_literal(MirLowerCtx* ctx, Expr* expr) {
     ArrayLiteralExpr* array = &expr->as.array_literal;
-    int bytes = (array->element_count + 1) * 8;
-    MirValueId storage = mir_build_obj_alloc(&ctx->builder, "__array", bytes);
+    int count = array->element_count;
+    int managed_offsets[64];
+    int managed_count = 0;
     MirType* int_type = mir_type_i64(ctx->module);
-    MirValueId zero = mir_build_const_int(&ctx->builder, 0, int_type);
-    MirValueId length_ptr = mir_build_get_elem_ptr(&ctx->builder, storage, zero);
-    MirValueId length = mir_build_const_int(&ctx->builder,
-                                             array->element_count, int_type);
+    if (count < 0 || count > (INT_MAX / 8) - 2) {
+        fprintf(stderr, "error: array literal size overflow (%d elements)\n", count);
+        ctx->error_count++;
+        return mir_build_const_null(&ctx->builder,
+                                    mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+    }
+    for (int i = 0; i < count; i++) {
+        Expr* elem = array->elements[i];
+        if (elem && mir_lower_type_is_arc_class(ctx, elem->data_type, elem->class_name)) {
+            if (managed_count >= 64) {
+                fprintf(stderr, "error: managed array literal exceeds 64 tracked elements\n");
+                ctx->error_count++;
+                return mir_build_const_null(&ctx->builder,
+                                            mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+            }
+            managed_offsets[managed_count++] = (i + 2) * 8;
+        }
+    }
+    int bytes = (count + 2) * 8;
+    MirValueId storage = mir_build_obj_alloc_kind(&ctx->builder, "Array", bytes,
+                                                  MIR_ALLOC_ARRAY,
+                                                  managed_offsets, managed_count);
+    /* Slot 0 is reserved for the runtime metadata pointer.
+     * Slot 1 stores the array element count; elements start at slot 2. */
+    MirValueId len_slot = mir_build_const_int(&ctx->builder, 1, int_type);
+    MirValueId length_ptr = mir_build_get_elem_ptr(&ctx->builder, storage, len_slot);
+    MirValueId length = mir_build_const_int(&ctx->builder, count, int_type);
     mir_build_store(&ctx->builder, length_ptr, length);
-    for (int i = 0; i < array->element_count; i++) {
-        MirValueId index = mir_build_const_int(&ctx->builder, i + 1, int_type);
+    for (int i = 0; i < count; i++) {
+        Expr* elem = array->elements[i];
+        MirValueId index = mir_build_const_int(&ctx->builder, i + 2, int_type);
         MirValueId ptr = mir_build_get_elem_ptr(&ctx->builder, storage, index);
-        mir_build_store(&ctx->builder, ptr, lower_expr(ctx, array->elements[i]));
+        MirValueId val = lower_expr(ctx, elem);
+        if (elem && mir_lower_type_is_arc_class(ctx, elem->data_type, elem->class_name) &&
+            !mir_lower_expr_transfers_fresh_arc(elem)) {
+            mir_build_arc_retain(&ctx->builder, val);
+        }
+        mir_build_store(&ctx->builder, ptr, val);
     }
     return storage;
 }
@@ -1257,13 +1293,20 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
         MirValueId idx = lower_expr(ctx, assign->target->as.index.index);
         if (index_uses_length_slot(assign->target->as.index.array->data_type)) {
             MirType* index_type = mir_function_value_type(ctx->builder.func, idx);
-            MirValueId one = mir_build_const_int(&ctx->builder, 1,
+            MirValueId bias = mir_build_const_int(&ctx->builder, 2,
                 index_type ? index_type : mir_type_i64(ctx->module));
-            idx = mir_build_add(&ctx->builder, idx, one);
+            idx = mir_build_add(&ctx->builder, idx, bias);
         }
         MirValueId elem_ptr = mir_build_get_elem_ptr(&ctx->builder, base, idx);
         MirValueId value = lower_expr(ctx, assign->value);
-        mir_build_store(&ctx->builder, elem_ptr, value);
+        DataType elem_dt = assign->target->data_type;
+        const char* elem_class = assign->target->class_name;
+        if (mir_lower_type_is_arc_class(ctx, elem_dt, elem_class)) {
+            mir_lower_store_arc_owned(ctx, elem_ptr, value,
+                                      mir_lower_expr_transfers_fresh_arc(assign->value));
+        } else {
+            mir_build_store(&ctx->builder, elem_ptr, value);
+        }
     }
 }
 

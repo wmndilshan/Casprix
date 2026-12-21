@@ -556,8 +556,35 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             MirType* base = mir_function_value_type(func, inst->as.gep.base);
             MirType* elem = (base && base->kind == MIR_TYPE_PTR) ? base->as.ptr.pointee : NULL;
             int scale;
-            if (elem && elem->kind == MIR_TYPE_ARRAY) elem = elem->as.array.elem;
-            scale = elem ? mir_type_size(elem) : 0;
+            bool heap_array = false;
+            /* Trace whether base originates from MIR_ALLOC_ARRAY so heap arrays
+             * use 8-byte word stride while stack i8 arrays keep 1-byte stride. */
+            if (elem && (elem->kind == MIR_TYPE_I8 || elem->kind == MIR_TYPE_U8)) {
+                MirValueId cur = inst->as.gep.base;
+                for (int hops = 0; hops < 16 && cur != MIR_VALUE_NONE; hops++) {
+                    MirInst* def = NULL;
+                    for (MirBlock* bb = func->block_list; bb && !def; bb = bb->next_block)
+                        for (MirInst* di = bb->first; di; di = di->next)
+                            if (di->result == cur) { def = di; break; }
+                    if (!def) break;
+                    if (def->opcode == MIR_OBJ_ALLOC &&
+                        def->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY) {
+                        heap_array = true;
+                        break;
+                    }
+                    if (def->opcode == MIR_COPY || def->opcode == MIR_MOVE) {
+                        cur = def->as.transfer.source;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (heap_array) {
+                scale = 8;
+            } else {
+                if (elem && elem->kind == MIR_TYPE_ARRAY) elem = elem->as.array.elem;
+                scale = elem ? mir_type_size(elem) : 0;
+            }
             if (scale < 1) return false;
             if (!emit_load(em->out, "r10", inst->as.gep.base)) return false;
             if (!emit_load(em->out, "rax", inst->as.gep.index)) return false;

@@ -68,6 +68,15 @@ char*      mir_arena_strdup(MirArena* arena, const char* s);
 typedef uint32_t MirValueId;
 #define MIR_VALUE_NONE  ((MirValueId)0)
 
+/* Allocation category for MIR_OBJ_ALLOC. Backends validate capability
+ * support using this explicit tag rather than guessing from symbol prefixes. */
+typedef enum {
+    MIR_ALLOC_CLASS = 0,
+    MIR_ALLOC_ARRAY = 1,
+    MIR_ALLOC_CLOSURE = 2,
+    MIR_ALLOC_VAR = 3
+} MirAllocKind;
+
 /* ────────────────────────────────────────────────────────────
  * MIR Types — compact type representation for IR
  * ──────────────────────────────────────────────────────────── */
@@ -340,6 +349,7 @@ struct MirInst {
             int size;
             int managed_field_count;
             int* managed_offsets;
+            MirAllocKind alloc_kind;
         } obj_alloc;
 
         /* Struct init */
@@ -643,6 +653,9 @@ void       mir_build_arc_release(MirBuilder* b, MirValueId ptr);
 MirValueId mir_build_obj_alloc(MirBuilder* b, const char* class_name, int size);
 MirValueId mir_build_obj_alloc_ex(MirBuilder* b, const char* class_name, int size,
                                   const int* managed_offsets, int managed_field_count);
+MirValueId mir_build_obj_alloc_kind(MirBuilder* b, const char* class_name, int size,
+                                    MirAllocKind alloc_kind,
+                                    const int* managed_offsets, int managed_field_count);
 
 /* Aggregates */
 MirValueId mir_build_struct_init(MirBuilder* b, MirType* type,

@@ -15,7 +15,11 @@
 bool mir_lower_type_is_arc_class(MirLowerCtx* ctx, DataType dt,
                                  const char* class_name) {
     ClassSymbol* cs;
-    if (dt != TYPE_CLASS && dt != TYPE_STRING && dt != TYPE_STRBUF && dt != TYPE_SLICE)
+    /* Heap arrays and classes/strings are ARC-managed slots.
+     * Static arrays are stack-allocated; slices are non-owning interior
+     * pointers (must never be retained or released directly). */
+    if (dt != TYPE_CLASS && dt != TYPE_STRING && dt != TYPE_STRBUF &&
+        dt != TYPE_ARRAY)
         return false;
     if (dt != TYPE_CLASS) return true;
     if (!ctx->symtable || !class_name) return true;
@@ -82,10 +86,10 @@ void mir_lower_arc_scope_pop_to(MirLowerCtx* ctx, int new_depth) {
 
 bool mir_lower_expr_transfers_fresh_arc(Expr* expr) {
     if (!expr) return false;
-    if (expr->type == EXPR_NEW) return true;
+    if (expr->type == EXPR_NEW || expr->type == EXPR_ARRAY_LITERAL) return true;
     if (expr->type == EXPR_CALL &&
         (expr->data_type == TYPE_CLASS || expr->data_type == TYPE_STRING ||
-         expr->data_type == TYPE_STRBUF || expr->data_type == TYPE_SLICE))
+         expr->data_type == TYPE_STRBUF || expr->data_type == TYPE_ARRAY))
         return true;
     if (expr->type == EXPR_VARIABLE && expr->as.variable.is_move) return true;
     if (expr->type == EXPR_UNARY && expr->as.unary.operator == TOKEN_MOVE) return true;

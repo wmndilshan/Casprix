@@ -655,10 +655,35 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             MirType* base_type = mir_function_value_type(func, inst->as.gep.base);
             MirType* elem_type = (base_type && base_type->kind == MIR_TYPE_PTR) ? base_type->as.ptr.pointee : NULL;
             int elem_size;
-            if (elem_type && elem_type->kind == MIR_TYPE_ARRAY)
-                elem_type = elem_type->as.array.elem;
-            elem_size = mir_type_size(elem_type);
-            if (elem_size <= 0) elem_size = 8;
+            bool heap_array = false;
+            if (elem_type && (elem_type->kind == MIR_TYPE_I8 || elem_type->kind == MIR_TYPE_U8)) {
+                MirValueId cur = inst->as.gep.base;
+                for (int hops = 0; hops < 16 && cur != MIR_VALUE_NONE; hops++) {
+                    MirInst* def = NULL;
+                    for (MirBlock* bb = func->block_list; bb && !def; bb = bb->next_block)
+                        for (MirInst* di = bb->first; di; di = di->next)
+                            if (di->result == cur) { def = di; break; }
+                    if (!def) break;
+                    if (def->opcode == MIR_OBJ_ALLOC &&
+                        def->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY) {
+                        heap_array = true;
+                        break;
+                    }
+                    if (def->opcode == MIR_COPY || def->opcode == MIR_MOVE) {
+                        cur = def->as.transfer.source;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (heap_array) {
+                elem_size = 8;
+            } else {
+                if (elem_type && elem_type->kind == MIR_TYPE_ARRAY)
+                    elem_type = elem_type->as.array.elem;
+                elem_size = mir_type_size(elem_type);
+                if (elem_size <= 0) elem_size = 8;
+            }
             fprintf(data->out, "    cpx_v%u = (void*)((uint8_t*)", inst->result);
             c_emit_value(data->out, func, inst->as.gep.base, NULL);
             fprintf(data->out, " + (");
@@ -670,9 +695,12 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             const char* cls = inst->as.obj_alloc.class_name
                 ? inst->as.obj_alloc.class_name : "Object";
             int count = inst->as.obj_alloc.managed_field_count;
+            MirAllocKind kind = inst->as.obj_alloc.alloc_kind;
             unsigned id = data->alloc_seq++;
             int i;
-            if (!cls[0] || cls[0] == '$' || cls[0] == '_' || count < 0 || count > 64) {
+            if ((kind != MIR_ALLOC_CLASS && kind != MIR_ALLOC_ARRAY) ||
+                (kind == MIR_ALLOC_CLASS && (!cls[0] || cls[0] == '$' || cls[0] == '_')) ||
+                count < 0 || count > 64) {
                 data->had_error = true;
                 break;
             }

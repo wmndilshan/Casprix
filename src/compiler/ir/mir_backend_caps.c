@@ -312,6 +312,90 @@ static bool direct_class_field_ptr(MirFunction* func, MirValueId id) {
     return ok;
 }
 
+static bool direct_is_heap_array_obj(MirFunction* func, MirValueId id,
+                                     unsigned char* seen) {
+    MirInst* def;
+    if (!func || id == MIR_VALUE_NONE || id >= func->next_value_id) return false;
+    if (seen[id] == 2) return true;
+    if (seen[id] == 1 || seen[id] == 3) return false;
+    seen[id] = 1;
+    def = direct_def(func, id);
+    if (!def) {
+        seen[id] = 3;
+        return false;
+    }
+    if (def->opcode == MIR_OBJ_ALLOC &&
+        def->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY) {
+        seen[id] = 2;
+        return true;
+    }
+    if ((def->opcode == MIR_COPY || def->opcode == MIR_MOVE) &&
+        direct_is_heap_array_obj(func, def->as.transfer.source, seen)) {
+        seen[id] = 2;
+        return true;
+    }
+    if (def->opcode == MIR_PHI && def->as.phi.n_edges > 0) {
+        int ok = 1;
+        for (int e = 0; ok && e < def->as.phi.n_edges; e++)
+            ok = direct_is_heap_array_obj(func, def->as.phi.edges[e].value, seen);
+        if (ok) {
+            seen[id] = 2;
+            return true;
+        }
+    }
+    seen[id] = 3;
+    return false;
+}
+
+static bool direct_heap_array_ptr(MirFunction* func, MirValueId id) {
+    unsigned char* seen;
+    bool ok;
+    if (!func || !direct_class_pointer(mir_function_value_type(func, id)))
+        return false;
+    seen = (unsigned char*)calloc(func->next_value_id, 1);
+    if (!seen) return false;
+    ok = direct_is_heap_array_obj(func, id, seen);
+    free(seen);
+    return ok;
+}
+
+static bool direct_heap_elem_ptr(MirFunction* func, MirValueId id) {
+    MirInst* def = direct_def(func, id);
+    if (!def || def->opcode != MIR_GET_ELEM_PTR) return false;
+    return direct_heap_array_ptr(func, def->as.gep.base);
+}
+
+static bool direct_class_name_ok(const char* name);
+static bool direct_managed_layout_ok(int size, const int* offsets, int count);
+
+static bool direct_alloc_supported(const MirInst* inst, bool check_direct_name) {
+    const char* name;
+    int size;
+    int count;
+    const int* offsets;
+    if (!inst || inst->opcode != MIR_OBJ_ALLOC) return false;
+    name = inst->as.obj_alloc.class_name;
+    size = inst->as.obj_alloc.size;
+    count = inst->as.obj_alloc.managed_field_count;
+    offsets = inst->as.obj_alloc.managed_offsets;
+    switch (inst->as.obj_alloc.alloc_kind) {
+        case MIR_ALLOC_CLASS:
+            if (check_direct_name) {
+                if (!direct_class_name_ok(name)) return false;
+            } else {
+                if (!name || !name[0] || name[0] == '$' || name[0] == '_') return false;
+            }
+            return direct_managed_layout_ok(size, offsets, count);
+        case MIR_ALLOC_ARRAY:
+            if (count > 64) return false;
+            return size >= 16 && direct_managed_layout_ok(size, offsets, count);
+        case MIR_ALLOC_CLOSURE:
+        case MIR_ALLOC_VAR:
+        default:
+            return false;
+    }
+}
+
 static bool direct_class_name_ok(const char* name) {
     const char* p;
     if (!name || !name[0] || name[0] == '$' || name[0] == '_') return false;
@@ -833,10 +917,7 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 break;
             case MIR_OBJ_ALLOC:
                 if (!direct_class_pointer(result_type) ||
-                    !direct_class_name_ok(inst->as.obj_alloc.class_name) ||
-                    !direct_managed_layout_ok(inst->as.obj_alloc.size,
-                                              inst->as.obj_alloc.managed_offsets,
-                                              inst->as.obj_alloc.managed_field_count)) {
+                    !direct_alloc_supported(inst, true)) {
                     free(defined);
                     return direct_fail(diag, inst, "managed object allocation is not supported");
                 }
@@ -1032,7 +1113,8 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 operand_count = 1;
                 if (!direct_mem_access_ok(mir_function_value_type(func, inst->as.mem.ptr),
                                           result_type) &&
-                    !(direct_class_field_ptr(func, inst->as.mem.ptr) &&
+                    !((direct_class_field_ptr(func, inst->as.mem.ptr) ||
+                       direct_heap_elem_ptr(func, inst->as.mem.ptr)) &&
                       (direct_scalar_type(result_type) || direct_class_pointer(result_type)))) {
                     free(defined);
                     return direct_fail(diag, inst, "load type does not match the pointer");
@@ -1046,7 +1128,8 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 operand_count = 2;
                 if (inst->result != MIR_VALUE_NONE ||
                     (!direct_mem_access_ok(ptr_type, val_type) &&
-                     !(direct_class_field_ptr(func, inst->as.mem.ptr) &&
+                     !((direct_class_field_ptr(func, inst->as.mem.ptr) ||
+                        direct_heap_elem_ptr(func, inst->as.mem.ptr)) &&
                        (direct_scalar_type(val_type) || direct_class_pointer(val_type))))) {
                     free(defined);
                     return direct_fail(diag, inst, "store type does not match the pointer");
@@ -1066,6 +1149,10 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 operand_count = 2;
                 elem = (base_type && base_type->kind == MIR_TYPE_PTR) ? base_type->as.ptr.pointee : NULL;
                 if (elem && elem->kind == MIR_TYPE_ARRAY) elem = elem->as.array.elem;
+                if (direct_heap_array_ptr(func, inst->as.gep.base) &&
+                    direct_type_is_integer(mir_function_value_type(func, inst->as.gep.index)) &&
+                    direct_class_pointer(result_type))
+                    break;
                 if (!mir_x86_64_direct_supported_pointer(base_type) ||
                     !direct_type_is_integer(mir_function_value_type(func, inst->as.gep.index)) ||
                     !elem || !direct_scalar_type(elem) ||
@@ -1349,20 +1436,8 @@ static bool instruction_supported(MirFunction* func, MirInst* inst,
     if (!opcode_ok(profile, inst->opcode)) return false;
     if (profile == MIR_CAP_EMIT_C || profile == MIR_CAP_MIR_C_NATIVE) {
         if (inst->opcode == MIR_OBJ_ALLOC) {
-            const char* name = inst->as.obj_alloc.class_name;
-            int size = inst->as.obj_alloc.size;
-            int count = inst->as.obj_alloc.managed_field_count;
-            int* offsets = inst->as.obj_alloc.managed_offsets;
-            if (!name || !name[0] || name[0] == '$' || name[0] == '_') return false;
-            if (size < 16 || count < 0 || count > 64 || (count > 0 && !offsets))
-                return false;
-            for (int i = 0; i < count; i++) {
-                int off = offsets[i];
-                if (off < (int)sizeof(void*) || off % (int)sizeof(void*) != 0 ||
-                    off > size || (int)sizeof(void*) > size - off) return false;
-                for (int j = 0; j < i; j++)
-                    if (offsets[j] == off) return false;
-            }
+            if (!direct_alloc_supported(inst, false)) return false;
+            if (inst->as.obj_alloc.managed_field_count > 64) return false;
         }
         if (inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE) {
             MirType* type = mir_function_value_type(func, inst->as.refop.ptr);

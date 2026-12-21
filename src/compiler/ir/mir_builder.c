@@ -528,12 +528,14 @@ void mir_build_arc_release(MirBuilder* b, MirValueId ptr) {
     emit_void(b, inst);
 }
 
-MirValueId mir_build_obj_alloc_ex(MirBuilder* b, const char* class_name, int size,
-                                  const int* managed_offsets, int managed_field_count) {
+MirValueId mir_build_obj_alloc_kind(MirBuilder* b, const char* class_name, int size,
+                                    MirAllocKind alloc_kind,
+                                    const int* managed_offsets, int managed_field_count) {
     MirType* ptr_type = mir_type_ptr(b->module, mir_type_i8(b->module));
     MirInst* inst = alloc_inst(b, MIR_OBJ_ALLOC, ptr_type);
     inst->as.obj_alloc.class_name = mir_arena_strdup(b->module->arena, class_name);
     inst->as.obj_alloc.size = size;
+    inst->as.obj_alloc.alloc_kind = alloc_kind;
     inst->as.obj_alloc.managed_field_count = managed_field_count > 0 ? managed_field_count : 0;
     inst->as.obj_alloc.managed_offsets = NULL;
     if (inst->as.obj_alloc.managed_field_count > 0 && managed_offsets) {
@@ -543,6 +545,12 @@ MirValueId mir_build_obj_alloc_ex(MirBuilder* b, const char* class_name, int siz
         memcpy(inst->as.obj_alloc.managed_offsets, managed_offsets, bytes);
     }
     return emit(b, inst);
+}
+
+MirValueId mir_build_obj_alloc_ex(MirBuilder* b, const char* class_name, int size,
+                                  const int* managed_offsets, int managed_field_count) {
+    return mir_build_obj_alloc_kind(b, class_name, size, MIR_ALLOC_CLASS,
+                                    managed_offsets, managed_field_count);
 }
 
 MirValueId mir_build_obj_alloc(MirBuilder* b, const char* class_name, int size) {

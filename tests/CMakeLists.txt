@@ -881,6 +881,16 @@ if(BUILD_COMPILER AND TARGET casprix)
             -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_ownership_negative.cmake
     )
 
+    add_test(NAME compiler_managed_arrays
+        COMMAND ${CMAKE_COMMAND}
+            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
+            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/managed_arrays
+            -DHOST_WINDOWS=${WIN32}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_managed_arrays.cmake)
+    set_tests_properties(compiler_managed_arrays PROPERTIES
+        TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend")
+
     # Disable tests that require the Skia GUI framework when it is not built
     if(NOT ENABLE_SKIA_GUI)
         set(SKIA_TESTS
