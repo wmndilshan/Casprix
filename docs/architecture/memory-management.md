@@ -459,12 +459,248 @@ CVM_ARC_STATS live_objects=0 live_bytes=0 allocations=1 releases=1 collections=2
 
 ---
 
-## Part 4: Explicitly Unsupported Managed Features
+## Part 4: Managed Data Types Extension (`feat/managed-data-types`)
+
+### 4.1 Explicit Allocation Kinds (`MirAllocKind`)
+
+Defined at file scope in `src/compiler/ir/mir.h`:
+
+- `MIR_ALLOC_CLASS = 0` — ordinary class instance (retains name check via
+  `direct_class_name_ok` so `$var` negative tests stay rejected).
+- `MIR_ALLOC_ARRAY = 1` — heap dynamic array literal (`[meta* @ 0][int64_t len @ 8][8B elems @ 16...]`).
+- `MIR_ALLOC_CLOSURE = 2` — closure environment (currently fail-closed).
+- `MIR_ALLOC_VAR = 3` — heap-promoted captured variable box (currently fail-closed).
+
+`mir_backend_caps.c:direct_alloc_supported` classifies allocations using
+`alloc_kind` rather than brittle `$`/`_`-only name filtering.
+
+### 4.2 Managed Dynamic Arrays
+
+Heap arrays reserve slot 0 (offset 0) for the runtime metadata pointer
+(`CvmObjHeader*` on CVM, `CasprixNativeClassInfo*` on native), slot 1
+(offset 8) for the 64-bit element count, and store 8-byte elements starting
+at slot 2 (offset 16). This resolves the historical CVM `0xC0000005` crash
+caused by writing length over the header pointer at offset 0.
+
+Size calculation checks overflow: `count < 0 || count > (INT_MAX / 8) - 2`,
+producing `(count + 2) * 8` bytes (16 bytes minimum for `[]`). Managed
+element literals currently support up to 64 tracked managed offsets.
+`EXPR_ARRAY_LITERAL` is listed in `mir_lower_expr_transfers_fresh_arc`, so
+fresh literals are not redundantly retained. Static arrays and slices remain
+zero-based (no `+2` bias).
+
+#### Real Trace: Primitive Array Read (`prim_read.cpx`)
+
+```cpx
+func main() -> int {
+    let a = [10, 20, 30]
+    return a[1]
+}
+```
+
+Prepared MIR (`build/traces_tmp/prim_read.mir`):
+```text
+define i32 @main() {
+  bb0 (entry):
+    %v2 = obj.alloc @Array, 40 [array]
+    %v3 = const.int i64 1
+    %v4 = gep.elem %v2, %v3
+    %v5 = const.int i64 3
+    store %v4, %v5
+    %v6 = const.int i64 2
+    %v7 = gep.elem %v2, %v6
+    %v8 = const.int i32 10
+    store %v7, %v8
+    %v9 = const.int i64 3
+    %v10 = gep.elem %v2, %v9
+    %v11 = const.int i32 20
+    store %v10, %v11
+    %v12 = const.int i64 4
+    %v13 = gep.elem %v2, %v12
+    %v14 = const.int i32 30
+    store %v13, %v14
+    %v16 = const.int i32 1
+    %v17 = const.int i32 2
+    %v18 = add i32 %v16, %v17
+    %v19 = gep.elem %v2, %v18
+    %v20 = load i32, %v19
+    arc.release %v2
+    ret %v20
+}
+```
+
+CVM observation:
+```text
+exit=20
+CVM_ARC_STATS live_objects=0 live_bytes=0 allocations=1 releases=1 collections=2 suspects=0 collected=0
+```
+
+#### Real Trace: Managed Element Cycle (`managed_elem_cycle.cpx`)
+
+```cpx
+class Node {
+    mut next: Node
+    mut val: int
+}
+func main() -> int {
+    let a = new Node()
+    let b = new Node()
+    a.val = 5
+    b.val = 9
+    a.next = b
+    b.next = a
+    let arr = [a, b]
+    return a.val + b.val
+}
+```
+
+Generated `.rodata` descriptor (`build/traces_tmp/managed_elem_cycle.asm`):
+```nasm
+cpx_cls_name_2: db "Array", 0
+align 4
+cpx_cls_off_2:
+    dd 16
+    dd 24
+```
+
+CVM observation:
+```text
+exit=14
+CVM_ARC_STATS live_objects=0 live_bytes=0 allocations=3 releases=5 collections=6 suspects=4 collected=2
+```
+
+### 4.3 Managed ARC Strings
+
+Implemented in `runtime/memory/native_string.h` and
+`runtime/memory/native_string.c`:
+
+- Layout: `[ArcHeader (ARC_FLAG_ACYCLIC, destructor=NULL, scanner=NULL)][char data[len + 1]]`.
+- The payload pointer returned by `arc_alloc_full` is the NUL-terminated
+  `char*`, so C string operations work directly without exposing `ArcHeader`.
+- API: `casprix_native_str_from_cstr`, `casprix_native_str_concat`,
+  `casprix_native_str_len`, `casprix_native_str_eq` (NULL treated as `""`,
+  overflow/OOM aborts deterministically).
+- `MIR_CONST_STRING` is tracked in `mir_liveness.c:collect_inst`,
+  `mir_regalloc.c`, `mir_x86_64_direct_frame.c`, `mir_backend_caps.c`
+  (including `direct_ptr_class` returning `2` = heap pointer), and lowered to
+  `casprix_native_str_from_cstr` across CVM, direct x86-64 (hex-encoded
+  `.rodata` bytes), and generated C.
+- In `mir_lower.c:lower_binary`, fresh temporary string operands
+  (`mir_lower_expr_transfers_fresh_arc`) are released immediately after
+  `casprix_native_str_concat` / `casprix_native_str_eq` returns, preventing
+  leaks on direct native and `--native`.
+- String `!=` emits `MIR_CMP_EQ(eq, const.bool false)` instead of
+  `logic.not`, keeping direct x86-64 lowering simple and uniform.
+- On CVM, `cvm_class_dtor` and `cvm_class_cycle_clear` untrack leaf
+  children (`!ch->destructor && arc_strong_count(child) <= 1`) from
+  `owner_vm->heap_objs` before releasing, and `cvm_state_destroy` defers
+  clearing `owner_vm` until after teardown collection and emergency reclaim.
+
+#### Real Trace: String Concatenation & Equality (`str_concat_eq.cpx`)
+
+```text
+define i32 @main() {
+  bb0 (entry):
+    %v2 = const.string "hello "
+    %v4 = const.string "world"
+    %v8 = call ptr<i8> @casprix_native_str_concat(%v2, %v4)
+    arc.retain %v8
+    %v12 = const.string "hello world"
+    %v13 = call bool @casprix_native_str_eq(%v8, %v12)
+    arc.release %v12
+    condbr %v13, bb1, bb2
+  bb1 (if.then):  ; preds: bb0
+    %v16 = call bool @casprix_native_str_eq(%v2, %v4)
+    %v17 = const.bool false
+    %v18 = cmp.eq bool %v16, %v17
+    condbr %v18, bb3, bb4
+  ...
+```
+
+Generated assembly (`build/traces_tmp/str_concat_eq.asm`):
+```nasm
+cpx_str_0: db 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x20, 0
+cpx_str_1: db 0x77, 0x6f, 0x72, 0x6c, 0x64, 0
+cpx_str_2: db 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x20, 0x77, 0x6f, 0x72, 0x6c, 0x64, 0
+```
+
+CVM observation:
+```text
+exit=7
+CVM_ARC_STATS live_objects=0 live_bytes=0 allocations=4 releases=5 collections=2 suspects=0 collected=0
+```
+
+#### Real Trace: Returned String Stored in Class Field (`str_return_and_field.cpx`)
+
+```text
+define ptr<i8> @make_greeting() {
+  bb0 (entry):
+    %v2 = const.string "hi "
+    %v3 = const.string "cpx"
+    %v4 = call ptr<i8> @casprix_native_str_concat(%v2, %v3)
+    arc.release %v2
+    arc.release %v3
+    %v6 = const.null ptr<i8>
+    arc.release %v6
+    ret %v4
+}
+```
+
+CVM observation:
+```text
+exit=11
+CVM_ARC_STATS live_objects=0 live_bytes=0 allocations=5 releases=5 collections=2 suspects=0 collected=0
+```
+
+### 4.4 Non-Owning Slices
+
+`TYPE_SLICE` was removed from `mir_lower_type_is_arc_class` because slices
+are non-owning interior pointers into backing storage; emitting ARC retain
+or release directly on a slice pointer is invalid. Full owning slice views
+remain unimplemented.
+
+---
+
+## Part 5: Explicitly Unsupported Managed Features
 
 - `MIR_DROP` on direct x86-64 and `--native`.
 - Explicit `&Class` borrowed parameters on direct x86-64 calls (method `this`
   is supported).
-- Managed strings, `strbuf`, slices, closures, and `__array` on direct x86-64.
-- Hidden allocation names beginning with `$` or `_`.
-- Concurrent / multi-threaded cycle collection.
+- `strbuf` (lexed/parsed only; zero lowering or runtime implementation).
+- Closures / `MIR_ALLOC_CLOSURE` and heap-boxed captured variables /
+  `MIR_ALLOC_VAR` on direct x86-64.
+- Hidden allocation names beginning with `$` or `_` for `MIR_ALLOC_CLASS`.
+- Managed array literals with more than 64 tracked managed element offsets.
+- Owning slice views and general runtime bounds checking.
+- Concurrent / multi-threaded cycle collection and global runtime stats /
+  metadata interning synchronization.
 - Resurrection inside destructors.
+- Legacy AST backend string concatenation on minimal runtime links (emits
+  unresolved `nuwan_string_concat`).
+
+---
+
+## Part 6: Future Optimization Research (Documented Only — Not Implemented)
+
+The current phase prioritizes correctness, explicit contracts, and
+maintainability. Candidate future research phases:
+
+1. **Redundant retain/release elimination**: dataflow pairing of local
+   `arc.retain` / `arc.release` across non-aliasing blocks (e.g., `alias = c`
+   in `str_concat_eq.mir` and immediate null releases after return slot
+   clearing).
+2. **Immortal / interned string literals**: avoid heap ARC allocation for
+   immutable literal constants using a static immortal flag in `ArcHeader`
+   (must remain strictly opt-in and preserve `live_objects` invariants).
+3. **Escape-driven stack promotion**: lower non-escaping `obj.alloc` of
+   classes/arrays (e.g., `prim_read.mir`) to stack frames via the existing
+   capture analysis.
+4. **Scalar replacement of aggregates (SROA)**: eliminate non-escaping
+   single-field wrapper objects and fixed-size literal arrays.
+5. **ARC operation coalescing & batching**: fuse adjacent field/element
+   releases at scope exit.
+6. **Adaptive cycle collector scheduling**: replace threshold=1 observation
+   mode with tunable suspect thresholds and generational heuristics.
+7. **Runtime metadata optimization & thread safety**: synchronize
+   `g_arc_stats`, suspect buffers, and class metadata intern lists (or make
+   them per-context/thread-local).

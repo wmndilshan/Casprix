@@ -2,7 +2,8 @@
 
 This guide describes the actual C11 codebase layout, compilation pipeline,
 backend selection, capability contracts, runtime integration, and build
-targets on branch `feat/unified-managed-runtime`.
+targets on branch `feat/managed-data-types` (branched from
+`feat/unified-managed-runtime` at `0469593`).
 
 ## 1. Compilation Pipeline
 
@@ -94,6 +95,7 @@ runtime/
     memory.c / memory.h       MemoryManager, compiler arena, public mem_arc_release
     cycle_gc.c / cycle_gc.h   Bacon-Rajan synchronous trial-deletion cycle collector
     native_class.c / .h       Interned class metadata & casprix_native_* / casprix_managed_* adapters
+    native_string.c / .h      ARC-managed acyclic NUL-terminated strings (casprix_native_str_*)
     ownership.c / .h          Debug-only runtime borrow checker (CASPERIX_DEBUG_BORROWS)
     tlocal_heap.c / .h        Thread-local slab heap pool
     gc.c / refcount.c / region.c  Legacy/auxiliary memory subsystems
@@ -113,11 +115,11 @@ Capability validation lives in `src/compiler/ir/mir_backend_caps.c`.
 
 | Backend | Flag | Capability profile | Ordinary classes | Cycles | Unsupported / Rejected |
 | --- | --- | --- | --- | --- | --- |
-| CVM | `--execute` | `MIR_CAP_CVM` | Yes | Yes (`mem_arc_release`) | Certain unsupported opcodes trap cleanly |
-| Direct x86-64 | `--mir-native-direct` | `MIR_CAP_MIR_X86_64_DIRECT` | Yes (`casprix_native_*`) | Yes | `MIR_DROP`, explicit `&Class` params, strings/strbufs/slices/closures, `$`/`_`-prefixed hidden alloc names, frames > 4080 bytes |
-| Generated C | `--emit-c` | `MIR_CAP_EMIT_C` | Yes (`casprix_native_*`) | Yes when linked to runtime | `$`/`_`-prefixed hidden alloc names, non-pointer refops |
-| MIR→C→native | `--native` | `MIR_CAP_MIR_C_NATIVE` | Yes (`casprix_native_*`) | Yes | `MIR_DROP`, `MIR_CALL_VIRTUAL`, `MIR_SUSPEND`, `$`/`_`-prefixed hidden alloc names |
-| Legacy native | `--legacy-backend` | N/A (AST codegen) | Yes (scanner + cycle-clear attached) | Yes for ordinary class cycles | Static arrays rejected; not rewritten |
+| CVM | `--execute` | `MIR_CAP_CVM` | Yes | Yes (`mem_arc_release`) | Certain unsupported opcodes trap cleanly; heap arrays & managed strings supported |
+| Direct x86-64 | `--mir-native-direct` | `MIR_CAP_MIR_X86_64_DIRECT` | Yes (`casprix_native_*`) | Yes | `MIR_DROP`, explicit `&Class` params, `strbuf`/closures, `$`/`_`-prefixed class names, frames > 4080 bytes; heap arrays (`MIR_ALLOC_ARRAY`) & managed strings (`MIR_CONST_STRING`) supported |
+| Generated C | `--emit-c` | `MIR_CAP_EMIT_C` | Yes (`casprix_native_*`) | Yes when linked to runtime | `$`/`_`-prefixed class names, non-pointer refops; heap arrays & managed strings supported |
+| MIR→C→native | `--native` | `MIR_CAP_MIR_C_NATIVE` | Yes (`casprix_native_*`) | Yes | `MIR_DROP`, `MIR_CALL_VIRTUAL`, `MIR_SUSPEND`, `$`/`_`-prefixed class names; heap arrays & managed strings supported |
+| Legacy native | `--legacy-backend` | N/A (AST codegen) | Yes (scanner + cycle-clear attached) | Yes for ordinary class cycles | Static arrays rejected; string concat emits `nuwan_string_concat` (unresolved on minimal link) |
 
 ## 4. Platform ABI Differences
 
@@ -138,8 +140,8 @@ Defined in `src/compiler/ir/mir_x86_64_direct_frame.c` (`DIRECT_HOST_ABI`):
 Defined in `CMakeLists.txt` and `tests/CMakeLists.txt`:
 
 - `casprix_compiler` (static library): compiler frontend, sema, middle, MIR, codegen, opt, util, driver (excluding `main.c`).
-- `casprix_cvm_exec_objs` (`OBJECT` library): shared CVM + I/O + ARC/cycle-GC runtime sources (`cvm_engine.c`, `jit_bridge.c`, `direct_io.c`, `fast_format.c`, `arc.c`, `cycle_gc.c`, `memory.c`, `ownership.c`, `tlocal_heap.c`). Compiled once and linked into `casprix`, `test_frontend_lifecycle`, and default-dispatch CVM/JIT tests.
-- `casprix_runtime` (static library): full runtime including `native_class.c`, `object.c`, `ai/`, `net/`, `stdlib/`, `skia/`.
+- `casprix_cvm_exec_objs` (`OBJECT` library): shared CVM + I/O + ARC/cycle-GC runtime sources (`cvm_engine.c`, `jit_bridge.c`, `direct_io.c`, `fast_format.c`, `arc.c`, `cycle_gc.c`, `memory.c`, `native_string.c`, `ownership.c`, `tlocal_heap.c`). Compiled once and linked into `casprix`, `test_frontend_lifecycle`, and default-dispatch CVM/JIT tests.
+- `casprix_runtime` (static library): full runtime including `native_class.c`, `native_string.c`, `object.c`, `ai/`, `net/`, `stdlib/`, `skia/`.
 - `casprix` (executable): `src/main.c` + `casprix_compiler` + `casprix_cvm_exec_objs`.
 - Switch-dispatch tests (`test_mir_backend_capabilities_switch`, `test_cvm_integer_arithmetic_switch`) compile `${CASPRIX_CVM_EXEC_SOURCES}` directly with `-DCVM_FORCE_SWITCH=1`.
 - Opt-in sanitizer builds use `-DCASPRIX_SANITIZERS=address|undefined|address,undefined` (GCC/Clang; unsupported on MSVC).

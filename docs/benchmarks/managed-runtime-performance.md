@@ -54,3 +54,35 @@ Long-running stability checks (same binary, observed before exit):
 | 100 | 0 | 200 | 200 | PASS |
 | 1,000 | 0 | 2,000 | 2,000 | PASS |
 | 10,000 | 0 | 20,000 | 20,000 | PASS |
+
+## Managed Data Types Benchmarks & Stability (`feat/managed-data-types`)
+
+Measured with `build/bench_tmp/bench_managed_types.c` (uncommitted) compiled
+with `gcc -std=c11 -O2` and linked against `build/dev/libcasprix_runtime.a` on
+Windows x64 (MinGW GCC 12.2.0). One warmup run was discarded; 5 measured runs
+used 10,000 iterations for string/array allocation and 2,000 iterations for
+cross-type cycle reclaim.
+
+| Metric | Median | Min | Max |
+| --- | ---: | ---: | ---: |
+| String alloc + release (`from_cstr`) | 185.1 ns | 172.7 ns | 280.5 ns |
+| String concat + release | 191.8 ns | 186.4 ns | 201.1 ns |
+| Array alloc + release (24B, 1 managed slot) | 427.3 ns | 408.6 ns | 488.5 ns |
+| Cross-type cycle reclaim (2 classes + array + 2 strings) | 3564.2 ns | 3368.1 ns | 3903.1 ns |
+
+Long-running stability checks (observed before process exit):
+
+| Workload | Iterations | Live delta | Destructors | Expected | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Strings (`from_cstr` + `concat` + release) | 100 | 0 | 0 | 0 | PASS |
+| Array + class cycle | 100 | 0 | 200 | 200 | PASS |
+| Cross-type (`Node` + `Array` + `Node` + 2 strings) | 100 | 0 | 300 | 300 | PASS |
+| Strings (`from_cstr` + `concat` + release) | 1,000 | 0 | 0 | 0 | PASS |
+| Array + class cycle | 1,000 | 0 | 2,000 | 2,000 | PASS |
+| Cross-type (`Node` + `Array` + `Node` + 2 strings) | 1,000 | 0 | 3,000 | 3,000 | PASS |
+| Strings (`from_cstr` + `concat` + release) | 10,000 | 0 | 0 | 0 | PASS |
+| Array + class cycle | 10,000 | 0 | 20,000 | 20,000 | PASS |
+| Cross-type (`Node` + `Array` + `Node` + 2 strings) | 10,000 | 0 | 30,000 | 30,000 | PASS |
+
+Strings carry `ARC_FLAG_ACYCLIC` and `destructor = NULL`, so destructor count
+is 0 while `live_delta = 0` confirms every allocation was reclaimed.

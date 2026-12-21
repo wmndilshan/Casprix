@@ -18,6 +18,8 @@ Practical guide for extending and verifying the Casprix compiler and runtime.
 | Shared runtime ARC primitive | `runtime/memory/arc.h`, `runtime/memory/arc.c` | `tests/runtime/test_arc_gc.c`, `test_arc_robust.c` |
 | Managed release / cycle suspect | `runtime/memory/memory.c`, `runtime/memory/cycle_gc.c` | `tests/runtime/test_native_class.c`, `test_managed_graph.c` |
 | Class metadata & native adapters | `runtime/memory/native_class.h`, `runtime/memory/native_class.c` | `src/driver/pipeline.c` (only if adding a new `.c` file) |
+| Managed ARC strings | `runtime/memory/native_string.h`, `runtime/memory/native_string.c` | `tests/runtime/test_native_string.c`, `tests/compiler/check_managed_strings.cmake` |
+| Allocation-kind classification (`MirAllocKind`) | `src/compiler/ir/mir.h`, `mir_builder.c`, `mir_backend_caps.c` | `tests/compiler/check_managed_arrays.cmake` |
 | Inline runtime source list (no prebuilt `.a`) | `src/driver/pipeline.c` (`k_inline_runtime_sources`) | `CMakeLists.txt`, `Makefile` |
 
 ## 2. Adding a New Compiler Source File
@@ -40,10 +42,10 @@ Run focused CTest subsets:
 
 ```powershell
 # Runtime ARC, cycle collector, and independent graph oracle
-ctest --test-dir build/dev --output-on-failure -R "arc_gc|native_class|managed_graph|arc_robust"
+ctest --test-dir build/dev --output-on-failure -R "arc_gc|native_class|native_string|managed_graph|arc_robust"
 
-# CVM cycle reclaim and managed class cross-backend matrix
-ctest --test-dir build/dev --output-on-failure -R "cvm_cycle_reclaim|mir_native_direct_own"
+# Managed arrays, managed strings, CVM cycle reclaim, and managed class cross-backend matrix
+ctest --test-dir build/dev --output-on-failure -R "managed_arrays|managed_strings|cvm_cycle_reclaim|mir_native_direct_own"
 
 # CVM capabilities, integer semantics, JIT tier-up, and frontend lifecycle
 ctest --test-dir build/dev --output-on-failure -R "CVM_|JIT_|compiler_frontend_lifecycle|MIR_VERIFY_corpus"
@@ -80,15 +82,16 @@ Run Windows and WSL builds sequentially rather than simultaneously to avoid host
 
 ## 5. Exact Candidate Export Verification
 
-Before declaring a milestone reproducible, export the exact committed tree:
+Before declaring a milestone reproducible, export the exact committed tree
+using an isolated detached local clone (do **not** use `git archive`, because
+`.gitattributes` marks `tests/` as `export-ignore`):
 
 ```powershell
-git archive --format=tar --output=build/candidate.tar HEAD
-New-Item -ItemType Directory -Force build/export_unified_candidate | Out-Null
-tar -xf build/candidate.tar -C build/export_unified_candidate
-cmake -S build/export_unified_candidate -B build/export_unified_candidate/build -G Ninja -DCMAKE_BUILD_TYPE=Debug
-cmake --build build/export_unified_candidate/build --parallel
-ctest --test-dir build/export_unified_candidate/build --output-on-failure -R "arc_gc|native_class|managed_graph|arc_robust|cvm_cycle_reclaim|CVM_|MIR_VERIFY_corpus"
+git clone --no-checkout . build/export_candidate
+git -C build/export_candidate checkout --detach HEAD
+cmake -S build/export_candidate -B build/export_candidate/build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/export_candidate/build --parallel
+ctest --test-dir build/export_candidate/build --output-on-failure -R "arc_gc|native_class|native_string|managed_graph|arc_robust|cvm_cycle_reclaim|managed_arrays|managed_strings|CVM_|MIR_VERIFY_corpus"
 ```
 
 Always record `git rev-parse HEAD` and `git rev-parse "HEAD^{tree}"`.
