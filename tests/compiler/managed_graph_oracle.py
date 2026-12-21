@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Independent managed-object graph oracle.
+
+Reachability is computed from external roots and managed edges. The oracle
+does not implement Bacon-Rajan trial deletion. A runtime trace is accepted
+only when every object that the graph says is unreachable is destroyed
+exactly once and every reachable object remains live.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import defaultdict
+
+
+class Graph:
+    def __init__(self) -> None:
+        self.objects: set[str] = set()
+        self.roots: dict[str, str] = {}
+        self.edges: dict[str, dict[str, str | None]] = defaultdict(dict)
+        self.destroyed: dict[str, int] = defaultdict(int)
+
+    def allocate(self, name: str) -> None:
+        if name in self.objects:
+            raise ValueError(f"duplicate allocate {name}")
+        self.objects.add(name)
+
+    def add_root(self, root: str, obj: str) -> None:
+        if obj not in self.objects:
+            raise ValueError(f"root {root} refers to missing object {obj}")
+        self.roots[root] = obj
+
+    def remove_root(self, root: str) -> None:
+        self.roots.pop(root, None)
+
+    def set_edge(self, src: str, field: str, dst: str | None) -> None:
+        if src not in self.objects:
+            raise ValueError(f"edge source {src} is missing")
+        if dst is not None and dst not in self.objects:
+            raise ValueError(f"edge target {dst} is missing")
+        self.edges[src][field] = dst
+
+    def reachable(self) -> set[str]:
+        live: set[str] = set()
+        stack = list(self.roots.values())
+        while stack:
+            obj = stack.pop()
+            if obj in live:
+                continue
+            live.add(obj)
+            for child in self.edges[obj].values():
+                if child is not None:
+                    stack.append(child)
+        return live
+
+    def collect(self) -> set[str]:
+        live = self.reachable()
+        dead = self.objects - live
+        for obj in sorted(dead):
+            self.destroyed[obj] += 1
+            if self.destroyed[obj] != 1:
+                raise ValueError(f"{obj} destroyed {self.destroyed[obj]} times")
+        self.objects -= dead
+        for obj in list(self.edges):
+            if obj not in self.objects:
+                del self.edges[obj]
+            else:
+                for field, child in list(self.edges[obj].items()):
+                    if child is not None and child not in self.objects:
+                        self.edges[obj][field] = None
+        return live
+
+
+SCENARIOS = {
+    "two_cycle": [
+        ("allocate", "A"),
+        ("allocate", "B"),
+        ("root", "a", "A"),
+        ("root", "b", "B"),
+        ("edge", "A", "next", "B"),
+        ("edge", "B", "next", "A"),
+        ("unroot", "a"),
+        ("unroot", "b"),
+        ("collect",),
+    ],
+    "rooted_cycle": [
+        ("allocate", "A"),
+        ("allocate", "B"),
+        ("root", "a", "A"),
+        ("edge", "A", "next", "B"),
+        ("edge", "B", "next", "A"),
+        ("collect",),
+    ],
+    "parent_cycle": [
+        ("allocate", "Box"),
+        ("allocate", "A"),
+        ("allocate", "B"),
+        ("root", "box", "Box"),
+        ("root", "a", "A"),
+        ("root", "b", "B"),
+        ("edge", "A", "next", "B"),
+        ("edge", "B", "next", "A"),
+        ("edge", "Box", "child", "A"),
+        ("unroot", "a"),
+        ("unroot", "b"),
+        ("collect",),
+        ("unroot", "box"),
+        ("collect",),
+    ],
+    "external_child": [
+        ("allocate", "A"),
+        ("allocate", "B"),
+        ("allocate", "C"),
+        ("root", "keep", "C"),
+        ("root", "a", "A"),
+        ("root", "b", "B"),
+        ("edge", "A", "next", "B"),
+        ("edge", "B", "next", "A"),
+        ("edge", "A", "child", "C"),
+        ("unroot", "a"),
+        ("unroot", "b"),
+        ("collect",),
+    ],
+}
+
+
+def apply(graph: Graph, op: tuple) -> None:
+    kind = op[0]
+    if kind == "allocate":
+        graph.allocate(op[1])
+    elif kind == "root":
+        graph.add_root(op[1], op[2])
+    elif kind == "unroot":
+        graph.remove_root(op[1])
+    elif kind == "edge":
+        graph.set_edge(op[1], op[2], op[3])
+    elif kind == "collect":
+        graph.collect()
+    else:
+        raise ValueError(f"unknown op {kind}")
+
+
+def run_scenario(name: str) -> dict:
+    graph = Graph()
+    for op in SCENARIOS[name]:
+        apply(graph, op)
+    live = sorted(graph.reachable() if graph.roots else graph.objects)
+    return {
+        "scenario": name,
+        "live": live,
+        "destroyed": dict(graph.destroyed),
+        "live_count": len(live),
+    }
+
+
+def verify_trace(expected: dict, observed: dict) -> list[str]:
+    """Validate an observed lifecycle trace against reachability expectations.
+
+    Detects: leaks, missing destruction, double destruction, premature
+    destruction, and incorrect reclamation of reachable objects.
+    """
+    errors: list[str] = []
+    if observed.get("live_count") != expected["live_count"]:
+        if (observed.get("live_count") or 0) > expected["live_count"]:
+            errors.append(
+                f"leak: observed live_count={observed.get('live_count')} "
+                f"expected={expected['live_count']}"
+            )
+        else:
+            errors.append(
+                f"premature_destruction: observed live_count={observed.get('live_count')} "
+                f"expected={expected['live_count']}"
+            )
+    exp_live = set(expected.get("live", []))
+    obs_destroyed = observed.get("destroyed", {})
+    for obj in sorted(exp_live):
+        if obs_destroyed.get(obj, 0) > 0:
+            errors.append(f"reachable_reclaimed: live object {obj} was destroyed")
+    for obj, count in sorted(expected.get("destroyed", {}).items()):
+        got = obs_destroyed.get(obj, 0)
+        if got < count:
+            errors.append(f"missing_destroy: {obj} destroyed {got} times, expected {count}")
+        elif got > count:
+            errors.append(f"double_destroy: {obj} destroyed {got} times, expected {count}")
+    for obj, got in sorted(obs_destroyed.items()):
+        if obj not in expected.get("destroyed", {}) and obj not in exp_live and got > 1:
+            errors.append(f"double_destroy: {obj} destroyed {got} times")
+    return errors
+
+
+def detect_bad_trace(kind: str) -> str:
+    two = run_scenario("two_cycle")
+    rooted = run_scenario("rooted_cycle")
+    if kind == "leak":
+        errs = verify_trace(two, {"live_count": 2, "destroyed": {}})
+        return "leak" if any("leak:" in e for e in errs) else "missed-leak"
+    if kind == "double_destroy":
+        errs = verify_trace(two, {"live_count": 0, "destroyed": {"A": 2, "B": 1}})
+        return "double-destroy" if any("double_destroy:" in e for e in errs) else "missed-double-destroy"
+    if kind == "missing_destroy":
+        errs = verify_trace(two, {"live_count": 0, "destroyed": {"A": 1}})
+        return "missing-destroy" if any("missing_destroy:" in e for e in errs) else "missed-missing-destroy"
+    if kind == "premature":
+        errs = verify_trace(rooted, {"live_count": 0, "destroyed": {"A": 1, "B": 1}})
+        return "premature" if any("premature_destruction:" in e for e in errs) else "missed-premature"
+    if kind == "reachable_reclaimed":
+        errs = verify_trace(rooted, {"live_count": 2, "destroyed": {"A": 1}})
+        return (
+            "reachable-reclaimed"
+            if any("reachable_reclaimed:" in e for e in errs)
+            else "missed-reachable-reclaimed"
+        )
+    return "unknown"
+
+
+def run_seeded_random_checks(seed: int, trials: int = 25) -> list[str]:
+    """Deterministically generate random object graphs and verify oracle invariants."""
+    import random
+
+    rng = random.Random(seed)
+    failures: list[str] = []
+    for trial in range(trials):
+        g = Graph()
+        n = rng.randint(2, 10)
+        names = [f"N{i}" for i in range(n)]
+        for name in names:
+            g.allocate(name)
+        for name in names:
+            if rng.random() < 0.45:
+                g.add_root(f"r_{name}", name)
+        for name in names:
+            for field in ("f0", "f1"):
+                if rng.random() < 0.5:
+                    g.set_edge(name, field, rng.choice(names))
+        expected_live = g.reachable()
+        expected_dead = set(names) - expected_live
+        got_live = g.collect()
+        if got_live != expected_live:
+            failures.append(f"seed={seed} trial={trial}: live mismatch")
+        if set(g.destroyed.keys()) != expected_dead or any(v != 1 for v in g.destroyed.values()):
+            failures.append(f"seed={seed} trial={trial}: destroy mismatch {g.destroyed}")
+        # Drop all remaining roots and collect again; nothing may survive.
+        for r in list(g.roots.keys()):
+            g.remove_root(r)
+        g.collect()
+        if g.objects:
+            failures.append(f"seed={seed} trial={trial}: objects leaked after unroot: {g.objects}")
+        if set(g.destroyed.keys()) != set(names) or any(v != 1 for v in g.destroyed.values()):
+            failures.append(f"seed={seed} trial={trial}: final destroy mismatch {g.destroyed}")
+    return failures
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scenario", choices=sorted(SCENARIOS))
+    parser.add_argument("--self-check", action="store_true")
+    parser.add_argument("--compare-runtime")
+    parser.add_argument("--seed", type=int, default=20261221)
+    parser.add_argument("--random-trials", type=int, default=25)
+    args = parser.parse_args()
+    if args.compare_runtime:
+        import subprocess
+        expected = {
+            "two_cycle": run_scenario("two_cycle"),
+            "rooted_cycle": run_scenario("rooted_cycle"),
+            "parent_cycle": run_scenario("parent_cycle"),
+        }
+        proc = subprocess.run([args.compare_runtime], capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(proc.stdout)
+            print(proc.stderr, file=sys.stderr)
+            return 1
+        observed = {}
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                row = json.loads(line)
+                observed[row["scenario"]] = row
+        failures = []
+        two_obs = observed.get("two_cycle", {})
+        failures.extend(
+            f"two_cycle: {e}"
+            for e in verify_trace(
+                expected["two_cycle"],
+                {
+                    "live_count": two_obs.get("live_count"),
+                    "destroyed": {
+                        "A": two_obs.get("destroyed_a", 0),
+                        "B": two_obs.get("destroyed_b", 0),
+                    },
+                },
+            )
+        )
+        rooted_obs = observed.get("rooted_cycle", {})
+        failures.extend(
+            f"rooted_cycle: {e}"
+            for e in verify_trace(
+                expected["rooted_cycle"],
+                {
+                    "live_count": rooted_obs.get("live_count"),
+                    "destroyed": {
+                        "A": 0 if rooted_obs.get("a_alive") else 1,
+                        "B": 0 if rooted_obs.get("b_alive") else 1,
+                    },
+                },
+            )
+        )
+        parent_obs = observed.get("parent_cycle", {})
+        failures.extend(
+            f"parent_cycle: {e}"
+            for e in verify_trace(
+                expected["parent_cycle"],
+                {
+                    "live_count": parent_obs.get("live_count"),
+                    "destroyed": {
+                        "A": parent_obs.get("destroyed_a", 0),
+                        "B": parent_obs.get("destroyed_b", 0),
+                        "Box": parent_obs.get("destroyed_box", 0),
+                    },
+                },
+            )
+        )
+        if failures:
+            print("\n".join(failures), file=sys.stderr)
+            return 1
+        print("graph oracle runtime comparison passed")
+        return 0
+    if args.self_check:
+        two = run_scenario("two_cycle")
+        rooted = run_scenario("rooted_cycle")
+        child = run_scenario("external_child")
+        parent = run_scenario("parent_cycle")
+        failures = []
+        if two["live_count"] != 0 or two["destroyed"] != {"A": 1, "B": 1}:
+            failures.append(f"two_cycle {two}")
+        if rooted["live"] != ["A", "B"]:
+            failures.append(f"rooted_cycle {rooted}")
+        if child["live"] != ["C"] or child["destroyed"].get("A") != 1:
+            failures.append(f"external_child {child}")
+        if parent["live_count"] != 0 or parent["destroyed"] != {"A": 1, "B": 1, "Box": 1}:
+            failures.append(f"parent_cycle {parent}")
+        expected_bad = {
+            "leak": "leak",
+            "double_destroy": "double-destroy",
+            "missing_destroy": "missing-destroy",
+            "premature": "premature",
+            "reachable_reclaimed": "reachable-reclaimed",
+        }
+        for kind, expected_tag in expected_bad.items():
+            got = detect_bad_trace(kind)
+            if got != expected_tag:
+                failures.append(f"negative check {kind}: got {got}, expected {expected_tag}")
+        failures.extend(run_seeded_random_checks(args.seed, args.random_trials))
+        if failures:
+            print("\n".join(failures), file=sys.stderr)
+            return 1
+        print(f"graph oracle self-check passed (seed={args.seed}, trials={args.random_trials})")
+        return 0
+    if not args.scenario:
+        parser.error("choose --scenario or --self-check")
+    print(json.dumps(run_scenario(args.scenario), sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

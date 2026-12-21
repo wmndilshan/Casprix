@@ -54,20 +54,62 @@ static int passes;
 static int failures;
 static int value_cells;
 static int fail_cells;
+static char* read_text(const char* path);
 
 #ifdef _WIN32
 static int win_run(const char* exe, char* cmdline) {
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
+    SECURITY_ATTRIBUTES sa;
+    HANDLE ho, he;
     DWORD code = 1;
+    DWORD wait;
+    char out_path[MAX_PATH];
+    char err_path[MAX_PATH];
+    char* err_text;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    snprintf(out_path, sizeof(out_path), "%s/win_run_%lu.out", CFG_OUT_DIR, (unsigned long)GetCurrentProcessId());
+    snprintf(err_path, sizeof(err_path), "%s/win_run_%lu.err", CFG_OUT_DIR, (unsigned long)GetCurrentProcessId());
+    ho = CreateFileA(out_path, GENERIC_WRITE, FILE_SHARE_READ, &sa,
+                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    he = CreateFileA(err_path, GENERIC_WRITE, FILE_SHARE_READ, &sa,
+                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
-    if (!CreateProcessA(exe, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+    if (ho != INVALID_HANDLE_VALUE && he != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = ho;
+        si.hStdError = he;
+    }
+    if (!CreateProcessA(exe, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        DWORD create_error = GetLastError();
+        if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
+        if (he != INVALID_HANDLE_VALUE) CloseHandle(he);
+        fprintf(stderr, "win_run CreateProcess failed exe=%s error=%lu cmd=%s\n",
+                exe, (unsigned long)create_error, cmdline);
         return -1;
-    WaitForSingleObject(pi.hProcess, 30000);
+    }
+    wait = WaitForSingleObject(pi.hProcess, 30000);
+    if (wait == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 258);
+        WaitForSingleObject(pi.hProcess, 5000);
+        fprintf(stderr, "win_run timeout exe=%s cmd=%s\n", exe, cmdline);
+    }
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
+    if (he != INVALID_HANDLE_VALUE) CloseHandle(he);
+    if (code != 0) {
+        err_text = read_text(err_path);
+        fprintf(stderr, "win_run failed exe=%s rc=%lu wait=%lu cmd=%s stderr=%s\n",
+                exe, (unsigned long)code, (unsigned long)wait, cmdline,
+                err_text ? err_text : "");
+        free(err_text);
+    }
     return (int)code;
 }
 

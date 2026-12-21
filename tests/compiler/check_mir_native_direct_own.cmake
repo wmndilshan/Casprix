@@ -1,7 +1,7 @@
 # Source-level managed class workloads.
-# Direct native and CVM are compared at O0 and O2.
-# Generated C may emit a calloc stub. --native rejects managed allocation.
-# Neither path is counted as a successful executable differential.
+# Direct native, CVM, generated C, and --native are compared at O0 and O2.
+# CVM cells also require live_objects=0. Matching return values alone are
+# not lifecycle proof.
 
 if(NOT DEFINED CASPRIX_EXE OR NOT DEFINED SOURCE_ROOT OR
    NOT DEFINED OUTPUT_DIR OR NOT DEFINED HOST_WINDOWS)
@@ -73,10 +73,15 @@ function(run_own name source expect)
         math(EXPR VALID_CELLS "${VALID_CELLS} + 1")
         set(VALID_CELLS "${VALID_CELLS}" PARENT_SCOPE)
 
-        execute_process(COMMAND "${CASPRIX_EXE}" --execute ${opt_flag} "${input}"
-            WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc TIMEOUT 30)
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_CVM_ARC_STATS=1"
+                "${CASPRIX_EXE}" --execute ${opt_flag} "${input}"
+            WORKING_DIRECTORY "${SOURCE_ROOT}"
+            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
         if(NOT "${rc}" STREQUAL "${expect}")
-            message(FATAL_ERROR "${name} CVM O${level} returned ${rc}, expected ${expect}")
+            message(FATAL_ERROR "${name} CVM O${level} returned ${rc}, expected ${expect}:\n${errv}")
+        endif()
+        if(NOT errv MATCHES "CVM_ARC_STATS live_objects=0")
+            message(FATAL_ERROR "${name} CVM O${level} did not report zero live objects:\n${errv}")
         endif()
         math(EXPR VALID_CELLS "${VALID_CELLS} + 1")
         set(VALID_CELLS "${VALID_CELLS}" PARENT_SCOPE)
@@ -85,27 +90,71 @@ function(run_own name source expect)
         execute_process(COMMAND "${CASPRIX_EXE}" --emit-c ${opt_flag} -o "${genc_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}"
             RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
-        if(rc EQUAL 0)
-            if(NOT EXISTS "${genc_base}.c")
-                message(FATAL_ERROR "${name} generated C O${level} succeeded without a C file")
-            endif()
-            file(READ "${genc_base}.c" genc_text)
-            if(NOT genc_text MATCHES "cpx_obj_alloc" OR NOT genc_text MATCHES "calloc")
-                message(FATAL_ERROR "${name} generated C O${level} did not keep the calloc stub")
-            endif()
+        if(NOT rc EQUAL 0)
+            message(FATAL_ERROR "${name} generated C O${level} failed (${rc}):\n${errv}\n${outv}")
         endif()
-        math(EXPR REJECT_CELLS "${REJECT_CELLS} + 1")
-        set(REJECT_CELLS "${REJECT_CELLS}" PARENT_SCOPE)
+        if(NOT EXISTS "${genc_base}.c")
+            message(FATAL_ERROR "${name} generated C O${level} succeeded without a C file")
+        endif()
+        file(READ "${genc_base}.c" genc_text)
+        if(genc_text MATCHES "cpx_obj_alloc" OR genc_text MATCHES "calloc\\(1, size\\)")
+            message(FATAL_ERROR "${name} generated C O${level} still contains the calloc stub")
+        endif()
+        if(NOT genc_text MATCHES "casprix_native_obj_alloc")
+            message(FATAL_ERROR "${name} generated C O${level} did not call the native allocator")
+        endif()
+        if(NOT RUNTIME_LIB)
+            message(FATAL_ERROR "RUNTIME_LIB is required to execute generated C")
+        endif()
+        if(HOST_WINDOWS)
+            execute_process(COMMAND "${C_COMPILER}" -O0 ${sanitizer_flags} "${genc_base}.c" "${RUNTIME_LIB}"
+                    -I "${SOURCE_ROOT}/runtime" -lws2_32 -lpthread -o "${genc_base}${EXE_SUFFIX}"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv)
+        else()
+            execute_process(COMMAND "${C_COMPILER}" -O0 -no-pie ${sanitizer_flags} "${genc_base}.c" "${RUNTIME_LIB}"
+                    -I "${SOURCE_ROOT}/runtime" -lm -lpthread -o "${genc_base}${EXE_SUFFIX}"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv)
+        endif()
+        if(NOT rc EQUAL 0)
+            message(FATAL_ERROR "${name} generated C O${level} link failed:\n${errv}\n${outv}")
+        endif()
+        execute_process(COMMAND "${genc_base}${EXE_SUFFIX}"
+            RESULT_VARIABLE rc TIMEOUT 30)
+        if(NOT "${rc}" STREQUAL "${expect}")
+            message(FATAL_ERROR "${name} generated C O${level} returned ${rc}, expected ${expect}")
+        endif()
+        math(EXPR VALID_CELLS "${VALID_CELLS} + 1")
+        set(VALID_CELLS "${VALID_CELLS}" PARENT_SCOPE)
 
         set(native_base "${OUTPUT_DIR}/${name}_native_o${level}")
         execute_process(COMMAND "${CASPRIX_EXE}" --native ${opt_flag} -o "${native_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}"
             RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
-        if(rc EQUAL 0)
-            message(FATAL_ERROR "${name} --native O${level} accepted a managed program")
+        if(NOT rc EQUAL 0)
+            message(FATAL_ERROR "${name} --native O${level} failed (${rc}):\n${errv}\n${outv}")
         endif()
-        math(EXPR REJECT_CELLS "${REJECT_CELLS} + 1")
-        set(REJECT_CELLS "${REJECT_CELLS}" PARENT_SCOPE)
+        execute_process(COMMAND "${native_base}${EXE_SUFFIX}"
+            RESULT_VARIABLE rc TIMEOUT 30)
+        if(NOT "${rc}" STREQUAL "${expect}")
+            message(FATAL_ERROR "${name} --native O${level} returned ${rc}, expected ${expect}")
+        endif()
+        math(EXPR VALID_CELLS "${VALID_CELLS} + 1")
+        set(VALID_CELLS "${VALID_CELLS}" PARENT_SCOPE)
+
+        set(legacy_base "${OUTPUT_DIR}/${name}_legacy_o${level}")
+        execute_process(COMMAND "${CASPRIX_EXE}" --legacy-backend ${opt_flag} -o "${legacy_base}" "${input}"
+            WORKING_DIRECTORY "${SOURCE_ROOT}"
+            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
+        if(NOT rc EQUAL 0)
+            message(FATAL_ERROR "${name} legacy O${level} failed (${rc}):\n${errv}\n${outv}")
+        endif()
+        execute_process(COMMAND "${legacy_base}${EXE_SUFFIX}"
+            RESULT_VARIABLE rc TIMEOUT 30)
+        if(NOT "${rc}" STREQUAL "${expect}")
+            message(FATAL_ERROR "${name} legacy O${level} returned ${rc}, expected ${expect}")
+        endif()
+        math(EXPR VALID_CELLS "${VALID_CELLS} + 1")
+        set(VALID_CELLS "${VALID_CELLS}" PARENT_SCOPE)
     endforeach()
 endfunction()
 
@@ -325,6 +374,26 @@ func main() -> int {
 }"
 2)
 
+run_own(nested_cycle
+"class Node {
+    mut next: Node
+}
+class Box {
+    mut child: Node
+}
+func main() -> int {
+    let box = new Box()
+    if true {
+        let a = new Node()
+        let b = new Node()
+        a.next = b
+        b.next = a
+        box.child = a
+    }
+    return 2
+}"
+2)
+
 function(run_observe name expect destroys)
     set(asm "${OUTPUT_DIR}/${name}_direct_o0.asm")
     set(obs_asm "${OUTPUT_DIR}/${name}_obs.asm")
@@ -372,6 +441,7 @@ endfunction()
 
 run_observe(fresh 7 1)
 run_observe(cycle 2 2)
+run_observe(nested_cycle 2 3)
 run_observe(ret_obj 11 1)
 run_observe(fields 12 2)
 run_observe(ctor 6 1)

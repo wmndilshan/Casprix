@@ -14,6 +14,8 @@ set(RUNTIME_TEST_SRCS
     runtime/test_networking.c
     runtime/test_arc_gc.c
     runtime/test_native_class.c
+    runtime/test_managed_graph.c
+    runtime/test_arc_robust.c
     runtime/benchmark.c
 )
 
@@ -404,6 +406,11 @@ if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_vm_jit.c")
         ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
         ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
         ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/cycle_gc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/memory.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/ownership.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/tlocal_heap.c
+        ${CMAKE_SOURCE_DIR}/src/support/arena.c
         # MIR subsystem (builder, printer, optimizer, borrow checker)
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
@@ -421,6 +428,7 @@ if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_vm_jit.c")
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory
     )
     target_link_libraries(test_vm_jit PRIVATE
         casprix_compile_options
@@ -445,6 +453,10 @@ if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_mir_back
         ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
         ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
         ${CMAKE_SOURCE_DIR}/runtime/memory/cycle_gc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/memory.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/ownership.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/tlocal_heap.c
+        ${CMAKE_SOURCE_DIR}/src/support/arena.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
@@ -464,7 +476,8 @@ if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_mir_back
         set(_target test_mir_backend_capabilities_${_dispatch})
         add_executable(${_target} ${_cvm_cap_sources})
         target_include_directories(${_target} PRIVATE
-            ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/runtime)
+            ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/runtime
+            ${CMAKE_SOURCE_DIR}/runtime/memory)
         target_link_libraries(${_target} PRIVATE casprix_compile_options casprix_include_dirs
             $<$<NOT:$<BOOL:${MSVC}>>:m>)
         if(_dispatch STREQUAL "switch")
@@ -482,7 +495,8 @@ if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_mir_back
             compiler/test_cvm_integer_arithmetic.c
             ${_cvm_support_sources})
         target_include_directories(${_target} PRIVATE
-            ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/runtime)
+            ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/runtime
+            ${CMAKE_SOURCE_DIR}/runtime/memory)
         target_link_libraries(${_target} PRIVATE casprix_compile_options casprix_include_dirs
             $<$<NOT:$<BOOL:${MSVC}>>:m>)
         if(_dispatch STREQUAL "switch")
@@ -494,7 +508,8 @@ if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_mir_back
     add_executable(test_cvm_class_metadata
         compiler/test_cvm_class_metadata.c ${_cvm_support_sources})
     target_include_directories(test_cvm_class_metadata PRIVATE
-        ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/runtime)
+        ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory)
     target_link_libraries(test_cvm_class_metadata PRIVATE casprix_compile_options
         casprix_include_dirs $<$<NOT:$<BOOL:${MSVC}>>:m>)
     add_test(NAME CVM_class_metadata_identity COMMAND test_cvm_class_metadata)
@@ -514,6 +529,11 @@ if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_jit_caps
         ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
         ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
         ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/cycle_gc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/memory.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/ownership.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/tlocal_heap.c
+        ${CMAKE_SOURCE_DIR}/src/support/arena.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
@@ -530,6 +550,7 @@ if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_jit_caps
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory
     )
     target_link_libraries(test_jit_caps PRIVATE
         casprix_compile_options
@@ -548,6 +569,11 @@ if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_jit_rega
         ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
         ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
         ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/cycle_gc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/memory.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/ownership.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/tlocal_heap.c
+        ${CMAKE_SOURCE_DIR}/src/support/arena.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
@@ -564,6 +590,7 @@ if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_jit_rega
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory
     )
     target_link_libraries(test_jit_regalloc PRIVATE
         casprix_compile_options
@@ -583,6 +610,11 @@ foreach(_jt test_jit_trampoline test_jit_selfcall)
             ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
             ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
             ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
+            ${CMAKE_SOURCE_DIR}/runtime/memory/cycle_gc.c
+            ${CMAKE_SOURCE_DIR}/runtime/memory/memory.c
+            ${CMAKE_SOURCE_DIR}/runtime/memory/ownership.c
+            ${CMAKE_SOURCE_DIR}/runtime/memory/tlocal_heap.c
+            ${CMAKE_SOURCE_DIR}/src/support/arena.c
             ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir.c
             ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
             ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
@@ -596,7 +628,8 @@ foreach(_jt test_jit_trampoline test_jit_selfcall)
             ${CMAKE_SOURCE_DIR}/src/compiler/opt/simd.c
         )
         target_include_directories(${_jt} PRIVATE
-            ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/runtime)
+            ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/runtime
+            ${CMAKE_SOURCE_DIR}/runtime/memory)
         target_link_libraries(${_jt} PRIVATE
             casprix_compile_options casprix_include_dirs
             $<$<NOT:$<BOOL:${MSVC}>>:m>)
@@ -647,9 +680,15 @@ if(BUILD_COMPILER AND TARGET casprix)
         ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
         ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
         ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/cycle_gc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/memory.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/ownership.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/tlocal_heap.c
+        ${CMAKE_SOURCE_DIR}/src/support/arena.c
     )
     target_include_directories(test_frontend_lifecycle PRIVATE
         ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory
     )
     target_link_libraries(test_frontend_lifecycle PRIVATE
         casprix_compiler
@@ -830,6 +869,30 @@ if(BUILD_COMPILER AND TARGET casprix)
     endif()
     set_tests_properties(compiler_mir_native_direct_own PROPERTIES
         TIMEOUT 1800 LABELS "compiler;native;mir;backend")
+
+    add_test(NAME compiler_cvm_cycle_reclaim
+        COMMAND ${CMAKE_COMMAND}
+            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/cvm_cycle_reclaim
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_cvm_cycle_reclaim.cmake)
+    set_tests_properties(compiler_cvm_cycle_reclaim PROPERTIES
+        TIMEOUT 120 LABELS "compiler;cvm;mir"
+        ENVIRONMENT "CASPRIX_CVM_ARC_STATS=1")
+
+    find_program(CASPRIX_PYTHON NAMES python3 python py)
+    if(CASPRIX_PYTHON)
+        add_test(NAME compiler_managed_graph_oracle
+            COMMAND ${CASPRIX_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/compiler/managed_graph_oracle.py --self-check)
+        set_tests_properties(compiler_managed_graph_oracle PROPERTIES
+            TIMEOUT 30 LABELS "compiler;runtime")
+        if(TARGET test_managed_graph)
+            add_test(NAME compiler_managed_graph_runtime
+                COMMAND ${CASPRIX_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/compiler/managed_graph_oracle.py
+                    --compare-runtime $<TARGET_FILE:test_managed_graph>)
+            set_tests_properties(compiler_managed_graph_runtime PROPERTIES
+                TIMEOUT 30 LABELS "compiler;runtime")
+        endif()
+    endif()
 
     if(BUILD_COMPILER)
         file(TO_CMAKE_PATH "${CMAKE_C_COMPILER}" _direct_cfg_cc)
