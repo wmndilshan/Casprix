@@ -1103,12 +1103,13 @@ int pipeline_link(const char* obj_file_path, const char* asm_file_path,
 #endif
 
     char root[1024] = "";
-    char inline_sources[7][1200];
+    char inline_sources[12][1200];
     if (!have_rt) {
         bool have_root = find_source_root_for_runtime(root, sizeof(root));
         static const char* basic_sources[] = {
             "runtime/memory/arc.c", "runtime/memory/cycle_gc.c",
-            "runtime/memory/ownership.c", "runtime/object.c"
+            "runtime/memory/ownership.c", "runtime/memory/memory.c",
+            "runtime/memory/native_class.c", "runtime/object.c"
         };
         static const char* ai_sources[] = {
             "runtime/ai/core/tensor.c", "runtime/ai/core/autograd.c",

@@ -96,6 +96,11 @@ static void extend_inst_uses(Interval* iv, uint32_t n, MirInst* inst, int pos) {
         case MIR_BORROW_MUT:
             extend_use(iv, n, inst->as.transfer.source, pos);
             break;
+        case MIR_ARC_RETAIN:
+        case MIR_ARC_RELEASE:
+        case MIR_DROP:
+            extend_use(iv, n, inst->as.refop.ptr, pos);
+            break;
         case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
         case MIR_BAND: case MIR_BOR: case MIR_BXOR:
         case MIR_SHL: case MIR_SHR: case MIR_USHR:
@@ -152,7 +157,8 @@ static bool build_intervals(MirFunction* func, const MirLiveness* live,
             }
         }
         for (MirInst* inst = bb->first; inst; inst = inst->next) {
-            if (inst->opcode == MIR_CALL) {
+            if (inst->opcode == MIR_CALL || inst->opcode == MIR_OBJ_ALLOC ||
+                inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE) {
                 if (calls == call_cap) {
                     int* grown = (int*)realloc(calls_at, (size_t)(call_cap + 8) * sizeof(int));
                     if (!grown) {
@@ -268,58 +274,62 @@ bool mir_regalloc_run(MirFunction* func, MirRegAlloc* out) {
         out->loc[v].spill = -1;
     }
     memset(taken, 0, sizeof(taken));
-    for (int i = 0; i < n; i++) {
-        int kept = 0;
-        int reg;
-        for (int a = 0; a < active_n; a++) {
-            Interval* other = &intervals[active[a]];
-            if (other->end < intervals[i].start) {
-                const MirLoc* loc = &out->loc[other->value];
-                if (loc->kind == MIR_LOC_REG) taken[loc->reg] = 0;
-            } else {
-                active[kept++] = active[a];
-            }
-        }
-        active_n = kept;
-        reg = choose_reg(taken, intervals[i].crosses_call);
-        if (reg < 0) {
-            int victim = -1;
+    {
+        const char* spill_all = getenv("CASPRIX_DIRECT_SPILL_ALL");
+        int force_spill = spill_all && spill_all[0] && spill_all[0] != '0';
+        for (int i = 0; i < n; i++) {
+            int kept = 0;
+            int reg;
             for (int a = 0; a < active_n; a++) {
                 Interval* other = &intervals[active[a]];
-                const MirLoc* loc = &out->loc[other->value];
-                if (loc->kind != MIR_LOC_REG) continue;
-                if (intervals[i].crosses_call && !POOL_CALLEE[loc->reg]) continue;
-                if (victim < 0 || other->end > intervals[active[victim]].end) victim = a;
-            }
-            if (victim >= 0 && intervals[active[victim]].end > intervals[i].end) {
-                MirValueId spilled = intervals[active[victim]].value;
-                reg = out->loc[spilled].reg;
-                out->loc[spilled].kind = MIR_LOC_SPILL;
-                out->loc[spilled].spill = spill++;
-                out->loc[spilled].reg = -1;
-                taken[reg] = 0;
-                active[victim] = active[--active_n];
-            }
-        }
-        if (reg < 0) {
-            out->loc[intervals[i].value].kind = MIR_LOC_SPILL;
-            out->loc[intervals[i].value].spill = spill++;
-            out->loc[intervals[i].value].reg = -1;
-        } else {
-            out->loc[intervals[i].value].kind = MIR_LOC_REG;
-            out->loc[intervals[i].value].reg = reg;
-            out->loc[intervals[i].value].spill = -1;
-            taken[reg] = 1;
-            active[active_n++] = i;
-            if (POOL_CALLEE[reg]) {
-                int seen = 0;
-                for (int s = 0; s < out->save_count; s++) {
-                    if (out->save_reg[s] == reg) seen = 1;
+                if (other->end < intervals[i].start) {
+                    const MirLoc* loc = &out->loc[other->value];
+                    if (loc->kind == MIR_LOC_REG) taken[loc->reg] = 0;
+                } else {
+                    active[kept++] = active[a];
                 }
-                if (!seen && out->save_count < 8) {
-                    out->save_reg[out->save_count] = reg;
-                    out->save_name[out->save_count] = POOL[reg];
-                    out->save_count++;
+            }
+            active_n = kept;
+            reg = force_spill ? -1 : choose_reg(taken, intervals[i].crosses_call);
+            if (reg < 0) {
+                int victim = -1;
+                for (int a = 0; a < active_n; a++) {
+                    Interval* other = &intervals[active[a]];
+                    const MirLoc* loc = &out->loc[other->value];
+                    if (loc->kind != MIR_LOC_REG) continue;
+                    if (intervals[i].crosses_call && !POOL_CALLEE[loc->reg]) continue;
+                    if (victim < 0 || other->end > intervals[active[victim]].end) victim = a;
+                }
+                if (victim >= 0 && intervals[active[victim]].end > intervals[i].end) {
+                    MirValueId spilled = intervals[active[victim]].value;
+                    reg = out->loc[spilled].reg;
+                    out->loc[spilled].kind = MIR_LOC_SPILL;
+                    out->loc[spilled].spill = spill++;
+                    out->loc[spilled].reg = -1;
+                    taken[reg] = 0;
+                    active[victim] = active[--active_n];
+                }
+            }
+            if (reg < 0) {
+                out->loc[intervals[i].value].kind = MIR_LOC_SPILL;
+                out->loc[intervals[i].value].spill = spill++;
+                out->loc[intervals[i].value].reg = -1;
+            } else {
+                out->loc[intervals[i].value].kind = MIR_LOC_REG;
+                out->loc[intervals[i].value].reg = reg;
+                out->loc[intervals[i].value].spill = -1;
+                taken[reg] = 1;
+                active[active_n++] = i;
+                if (POOL_CALLEE[reg]) {
+                    int seen = 0;
+                    for (int s = 0; s < out->save_count; s++) {
+                        if (out->save_reg[s] == reg) seen = 1;
+                    }
+                    if (!seen && out->save_count < 8) {
+                        out->save_reg[out->save_count] = reg;
+                        out->save_name[out->save_count] = POOL[reg];
+                        out->save_count++;
+                    }
                 }
             }
         }

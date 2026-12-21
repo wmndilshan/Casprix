@@ -90,6 +90,14 @@ static bool collect_inst(MirInst* inst, uint64_t* use, uint64_t* def, uint32_t w
         case MIR_BORROW_MUT:
             note_use(use, def, words, inst->as.transfer.source);
             break;
+        case MIR_ARC_RETAIN:
+        case MIR_ARC_RELEASE:
+        case MIR_DROP:
+            note_use(use, def, words, inst->as.refop.ptr);
+            break;
+        case MIR_OBJ_ALLOC:
+        case MIR_CONST_NULL:
+            break;
         case MIR_ZEXT:
         case MIR_SEXT:
         case MIR_TRUNC:
