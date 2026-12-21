@@ -315,30 +315,6 @@ static MirType* lower_symbol_closure_invoke_type(MirLowerCtx* ctx, Symbol* symbo
     return mir_type_func(ctx->module, ret_type, params, total_params);
 }
 
-static MirType* lower_lambda_closure_handle_type(MirLowerCtx* ctx, LambdaExpr* lam) {
-    MirType** fields;
-    MirType* record_type;
-    char closure_name[128];
-    int field_count;
-
-    if (!lam || lam->capture_count <= 0) {
-        return mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
-    }
-
-    field_count = lam->capture_count + 1;
-    fields = (MirType**)mir_arena_alloc(ctx->module->arena,
-                                        field_count * sizeof(MirType*));
-    fields[0] = lower_lambda_invoke_type(ctx, lam);
-    for (int i = 0; i < lam->capture_count; i++) {
-        DataType capture_type = lam->captured_types ? lam->captured_types[i] : TYPE_I64;
-        fields[i + 1] = lower_capture_param_type(ctx, capture_type);
-    }
-
-    snprintf(closure_name, sizeof(closure_name), "__closure_%d", lam->closure_id);
-    record_type = mir_type_struct(ctx->module, closure_name, fields, field_count);
-    return mir_type_ptr(ctx->module, record_type);
-}
-
 static MirType* lower_symbol_closure_handle_type(MirLowerCtx* ctx, Symbol* symbol) {
     MirType** fields;
     MirType* record_type;
