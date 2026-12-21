@@ -51,7 +51,9 @@ remains rejected.
   cycle 2/0/2, returned object 11/0/1, nested fields 12/0/2,
   constructor 6/0/1. The middle number is the live-object delta.
 - Previous unit regressions: regalloc 31, CFG 579, ABI 332, call 159,
-  memory 359, integer 1438.
+  memory 359, integer 1438. `CASPRIX_DIRECT_SPILL_ALL=1` skips two
+  register-home checks, so a contaminated environment reports 29. The
+  recorded 31 is the allocator-enabled count.
 
 ## WSL System V evidence
 
@@ -90,7 +92,45 @@ with sanitizers.
 
 ## Independent export rebuild
 
-Export evidence is recorded after the committed candidate is rebuilt.
+The committed tree `2b883921cb9de4a6356247c51ac5a41449df4b6c` at
+`7a10070e9ddce5f8fe64ac8e97b2ce46289c8a80` was exported with
+`git checkout-index` to `d:\Nuwan\casprix-verify\managed-candidate`.
+Key runtime, emitter, test, and CMake files matched the working tree.
+
+Windows rebuild of that export:
+
+- `test_native_class` passed
+- `test_arc_gc`: 36 passed
+- constructed ownership: 32 passed, spill-all 32 passed
+- source differentials: 56 valid cells, 58 rejected cells
+- previous unit regressions: regalloc 31, CFG 579, ABI 332, call 159,
+  memory 359
+- integer first run: 1432 passed, 6 failed with `observe=-3`
+- integer isolation rerun: 1415 passed, 23 failed with `observe=-3`
+- a manual link of one failed observe case succeeded and printed the
+  expected value
+- integer second isolation rerun: 1438 passed, 0 failed
+
+The `observe=-3` failures are host `link_objs` failures. They match the
+earlier Windows integer flake and are not treated as ownership or integer
+semantic defects.
+
+WSL rebuild of that export:
+
+- the same ownership, oracle, and source suites passed
+- previous unit regressions: regalloc 31, CFG 571, ABI 332, call 159,
+  memory 359, integer 1438
+
+## Verdicts
+
+```text
+BASELINE_INTEGRATION_VERIFIED
+MANAGED_OWNERSHIP_CONTRACT_VERIFIED
+DIRECT_NATIVE_ARC_VERIFIED_WITH_LIMITATIONS
+OBJECT_LIFECYCLE_VERIFIED_WITH_LIMITATIONS
+CYCLE_COLLECTION_VERIFIED_WITH_LIMITATIONS
+MERGE_BLOCKED
+```
 
 ## Limitations
 

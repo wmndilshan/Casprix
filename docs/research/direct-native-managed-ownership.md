@@ -262,7 +262,17 @@ ctest --test-dir build/dev -R "test_native_class|compiler_mir_x86_64_direct_own|
 ```
 
 Set `CASPRIX_RUNTIME_LIB` to the built `libcasprix_runtime.a` when compiling
-direct-native programs outside CTest.
+direct-native programs outside CTest. Clear `CASPRIX_DIRECT_SPILL_ALL`
+before running `test_mir_regalloc`; that variable is only for the
+spill-all ownership check.
+
+The independent export used:
+
+```bash
+git checkout-index -a -f --prefix=../casprix-verify/managed-candidate/
+```
+
+`git archive` is not used because `tests/` is export-ignored.
 
 System V and sanitizer rebuilds used a Linux home-directory build tree so
 the artifacts survived WSL restarts. Sanitizer configuration:
