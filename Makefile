@@ -164,6 +164,7 @@ MIR_SOURCES = \
     $(SRC_DIR)/compiler/ir/mir_liveness.c \
     $(SRC_DIR)/compiler/ir/mir_regalloc.c \
     $(SRC_DIR)/compiler/ir/mir_x86_64_direct.c \
+    $(SRC_DIR)/compiler/ir/mir_x86_64_direct_frame.c \
     $(SRC_DIR)/compiler/ir/mir_c_backend.c \
     $(SRC_DIR)/compiler/ir/mir_mem2reg.c \
     $(SRC_DIR)/compiler/ir/mir_inline.c \

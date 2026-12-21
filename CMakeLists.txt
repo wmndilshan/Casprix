@@ -220,6 +220,7 @@ set(MIR_SOURCES
     src/compiler/ir/mir_liveness.c
     src/compiler/ir/mir_regalloc.c
     src/compiler/ir/mir_x86_64_direct.c
+    src/compiler/ir/mir_x86_64_direct_frame.c
     src/compiler/ir/mir_c_backend.c
     src/compiler/ir/mir_mem2reg.c
     src/compiler/ir/mir_inline.c

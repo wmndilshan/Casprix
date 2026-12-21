@@ -415,6 +415,7 @@ set(_CASPRIX_MIR_DIRECT_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_liveness.c
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_regalloc.c
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_x86_64_direct.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_x86_64_direct_frame.c
 )
 
 function(casprix_configure_cvm_test target_name)
