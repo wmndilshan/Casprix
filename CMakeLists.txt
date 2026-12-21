@@ -346,7 +346,7 @@ if(BUILD_RUNTIME)
     endforeach()
 
     # Memory subsystem
-    foreach(_f arc ownership cycle_gc memory gc region refcount tlocal_heap)
+    foreach(_f arc ownership cycle_gc memory gc region refcount tlocal_heap native_class)
         if(EXISTS "${CMAKE_SOURCE_DIR}/runtime/memory/${_f}.c")
             list(APPEND RUNTIME_SOURCES "runtime/memory/${_f}.c")
         endif()
