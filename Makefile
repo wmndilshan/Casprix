@@ -159,9 +159,14 @@ MIR_SOURCES = \
     $(SRC_DIR)/compiler/ir/mir_consteval.c \
     $(SRC_DIR)/compiler/ir/mir_borrow.c \
     $(SRC_DIR)/compiler/ir/mir_backend.c \
+    $(SRC_DIR)/compiler/ir/mir_backend_caps.c \
+    $(SRC_DIR)/compiler/ir/mir_liveness.c \
+    $(SRC_DIR)/compiler/ir/mir_regalloc.c \
+    $(SRC_DIR)/compiler/ir/mir_x86_64_direct.c \
     $(SRC_DIR)/compiler/ir/mir_c_backend.c \
     $(SRC_DIR)/compiler/ir/mir_mem2reg.c \
     $(SRC_DIR)/compiler/ir/mir_inline.c \
+    $(SRC_DIR)/compiler/ir/mir_pipeline.c \
     $(SRC_DIR)/compiler/ir/mir_async.c \
     $(SRC_DIR)/compiler/ir/mir_regex.c
 

@@ -299,18 +299,30 @@ if(BUILD_COMPILER)
     # later in this file. _GNU_SOURCE (needed by jit_bridge.c for
     # MAP_ANONYMOUS) comes from casprix_compile_options.
     set(CASPRIX_CVM_EXEC_SOURCES
-        runtime/vm/cvm_engine.c
-        runtime/vm/jit_bridge.c
-        runtime/io/direct_io.c
-        runtime/io/fast_format.c
-        runtime/memory/arc.c
-        runtime/memory/cycle_gc.c
-        runtime/memory/memory.c
-        runtime/memory/ownership.c
-        runtime/memory/tlocal_heap.c
+        ${CMAKE_SOURCE_DIR}/runtime/vm/cvm_engine.c
+        ${CMAKE_SOURCE_DIR}/runtime/vm/jit_bridge.c
+        ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
+        ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/cycle_gc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/memory.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/ownership.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/tlocal_heap.c
     )
 
-    add_executable(casprix src/main.c ${CASPRIX_CVM_EXEC_SOURCES})
+    add_library(casprix_cvm_exec_objs OBJECT ${CASPRIX_CVM_EXEC_SOURCES})
+    target_include_directories(casprix_cvm_exec_objs PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory
+    )
+    target_link_libraries(casprix_cvm_exec_objs PRIVATE
+        casprix_compile_options
+        casprix_include_dirs
+    )
+
+    add_executable(casprix src/main.c $<TARGET_OBJECTS:casprix_cvm_exec_objs>)
     target_include_directories(casprix PRIVATE
         ${CMAKE_SOURCE_DIR}/runtime
         ${CMAKE_SOURCE_DIR}/runtime/memory
