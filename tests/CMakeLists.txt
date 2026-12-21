@@ -13,6 +13,7 @@ set(RUNTIME_TEST_SRCS
     runtime/test_scheduler.c
     runtime/test_networking.c
     runtime/test_arc_gc.c
+    runtime/test_native_class.c
     runtime/benchmark.c
 )
 
@@ -812,14 +813,37 @@ if(BUILD_COMPILER AND TARGET casprix)
     set_tests_properties(compiler_mir_native_direct_mem PROPERTIES
         TIMEOUT 3600 LABELS "compiler;native;mir;backend")
 
+    add_test(NAME compiler_mir_native_direct_own
+        COMMAND ${CMAKE_COMMAND}
+            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
+            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/mir_native_direct_own
+            -DHOST_WINDOWS=${WIN32}
+            -DNASM_EXE=${CMAKE_ASM_NASM_COMPILER}
+            -DC_COMPILER=${CMAKE_C_COMPILER}
+            -DRUNTIME_LIB=$<TARGET_FILE:casprix_runtime>
+            -DSANITIZER_FLAGS=${CASPRIX_SANITIZER_FLAGS}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_mir_native_direct_own.cmake)
+    if(BUILD_RUNTIME AND TARGET casprix_runtime)
+        set_tests_properties(compiler_mir_native_direct_own PROPERTIES
+            ENVIRONMENT "CASPRIX_RUNTIME_LIB=$<TARGET_FILE:casprix_runtime>;CASPRIX_SOURCE_ROOT=${CMAKE_SOURCE_DIR}")
+    endif()
+    set_tests_properties(compiler_mir_native_direct_own PROPERTIES
+        TIMEOUT 1800 LABELS "compiler;native;mir;backend")
+
     if(BUILD_COMPILER)
         file(TO_CMAKE_PATH "${CMAKE_C_COMPILER}" _direct_cfg_cc)
         file(TO_CMAKE_PATH "${CMAKE_ASM_NASM_COMPILER}" _direct_cfg_nasm)
         file(TO_CMAKE_PATH "${CMAKE_BINARY_DIR}/ctest/mir_direct_cfg" _direct_cfg_out)
+        file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/tests/compiler/own_observe.c" _direct_own_observe)
+        file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/runtime" _direct_runtime_inc)
         file(WRITE "${CMAKE_BINARY_DIR}/mir_direct_cfg_paths.h"
             "#define NASM_EXE \"${_direct_cfg_nasm}\"\n"
             "#define CC_EXE \"${_direct_cfg_cc}\"\n"
-            "#define CFG_OUT_DIR \"${_direct_cfg_out}\"\n")
+            "#define CFG_OUT_DIR \"${_direct_cfg_out}\"\n"
+            "#define OWN_OBSERVE \"${_direct_own_observe}\"\n"
+            "#define RUNTIME_INC \"${_direct_runtime_inc}\"\n"
+            "#define SANITIZER_FLAGS \"${CASPRIX_SANITIZER_FLAGS}\"\n")
         add_executable(test_mir_x86_64_direct_cfg
             compiler/test_mir_x86_64_direct_cfg.c)
         target_include_directories(test_mir_x86_64_direct_cfg PRIVATE "${CMAKE_BINARY_DIR}")
@@ -876,6 +900,19 @@ if(BUILD_COMPILER AND TARGET casprix)
         add_test(NAME compiler_mir_x86_64_direct_mem COMMAND test_mir_x86_64_direct_mem)
         set_tests_properties(compiler_mir_x86_64_direct_mem PROPERTIES
             TIMEOUT 900 LABELS "compiler;native;mir;backend")
+        add_executable(test_mir_x86_64_direct_own
+            compiler/test_mir_x86_64_direct_own.c)
+        target_include_directories(test_mir_x86_64_direct_own PRIVATE "${CMAKE_BINARY_DIR}")
+        target_link_libraries(test_mir_x86_64_direct_own PRIVATE
+            casprix_compiler casprix_compile_options casprix_include_dirs
+            $<$<NOT:$<BOOL:${MSVC}>>:m>)
+        add_test(NAME compiler_mir_x86_64_direct_own COMMAND test_mir_x86_64_direct_own)
+        set_tests_properties(compiler_mir_x86_64_direct_own PROPERTIES
+            TIMEOUT 600 LABELS "compiler;native;mir;backend")
+        if(BUILD_RUNTIME AND TARGET casprix_runtime)
+            set_tests_properties(compiler_mir_x86_64_direct_own PROPERTIES
+                ENVIRONMENT "CASPRIX_RUNTIME_LIB=$<TARGET_FILE:casprix_runtime>")
+        endif()
     endif()
 
     # Permanent negative: conditional move then use after join (use-after-move).

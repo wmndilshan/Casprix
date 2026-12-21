@@ -1571,9 +1571,9 @@ static void test_rejections(void) {
     expect_reject("abi_param_id", module, "distinct SSA");
 
     module = module_with_main(&i64, &b);
-    (void)mir_build_obj_alloc(&b, "Box", 16);
+    (void)mir_build_obj_alloc(&b, "$var", 16);
     mir_build_ret(&b, mir_build_const_int(&b, 1, i64));
-    expect_reject("abi_managed", module, "object.alloc");
+    expect_reject("abi_managed", module, "managed object allocation");
 
     module = module_with_main(&i64, &b);
     param.name = "p";
