@@ -127,4 +127,70 @@ func main() -> int {
 }"
 14)
 
+# 70 managed elements — exceeds the historical 64-offset cap!
+set(elems70 "")
+foreach(i RANGE 0 69)
+    if(i GREATER 0)
+        string(APPEND elems70 ", ")
+    endif()
+    string(APPEND elems70 "n")
+endforeach()
+run_array_case(managed_70_elems
+"class Node {
+    mut val: int
+}
+func main() -> int {
+    let n = new Node()
+    n.val = 19
+    let arr = [${elems70}]
+    return n.val
+}"
+19)
+
+# Negative runtime bounds-check tests (must trap on CVM and abort on native).
+function(run_oob_case name source)
+    set(input "${OUTPUT_DIR}/${name}.cpx")
+    file(WRITE "${input}" "${source}\n")
+
+    execute_process(COMMAND "${CASPRIX_EXE}" --execute -O0 "${input}"
+        WORKING_DIRECTORY "${SOURCE_ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+    if(NOT errv MATCHES "out of bounds")
+        message(FATAL_ERROR "${name} CVM did not report out of bounds (rc=${rc}):\n${errv}\n${outv}")
+    endif()
+
+    set(direct_base "${OUTPUT_DIR}/${name}_direct")
+    execute_process(COMMAND "${CASPRIX_EXE}" --mir-native-direct -O0
+            -o "${direct_base}" "${input}"
+        WORKING_DIRECTORY "${SOURCE_ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 120)
+    if(NOT rc EQUAL 0)
+        message(FATAL_ERROR "${name} direct compile failed (${rc}):\n${errv}\n${outv}")
+    endif()
+    execute_process(COMMAND "${direct_base}${EXE_SUFFIX}"
+        WORKING_DIRECTORY "${SOURCE_ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
+    if(rc EQUAL 0 OR NOT errv MATCHES "out of bounds")
+        message(FATAL_ERROR "${name} direct did not abort out of bounds (rc=${rc}):\n${errv}\n${outv}")
+    endif()
+endfunction()
+
+run_oob_case(oob_pos
+"func main() -> int {
+    let a = [1, 2, 3]
+    return a[3]
+}")
+
+run_oob_case(oob_neg
+"func main() -> int {
+    let a = [1, 2, 3]
+    return a[-1]
+}")
+
+run_oob_case(oob_empty
+"func main() -> int {
+    let a = []
+    return a[0]
+}")
+
 message("managed arrays cross-backend regression passed")

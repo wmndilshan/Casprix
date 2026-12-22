@@ -369,7 +369,7 @@ if(BUILD_RUNTIME)
     endforeach()
 
     # Memory subsystem
-    foreach(_f arc ownership cycle_gc memory gc region refcount tlocal_heap native_class native_string)
+    foreach(_f arc ownership cycle_gc memory gc region refcount tlocal_heap native_class native_string native_array)
         if(EXISTS "${CMAKE_SOURCE_DIR}/runtime/memory/${_f}.c")
             list(APPEND RUNTIME_SOURCES "runtime/memory/${_f}.c")
         endif()
@@ -562,6 +562,7 @@ if(BUILD_RUNTIME)
         runtime/memory/tlocal_heap.c
         runtime/memory/native_class.c
         runtime/memory/native_string.c
+        runtime/memory/native_array.c
         runtime/object.c
         src/support/arena.c
         runtime/stdlib/string_ops.c

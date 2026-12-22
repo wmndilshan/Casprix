@@ -641,6 +641,21 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             return emit_store_id(em->out, inst->result);
         }
         case MIR_OBJ_ALLOC: {
+            if (inst->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY &&
+                inst->as.obj_alloc.array_elem_size > 0) {
+                char line[96];
+                em->saw_alloc = true;
+                if ((int)snprintf(line, sizeof(line), "    mov rax, %" PRId64 "\n",
+                                  inst->as.obj_alloc.array_length) < 0) return false;
+                if (!stage_reg_arg(em, 0, line)) return false;
+                if ((int)snprintf(line, sizeof(line), "    mov eax, %d\n",
+                                  inst->as.obj_alloc.array_elem_size) < 0) return false;
+                if (!stage_reg_arg(em, 1, line)) return false;
+                if ((int)snprintf(line, sizeof(line), "    mov eax, %d\n",
+                                  inst->as.obj_alloc.managed_elements ? 1 : 0) < 0) return false;
+                if (!stage_reg_arg(em, 2, line)) return false;
+                return emit_runtime_call(em, "casprix_native_array_alloc", 3, inst->result);
+            }
             char name_label[40];
             char off_label[40];
             char line[96];

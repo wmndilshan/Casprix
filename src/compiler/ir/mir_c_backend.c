@@ -442,6 +442,7 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
      * compile generated C with only a print shim. */
     if (data->uses_managed) {
         fprintf(data->out, "void* casprix_native_obj_alloc(int32_t size, int32_t n_managed, const int32_t* offsets, const char* name);\n");
+        fprintf(data->out, "void* casprix_native_array_alloc(int64_t length, int32_t elem_size, int32_t managed_elems);\n");
         fprintf(data->out, "void casprix_native_arc_retain(void* obj);\n");
         fprintf(data->out, "void casprix_native_arc_release(void* obj);\n");
         fprintf(data->out, "int casprix_native_collect_cycles(void);\n");
@@ -694,6 +695,16 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             break;
         }
         case MIR_OBJ_ALLOC: {
+            if (inst->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY &&
+                inst->as.obj_alloc.array_elem_size > 0) {
+                fprintf(data->out,
+                        "    cpx_v%u = casprix_native_array_alloc(%lldLL, %d, %d);\n",
+                        inst->result,
+                        (long long)inst->as.obj_alloc.array_length,
+                        inst->as.obj_alloc.array_elem_size,
+                        inst->as.obj_alloc.managed_elements ? 1 : 0);
+                break;
+            }
             const char* cls = inst->as.obj_alloc.class_name
                 ? inst->as.obj_alloc.class_name : "Object";
             int count = inst->as.obj_alloc.managed_field_count;

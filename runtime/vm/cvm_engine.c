@@ -327,6 +327,9 @@ static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
                                      const char* class_name,
                                      const int* managed_offsets,
                                      int n_managed);
+static void* cvm_heap_object_alloc_array(CvmState* vm, int64_t length,
+                                         int32_t elem_size,
+                                         bool managed_elements);
 static void cvm_heap_object_untrack(CvmState* vm, void* obj);
 static void cvm_arc_release_managed(CvmState* vm, void* obj);
 static MemoryManager* cvm_mm(void);
@@ -1053,11 +1056,19 @@ op_store: {
 }
 
 op_obj_alloc: {
-    int sz = inst->as.obj_alloc.size > 0 ? inst->as.obj_alloc.size : 64;
-    void* mem = cvm_heap_object_alloc_ex(vm, (size_t)sz,
-                                         inst->as.obj_alloc.class_name,
-                                         inst->as.obj_alloc.managed_offsets,
-                                         inst->as.obj_alloc.managed_field_count);
+    void* mem;
+    if (inst->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY &&
+        inst->as.obj_alloc.array_elem_size > 0) {
+        mem = cvm_heap_object_alloc_array(vm, inst->as.obj_alloc.array_length,
+                                          inst->as.obj_alloc.array_elem_size,
+                                          inst->as.obj_alloc.managed_elements);
+    } else {
+        int sz = inst->as.obj_alloc.size > 0 ? inst->as.obj_alloc.size : 64;
+        mem = cvm_heap_object_alloc_ex(vm, (size_t)sz,
+                                       inst->as.obj_alloc.class_name,
+                                       inst->as.obj_alloc.managed_offsets,
+                                       inst->as.obj_alloc.managed_field_count);
+    }
     if (CVM_UNLIKELY(!mem)) {
         vm->trap_code = 1;
         goto done;
@@ -1303,11 +1314,19 @@ done:
                     break;
                 }
                 case MIR_OBJ_ALLOC: {
-                    int sz = inst->as.obj_alloc.size > 0 ? inst->as.obj_alloc.size : 64;
-                    void* mem = cvm_heap_object_alloc_ex(vm, (size_t)sz,
-                                                         inst->as.obj_alloc.class_name,
-                                                         inst->as.obj_alloc.managed_offsets,
-                                                         inst->as.obj_alloc.managed_field_count);
+                    void* mem;
+                    if (inst->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY &&
+                        inst->as.obj_alloc.array_elem_size > 0) {
+                        mem = cvm_heap_object_alloc_array(vm, inst->as.obj_alloc.array_length,
+                                                          inst->as.obj_alloc.array_elem_size,
+                                                          inst->as.obj_alloc.managed_elements);
+                    } else {
+                        int sz = inst->as.obj_alloc.size > 0 ? inst->as.obj_alloc.size : 64;
+                        mem = cvm_heap_object_alloc_ex(vm, (size_t)sz,
+                                                       inst->as.obj_alloc.class_name,
+                                                       inst->as.obj_alloc.managed_offsets,
+                                                       inst->as.obj_alloc.managed_field_count);
+                    }
                     if (!mem) { vm->trap_code = 1; goto done_sw; }
                     SET(inst->result, (CvmReg)(uintptr_t)mem);
                     break;
@@ -1576,6 +1595,26 @@ static CvmReg cvm_dispatch_call(CvmState* vm, CvmFrame* caller_frame,
             return 0;
         }
         args[i] = caller_frame->regs[aid];
+    }
+
+    /* Checked heap-array bounds helper traps cleanly inside CVM instead of
+     * aborting the host process. */
+    if (func_name && strcmp(func_name, "casprix_native_array_bounds_check") == 0) {
+        const void* arr = (actual > 0) ? (const void*)(uintptr_t)args[0] : NULL;
+        int64_t idx = (actual > 1) ? (int64_t)args[1] : -1;
+        if (!arr) {
+            cvm_diag(vm, "[CVM] array index out of bounds (null array)\n");
+            vm->trap_code = 7;
+            return 0;
+        }
+        int64_t len = *(const int64_t*)((const char*)arr + 8);
+        if (idx < 0 || idx >= len) {
+            cvm_diag(vm, "[CVM] array index out of bounds (index=%lld, len=%lld)\n",
+                     (long long)idx, (long long)len);
+            vm->trap_code = 7;
+            return 0;
+        }
+        return 0;
     }
 
     /* Host intrinsics take priority over in-module resolution. */
@@ -1935,6 +1974,163 @@ static CvmClassInfo* cvm_class_info_get(const char* name, int size,
     return info;
 }
 
+static void cvm_array_scan(void* obj, void (*visit)(void* field_ptr)) {
+    CvmObjHeader* hdr;
+    int64_t len;
+    if (!obj || !visit) return;
+    hdr = *(CvmObjHeader**)obj;
+    if (!hdr || !hdr->info || !hdr->info->n_managed) return;
+    len = *(const int64_t*)((const char*)obj + 8);
+    for (int64_t i = 0; i < len; i++) {
+        void* child = *(void**)((char*)obj + 16 + (size_t)i * sizeof(void*));
+        if (child) visit(child);
+    }
+}
+
+static void cvm_array_cycle_clear(void* obj, void (*collect_white_child)(void* child)) {
+    CvmObjHeader* hdr;
+    int64_t len;
+    if (!obj) return;
+    hdr = *(CvmObjHeader**)obj;
+    if (!hdr || !hdr->info || !hdr->info->n_managed) return;
+    len = *(const int64_t*)((const char*)obj + 8);
+    for (int64_t i = 0; i < len; i++) {
+        void** slot = (void**)((char*)obj + 16 + (size_t)i * sizeof(void*));
+        void* child = *slot;
+        ArcHeader* ch;
+        *slot = NULL;
+        if (!child) continue;
+        ch = arc_get_header(child);
+        if (!ch) continue;
+        if (ch->color == ARC_COLOR_WHITE) {
+            if (collect_white_child) collect_white_child(child);
+            continue;
+        }
+        if (arc_is_deallocating(child) || arc_strong_count(child) <= 0) continue;
+        if (hdr->owner_vm && !ch->destructor && arc_strong_count(child) <= 1)
+            cvm_heap_object_untrack(hdr->owner_vm, child);
+        (void)arc_release_survived(child);
+    }
+}
+
+static void cvm_array_dtor(void* obj) {
+    CvmObjHeader* hdr;
+    CvmClassInfo* info;
+    CvmState* owner_vm;
+    int64_t len;
+    bool cycle_finalize;
+    if (!obj) return;
+    cycle_finalize = arc_is_cycle_finalizing(obj);
+    hdr = *(CvmObjHeader**)obj;
+    if (!hdr) return;
+    info = hdr->info;
+    owner_vm = hdr->owner_vm;
+    hdr->owner_vm = NULL;
+    len = *(const int64_t*)((const char*)obj + 8);
+    *(CvmObjHeader**)obj = NULL;
+    if (owner_vm) {
+        cvm_live_alloc_untrack(owner_vm, obj);
+        cvm_heap_object_untrack(owner_vm, obj);
+    }
+    free(hdr);
+    if (!info) return;
+    if (info->n_managed && !cycle_finalize) {
+        for (int64_t i = 0; i < len; i++) {
+            void** slot = (void**)((char*)obj + 16 + (size_t)i * sizeof(void*));
+            void* child = *slot;
+            *slot = NULL;
+            if (!child) continue;
+            if (owner_vm) {
+                ArcHeader* ch = arc_get_header(child);
+                if ((!ch || !ch->destructor) && arc_strong_count(child) <= 1)
+                    cvm_heap_object_untrack(owner_vm, child);
+            }
+            mem_arc_release(cvm_mm(), child);
+        }
+    }
+    cvm_class_info_release(info);
+}
+
+static void* cvm_heap_object_alloc_array(CvmState* vm, int64_t length,
+                                         int32_t elem_size,
+                                         bool managed_elements) {
+    CvmClassInfo* info;
+    CvmObjHeader* hdr;
+    void* mem;
+    size_t total_bytes;
+    int managed_flag = managed_elements ? 1 : 0;
+    if (length < 0 || elem_size <= 0 ||
+        (managed_elements && elem_size != (int32_t)sizeof(void*)) ||
+        (uint64_t)length > (SIZE_MAX - 16u) / (size_t)elem_size) {
+        cvm_diag(vm, "[CVM] invalid heap array allocation (len=%lld, elem=%d)\n",
+                 (long long)length, elem_size);
+        vm->trap_code = CVM_TRAP_INVALID_OBJECT_LAYOUT;
+        return NULL;
+    }
+    total_bytes = 16u + (size_t)length * (size_t)elem_size;
+    info = NULL;
+    for (CvmClassInfo* it = g_cvm_class_infos; it; it = it->next) {
+        if (it->name && strcmp(it->name, "$array") == 0 &&
+            it->size == elem_size && it->n_managed == managed_flag) {
+            if (it->object_refs == SIZE_MAX) return NULL;
+            it->object_refs++;
+            info = it;
+            break;
+        }
+    }
+    if (!info) {
+        info = (CvmClassInfo*)calloc(1, sizeof(CvmClassInfo));
+        if (!info) return NULL;
+        info->name = (char*)malloc(7);
+        if (!info->name) { free(info); return NULL; }
+        memcpy(info->name, "$array", 7);
+        info->size = elem_size;
+        info->n_managed = managed_flag;
+        info->object_refs = 1;
+        info->field_offsets = NULL;
+        info->next = g_cvm_class_infos;
+        g_cvm_class_infos = info;
+    }
+    if (managed_elements && length > 0) {
+        mem = arc_alloc_full(total_bytes, cvm_array_dtor, cvm_array_scan);
+        if (mem) arc_set_cycle_clear(mem, cvm_array_cycle_clear);
+    } else {
+        mem = arc_alloc_full(total_bytes, cvm_array_dtor, NULL);
+        if (mem) arc_mark_acyclic(mem);
+    }
+    if (!mem) {
+        cvm_class_info_release(info);
+        return NULL;
+    }
+    hdr = (CvmObjHeader*)calloc(1, sizeof(CvmObjHeader));
+    if (!hdr) {
+        arc_release(mem);
+        cvm_class_info_release(info);
+        return NULL;
+    }
+    hdr->info = info;
+    hdr->owner_vm = vm;
+    *(CvmObjHeader**)mem = hdr;
+    *(int64_t*)((char*)mem + 8) = length;
+    if (vm->heap_obj_count >= vm->heap_obj_cap) {
+        int new_cap = vm->heap_obj_cap ? vm->heap_obj_cap * 2 : 16;
+        void** grown = (void**)realloc(vm->heap_objs, (size_t)new_cap * sizeof(void*));
+        if (!grown) { arc_release(mem); return NULL; }
+        vm->heap_objs = grown;
+        vm->heap_obj_cap = new_cap;
+    }
+    vm->heap_objs[vm->heap_obj_count++] = mem;
+    if (vm->live_alloc_count >= vm->live_alloc_cap) {
+        int new_cap = vm->live_alloc_cap ? vm->live_alloc_cap * 2 : 16;
+        void** grown = (void**)realloc(vm->live_allocs, (size_t)new_cap * sizeof(void*));
+        if (!grown) { cvm_heap_object_untrack(vm, mem); arc_release(mem); return NULL; }
+        vm->live_allocs = grown;
+        vm->live_alloc_cap = new_cap;
+    }
+    vm->live_allocs[vm->live_alloc_count++] = mem;
+    return mem;
+}
+
 static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
                                      const char* class_name,
                                      const int* managed_offsets,
@@ -2034,7 +2230,7 @@ void cvm_state_destroy(CvmState* vm) {
         CvmObjHeader* hdr;
         if (!obj) continue;
         ah = arc_get_header(obj);
-        if (!ah || ah->destructor != cvm_class_dtor) continue;
+        if (!ah || (ah->destructor != cvm_class_dtor && ah->destructor != cvm_array_dtor)) continue;
         hdr = *(CvmObjHeader**)obj;
         if (hdr && hdr->owner_vm == vm)
             hdr->owner_vm = NULL;

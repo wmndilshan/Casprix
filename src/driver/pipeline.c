@@ -216,8 +216,8 @@ static const char* const k_inline_runtime_sources[] = {
     "runtime/memory/arc.c", "runtime/memory/cycle_gc.c",
     "runtime/memory/ownership.c", "runtime/memory/memory.c",
     "runtime/memory/tlocal_heap.c", "runtime/memory/native_class.c",
-    "runtime/memory/native_string.c", "runtime/object.c",
-    "src/support/arena.c", "runtime/stdlib/string_ops.c"
+    "runtime/memory/native_string.c", "runtime/memory/native_array.c",
+    "runtime/object.c", "src/support/arena.c", "runtime/stdlib/string_ops.c"
 };
 
 static const char* const k_inline_ai_sources[] = {
@@ -248,7 +248,7 @@ static void append_inline_runtime_includes(DriverArgv* args, const char* root,
 
 static void append_inline_runtime_sources(DriverArgv* args, const char* root,
                                           bool have_root, bool include_ai,
-                                          char source_bufs[13][1200]) {
+                                          char source_bufs[14][1200]) {
     size_t basic_count = sizeof(k_inline_runtime_sources) / sizeof(k_inline_runtime_sources[0]);
     size_t ai_count = include_ai
         ? sizeof(k_inline_ai_sources) / sizeof(k_inline_ai_sources[0])
@@ -784,7 +784,7 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
                 const char* opt_flags = g_config.optimize ? "-O2" : "-g";
                 char rt_path[1024] = "";
                 char root[1024] = "";
-                char inline_sources[13][1200];
+                char inline_sources[14][1200];
                 char inc_bufs[3][1200];
                 bool have_root = false;
                 bool is_managed_rt = false;
@@ -1213,7 +1213,7 @@ int pipeline_link(const char* obj_file_path, const char* asm_file_path,
 #endif
 
     char root[1024] = "";
-    char inline_sources[13][1200];
+    char inline_sources[14][1200];
     char inc_bufs[3][1200];
     if (!have_rt) {
         bool have_root = find_source_root_for_runtime(root, sizeof(root));

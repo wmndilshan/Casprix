@@ -387,9 +387,17 @@ static bool direct_alloc_supported(const MirInst* inst, bool check_direct_name) 
                 if (!name || !name[0] || name[0] == '$' || name[0] == '_') return false;
             }
             return direct_managed_layout_ok(size, offsets, count);
-        case MIR_ALLOC_ARRAY:
-            if (count > 64) return false;
-            return size >= 16 && direct_managed_layout_ok(size, offsets, count);
+        case MIR_ALLOC_ARRAY: {
+            int64_t len = inst->as.obj_alloc.array_length;
+            int32_t esz = inst->as.obj_alloc.array_elem_size;
+            if (esz == 0 && len == 0) {
+                /* Legacy constructed MIR fixture fallback using raw size/offsets. */
+                if (count > 64) return false;
+                return size >= 16 && direct_managed_layout_ok(size, offsets, count);
+            }
+            if (len < 0 || esz != 8) return false;
+            return (uint64_t)len <= (SIZE_MAX - 16u) / 8u;
+        }
         case MIR_ALLOC_CLOSURE:
         case MIR_ALLOC_VAR:
         default:

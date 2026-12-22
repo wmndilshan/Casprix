@@ -15,6 +15,7 @@ set(RUNTIME_TEST_SRCS
     runtime/test_arc_gc.c
     runtime/test_native_class.c
     runtime/test_native_string.c
+    runtime/test_native_array.c
     runtime/test_managed_graph.c
     runtime/test_arc_robust.c
     runtime/benchmark.c

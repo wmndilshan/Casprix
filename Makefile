@@ -247,7 +247,8 @@ RUNTIME_MEMORY = \
     $(RUNTIME_DIR)/memory/refcount.c \
     $(RUNTIME_DIR)/memory/tlocal_heap.c \
     $(RUNTIME_DIR)/memory/native_class.c \
-    $(RUNTIME_DIR)/memory/native_string.c
+    $(RUNTIME_DIR)/memory/native_string.c \
+    $(RUNTIME_DIR)/memory/native_array.c
 
 MANAGED_RT_RUNTIME_SOURCES = \
     $(RUNTIME_DIR)/memory/arc.c \
@@ -257,6 +258,7 @@ MANAGED_RT_RUNTIME_SOURCES = \
     $(RUNTIME_DIR)/memory/tlocal_heap.c \
     $(RUNTIME_DIR)/memory/native_class.c \
     $(RUNTIME_DIR)/memory/native_string.c \
+    $(RUNTIME_DIR)/memory/native_array.c \
     $(RUNTIME_DIR)/object.c \
     $(RUNTIME_DIR)/stdlib/string_ops.c
 MANAGED_RT_OBJECTS = \

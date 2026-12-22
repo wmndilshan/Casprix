@@ -557,6 +557,26 @@ MirValueId mir_build_obj_alloc(MirBuilder* b, const char* class_name, int size) 
     return mir_build_obj_alloc_ex(b, class_name, size, NULL, 0);
 }
 
+MirValueId mir_build_array_alloc(MirBuilder* b, int64_t length, int32_t elem_size,
+                                 bool managed_elements) {
+    MirType* ptr_type = mir_type_ptr(b->module, mir_type_i8(b->module));
+    MirInst* inst = alloc_inst(b, MIR_OBJ_ALLOC, ptr_type);
+    inst->as.obj_alloc.class_name = mir_arena_strdup(b->module->arena, "Array");
+    if (length >= 0 && elem_size > 0 &&
+        (uint64_t)length <= ((uint64_t)INT_MAX - 16u) / (uint64_t)elem_size) {
+        inst->as.obj_alloc.size = (int)(16 + length * elem_size);
+    } else {
+        inst->as.obj_alloc.size = 0;
+    }
+    inst->as.obj_alloc.alloc_kind = MIR_ALLOC_ARRAY;
+    inst->as.obj_alloc.managed_field_count = 0;
+    inst->as.obj_alloc.managed_offsets = NULL;
+    inst->as.obj_alloc.array_length = length;
+    inst->as.obj_alloc.array_elem_size = elem_size;
+    inst->as.obj_alloc.managed_elements = managed_elements;
+    return emit(b, inst);
+}
+
 /* ================================================================
  * Aggregate operations
  * ================================================================ */

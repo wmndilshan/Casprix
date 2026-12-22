@@ -350,6 +350,9 @@ struct MirInst {
             int managed_field_count;
             int* managed_offsets;
             MirAllocKind alloc_kind;
+            int64_t array_length;
+            int32_t array_elem_size;
+            bool managed_elements;
         } obj_alloc;
 
         /* Struct init */
@@ -653,6 +656,8 @@ void       mir_build_arc_release(MirBuilder* b, MirValueId ptr);
 MirValueId mir_build_obj_alloc(MirBuilder* b, const char* class_name, int size);
 MirValueId mir_build_obj_alloc_ex(MirBuilder* b, const char* class_name, int size,
                                   const int* managed_offsets, int managed_field_count);
+MirValueId mir_build_array_alloc(MirBuilder* b, int64_t length, int32_t elem_size,
+                                 bool managed_elements);
 MirValueId mir_build_obj_alloc_kind(MirBuilder* b, const char* class_name, int size,
                                     MirAllocKind alloc_kind,
                                     const int* managed_offsets, int managed_field_count);

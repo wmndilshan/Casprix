@@ -875,6 +875,41 @@ static bool index_uses_length_slot(DataType dt) {
     return dt != TYPE_SLICE && dt != TYPE_STATIC_ARRAY;
 }
 
+static void emit_array_bounds_check(MirLowerCtx* ctx, MirValueId base, MirValueId index) {
+    MirType* ptr_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
+    MirType* i64_ty = mir_type_i64(ctx->module);
+    MirType* idx_ty = mir_function_value_type(ctx->builder.func, index);
+    MirValueId idx64 = index;
+    if (idx_ty && idx_ty->kind != MIR_TYPE_I64 && idx_ty->kind != MIR_TYPE_U64) {
+        bool is_u = (idx_ty->kind == MIR_TYPE_U8 || idx_ty->kind == MIR_TYPE_U16 ||
+                     idx_ty->kind == MIR_TYPE_U32);
+        idx64 = is_u ? mir_build_zext(&ctx->builder, index, i64_ty)
+                     : mir_build_sext(&ctx->builder, index, i64_ty);
+    }
+    MirFunction* fn = mir_module_find_function(ctx->module,
+                                               "casprix_native_array_bounds_check");
+    if (!fn) {
+        MirParam* params = (MirParam*)mir_arena_alloc(ctx->module->arena,
+                                                      2u * sizeof(MirParam));
+        params[0].name = "arr";
+        params[0].type = ptr_ty;
+        params[0].value_id = MIR_VALUE_NONE;
+        params[1].name = "index";
+        params[1].type = i64_ty;
+        params[1].value_id = MIR_VALUE_NONE;
+        fn = mir_module_add_function(ctx->module,
+                                     "casprix_native_array_bounds_check",
+                                     mir_type_void(ctx->module), params, 2);
+        if (fn) {
+            fn->is_extern = true;
+            fn->noncapturing = true;
+        }
+    }
+    MirValueId args[2] = { base, idx64 };
+    (void)mir_build_call(&ctx->builder, "casprix_native_array_bounds_check",
+                         args, 2, mir_type_void(ctx->module));
+}
+
 static MirValueId lower_index(MirLowerCtx* ctx, Expr* expr) {
     IndexExpr* idx = &expr->as.index;
     MirValueId base = lower_expr(ctx, idx->array);
@@ -895,6 +930,7 @@ static MirValueId lower_index(MirLowerCtx* ctx, Expr* expr) {
     }
     MirValueId index = lower_expr(ctx, idx->index);
     if (index_uses_length_slot(idx->array->data_type)) {
+        emit_array_bounds_check(ctx, base, index);
         MirType* index_type = mir_function_value_type(ctx->builder.func, index);
         MirValueId bias = mir_build_const_int(&ctx->builder, 2,
                                               index_type ? index_type : int_type);
@@ -908,7 +944,6 @@ static MirValueId lower_index(MirLowerCtx* ctx, Expr* expr) {
 static MirValueId lower_array_literal(MirLowerCtx* ctx, Expr* expr) {
     ArrayLiteralExpr* array = &expr->as.array_literal;
     int count = array->element_count;
-    int managed_offsets[64];
     int managed_count = 0;
     MirType* int_type = mir_type_i64(ctx->module);
     if (count < 0 || count > (INT_MAX / 8) - 2) {
@@ -920,21 +955,20 @@ static MirValueId lower_array_literal(MirLowerCtx* ctx, Expr* expr) {
     for (int i = 0; i < count; i++) {
         Expr* elem = array->elements[i];
         if (elem && mir_lower_type_is_arc_class(ctx, elem->data_type, elem->class_name)) {
-            if (managed_count >= 64) {
-                fprintf(stderr, "error: managed array literal exceeds 64 tracked elements\n");
-                ctx->error_count++;
-                return mir_build_const_null(&ctx->builder,
-                                            mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
-            }
-            managed_offsets[managed_count++] = (i + 2) * 8;
+            managed_count++;
         }
     }
-    int bytes = (count + 2) * 8;
-    MirValueId storage = mir_build_obj_alloc_kind(&ctx->builder, "Array", bytes,
-                                                  MIR_ALLOC_ARRAY,
-                                                  managed_offsets, managed_count);
+    if (managed_count > 0 && managed_count != count) {
+        fprintf(stderr, "error: mixed managed and primitive array literals are not supported\n");
+        ctx->error_count++;
+        return mir_build_const_null(&ctx->builder,
+                                    mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+    }
     /* Slot 0 is reserved for the runtime metadata pointer.
-     * Slot 1 stores the array element count; elements start at slot 2. */
+     * Slot 1 stores the array element count; elements start at slot 2.
+     * Length-driven native_array / CVM scanning removes the 64-offset cap. */
+    MirValueId storage = mir_build_array_alloc(&ctx->builder, count, 8,
+                                               managed_count > 0);
     MirValueId len_slot = mir_build_const_int(&ctx->builder, 1, int_type);
     MirValueId length_ptr = mir_build_get_elem_ptr(&ctx->builder, storage, len_slot);
     MirValueId length = mir_build_const_int(&ctx->builder, count, int_type);
@@ -1319,6 +1353,7 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
         MirValueId base = lower_expr(ctx, assign->target->as.index.array);
         MirValueId idx = lower_expr(ctx, assign->target->as.index.index);
         if (index_uses_length_slot(assign->target->as.index.array->data_type)) {
+            emit_array_bounds_check(ctx, base, idx);
             MirType* index_type = mir_function_value_type(ctx->builder.func, idx);
             MirValueId bias = mir_build_const_int(&ctx->builder, 2,
                 index_type ? index_type : mir_type_i64(ctx->module));

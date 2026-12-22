@@ -257,3 +257,11 @@ int casprix_native_destroy_count(void) {
 void casprix_native_reset_counts(void) {
     g_native_destroys = 0;
 }
+
+MemoryManager* casprix_native_mm(void) {
+    return native_mm();
+}
+
+void casprix_native_record_destroy(void) {
+    g_native_destroys++;
+}
