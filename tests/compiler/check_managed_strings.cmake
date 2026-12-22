@@ -152,6 +152,9 @@ file(WRITE "${legacy_input}" "func main() -> int {
     let a = \"hi \"
     let b = \"cpx\"
     let c = a + b
+    if c == \"wrong\" {
+        return 99
+    }
     if c == \"hi cpx\" {
         if a != b {
             return 11
