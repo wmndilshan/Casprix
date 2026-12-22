@@ -130,3 +130,55 @@ Measured with `gcc -std=c11 -O2` linked against `build/dev/libcasprix_managed_rt
 | --- | ---: | ---: | ---: | ---: |
 | `native_array_cycle` (len=128) | 100 | 1,090.0 µs | **1,167.6 µs** | 1,439.8 µs |
 | `native_array_cycle` (len=1024) | 20 | 67,040.6 µs | **70,024.7 µs** | 98,796.2 µs |
+
+## Cycle Collector Scalability Fix (`f944e22`)
+
+Root cause diagnosed by profiling `native_array` cyclic construction:
+`native_class.c` initializes `collection_threshold = 1`, which triggered
+`N + 2` full Bacon–Rajan trial-deletion scans while constructing an `N`-element
+cyclic array (each doubling of `N` quadrupled construction time). In
+addition, all 6 traversal walkers used unbounded C recursion, and Phase 3
+read `cc->suspects[i]` after earlier white-component traversal had already
+freed peer suspects (a real heap-use-after-free bug exposed at `len = 10000`
+above `max_suspects = 4096`).
+
+Changes in `f944e22`:
+- Replaced all 6 recursive walkers with iterative dynamic `CycleWorklist`s.
+- Fixed Phase 3 with a 3-subpass design (`3a` gathers unique white nodes into
+  `g_to_free` and clears `cc->suspects` with zero frees; `3b` restores
+  `ARC_COLOR_WHITE` and runs `cycle_clear(obj, NULL)` with zero frees; `3c`
+  marks `ARC_COLOR_BLACK` and calls `arc_cycle_collect`).
+- Added adaptive fruitless backoff (`fruitless_streak >= 4` doubles
+  `effective_threshold` up to `suspect_capacity`; reclaiming `> 0` objects
+  resets `effective_threshold` to `config.collection_threshold`).
+
+Measured on Windows x64 (`gcc -O2` against `build/dev/libcasprix_managed_rt.a`):
+
+| `N` | BEFORE Total (µs) | BEFORE µs/node | BEFORE Collections | AFTER Build (µs) | AFTER Collect (µs) | AFTER Total (µs) | AFTER µs/node | AFTER Collections | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 32.6 | 2.04 | 18 | 18.0 | 18.9 | 46.7 | 2.92 | 7 | 0.7× |
+| 32 | 150.3 | 4.70 | 34 | 44.0 | 29.0 | 70.6 | 2.21 | 8 | 2.1× |
+| 64 | 394.4 | 6.16 | 66 | 83.4 | 78.1 | 146.8 | 2.29 | 9 | 2.7× |
+| 128 | 1,385.0 | 10.82 | 130 | 99.4 | 98.1 | 197.5 | 1.54 | 10 | 7.0× |
+| 256 | 4,414.5 | 17.24 | 258 | 195.8 | 246.4 | 428.4 | 1.67 | 11 | 10.3× |
+| 512 | 16,768.8 | 32.75 | 514 | 434.5 | 500.7 | 942.1 | 1.84 | 12 | 17.8× |
+| 1,024 | 68,761.7 | 67.15 | 1,026 | 812.8 | 1,090.7 | **1,942.7** | **1.90** | **13** | **35.4×** |
+| 2,048 | 321,727.2 | 157.09 | 2,050 | 1,709.6 | 1,997.6 | **3,707.2** | **1.81** | **14** | **86.8×** |
+| 4,096 | (O(N²)) | — | — | 2,526.9 | 2,435.9 | **4,962.8** | **1.21** | **15** | — |
+| 10,000 | (O(N²) + UAF) | — | — | 7,002.2 | 6,157.1 | **13,159.3** | **1.32** | **17** | — |
+
+Every `N` reclaimed `N + 1` objects (`collected == suspects`).
+
+## Packed Primitive Heap Array Payload (`ac2d14d`)
+
+Measured by `tests/runtime/test_array_layout_oracle.c` via `arc_get_header(arr)->size`
+(16-byte header `[metadata_ptr @ 0][int64_t length @ 8]` + packed elements at `@ 16`):
+
+| Element Type | Stride | `len = 10,000` Payload Bytes | Unpacked (8B slot) Bytes | Savings |
+| --- | ---: | ---: | ---: | ---: |
+| `bool` / `i8` / `u8` | 1 B | **10,016 B** | 80,016 B | **7.99×** |
+| `i16` / `u16` | 2 B | **20,016 B** | 80,016 B | 4.00× |
+| `i32` / `u32` | 4 B | **40,016 B** | 80,016 B | 2.00× |
+| `i64` / `u64` / managed | 8 B | 80,016 B | 80,016 B | 1.00× |
+
+Note: bytes above exclude `ArcHeader` and CRT `malloc` allocator overhead.

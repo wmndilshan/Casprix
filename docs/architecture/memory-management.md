@@ -770,15 +770,16 @@ while preserving strict `.casprix-sanitizers` metadata verification.
 - Closures / `MIR_ALLOC_CLOSURE` and heap-boxed captured variables /
   `MIR_ALLOC_VAR` on direct x86-64.
 - Hidden allocation names beginning with `$` or `_` for `MIR_ALLOC_CLASS`.
-- Owning slice views, slice length bounds checks, and dynamic array resizing.
-- Fixed 8-byte element slots for heap arrays (packed narrow primitive arrays
-  remain future work).
+- Owning slice views and dynamic array resizing.
 - Concurrent / multi-threaded cycle collection and global runtime stats /
   metadata interning synchronization.
 - Resurrection inside destructors.
-- Legacy AST backend string concatenation crashes at runtime (`0xC0000005`,
-  separate `asmgen.c` bug even though `nuwan_string_concat` now links via
-  `libcasprix_managed_rt.a`).
+
+*(Resolved in Phase R: legacy AST backend string concatenation crash
+`0xC0000005` fixed in `728c365`; cycle collector Phase 3 suspect UAF,
+recursion, and O(N²) scan blowup fixed in `f944e22`; packed 1/2/4/8-byte
+primitive heap arrays implemented in `ac2d14d`; symbol-identity borrow
+provenance and checked slice range/index bounds implemented in `551297c`.)*
 
 ---
 

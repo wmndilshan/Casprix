@@ -93,10 +93,10 @@ runtime/
   memory/
     arc.c / arc.h             Low-level ARC header, retain/release, weak refs, stats
     memory.c / memory.h       MemoryManager, compiler arena, public mem_arc_release
-    cycle_gc.c / cycle_gc.h   Bacon-Rajan synchronous trial-deletion cycle collector
+    cycle_gc.c / cycle_gc.h   Iterative Bacon-Rajan cycle collector (3-subpass Phase 3, adaptive backoff)
     native_class.c / .h       Interned class metadata & casprix_native_* / casprix_managed_* adapters
     native_string.c / .h      ARC-managed acyclic NUL-terminated strings (casprix_native_str_*)
-    native_array.c / .h       Scalable ARC-managed arrays (O(1) interned metadata, bounds checks)
+    native_array.c / .h       Scalable packed ARC arrays (1/2/4/8B stride) & checked array/slice bounds
     ownership.c / .h          Debug-only runtime borrow checker (CASPERIX_DEBUG_BORROWS)
     tlocal_heap.c / .h        Thread-local slab heap pool
     gc.c / refcount.c / region.c  Legacy/auxiliary memory subsystems

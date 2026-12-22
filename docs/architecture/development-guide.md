@@ -19,8 +19,9 @@ Practical guide for extending and verifying the Casprix compiler and runtime.
 | Managed release / cycle suspect | `runtime/memory/memory.c`, `runtime/memory/cycle_gc.c` | `tests/runtime/test_native_class.c`, `test_managed_graph.c` |
 | Class metadata & native adapters | `runtime/memory/native_class.h`, `runtime/memory/native_class.c` | `src/driver/pipeline.c` (only if adding a new `.c` file) |
 | Managed ARC strings | `runtime/memory/native_string.h`, `runtime/memory/native_string.c` | `tests/runtime/test_native_string.c`, `tests/compiler/check_managed_strings.cmake` |
-| Scalable ARC arrays & bounds checks | `runtime/memory/native_array.h`, `runtime/memory/native_array.c` | `tests/runtime/test_native_array.c`, `tests/compiler/check_managed_arrays.cmake` |
-| Borrowed slice lifetime safety | `src/compiler/sema/{semantic,ownership_check}.c`, `mir_backend_caps.c` | `tests/compiler/check_slice_lifetime.cmake` |
+| Scalable packed ARC arrays & bounds | `runtime/memory/native_array.h`, `runtime/memory/native_array.c` | `tests/runtime/test_native_array.c`, `test_array_layout_oracle.c`, `tests/compiler/check_managed_arrays.cmake` |
+| Borrowed slice provenance & bounds | `src/compiler/sema/{semantic,ownership_check}.c`, `mir_lower.c`, `mir_backend_caps.c` | `tests/compiler/check_slice_lifetime.cmake` |
+| Runtime archive packaging & discovery | `src/driver/pipeline.c`, `CMakeLists.txt` | `tests/compiler/check_runtime_packaging.cmake` |
 | Allocation-kind classification (`MirAllocKind`) | `src/compiler/ir/mir.h`, `mir_builder.c`, `mir_backend_caps.c` | `tests/compiler/check_managed_arrays.cmake` |
 | Inline runtime source list (no prebuilt `.a`) | `src/driver/pipeline.c` (`k_inline_runtime_sources`) | `CMakeLists.txt`, `Makefile` |
 
