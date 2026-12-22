@@ -330,8 +330,14 @@ static bool direct_is_heap_array_obj(MirFunction* func, MirValueId id,
         seen[id] = 2;
         return true;
     }
-    if ((def->opcode == MIR_COPY || def->opcode == MIR_MOVE) &&
+    if ((def->opcode == MIR_COPY || def->opcode == MIR_MOVE ||
+         def->opcode == MIR_BORROW || def->opcode == MIR_BORROW_MUT) &&
         direct_is_heap_array_obj(func, def->as.transfer.source, seen)) {
+        seen[id] = 2;
+        return true;
+    }
+    if (def->opcode == MIR_GET_ELEM_PTR &&
+        direct_is_heap_array_obj(func, def->as.gep.base, seen)) {
         seen[id] = 2;
         return true;
     }
@@ -557,8 +563,13 @@ static int direct_ptr_class(MirFunction* func, MirValueId id, unsigned char* sta
         case MIR_ALLOCA:
             state[id] = 3;
             return 3;
-        case MIR_GET_FIELD_PTR:
         case MIR_GET_ELEM_PTR:
+            if (direct_heap_array_ptr(func, def->as.gep.base)) {
+                state[id] = 3;
+                return 3;
+            }
+            /* fallthrough */
+        case MIR_GET_FIELD_PTR:
         case MIR_COPY:
         case MIR_MOVE:
         case MIR_BORROW:

@@ -1937,6 +1937,22 @@ static void analyze_await_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     }
 }
 
+static const char* slice_backing_var_name(Expr* expr) {
+    while (expr) {
+        if (expr->type == EXPR_VARIABLE && expr->as.variable.name) {
+            const char* target = ownership_borrow_target(&g_ownership_ctx,
+                                                         expr->as.variable.name);
+            return target ? target : (expr->data_type == TYPE_SLICE ? NULL : expr->as.variable.name);
+        }
+        if (expr->type == EXPR_INDEX && expr->as.index.array) {
+            expr = expr->as.index.array;
+            continue;
+        }
+        break;
+    }
+    return NULL;
+}
+
 static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     DeclarationStmt* decl = &stmt->as.declaration;
 
@@ -2077,6 +2093,13 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 ownership_bind_loan(&g_ownership_ctx, decl->name,
                     decl->initializer->as.unary.operand->as.variable.name,
                     decl->initializer->as.unary.is_mut);
+            } else if (decl->initializer->data_type == TYPE_SLICE) {
+                const char* owner = slice_backing_var_name(decl->initializer);
+                if (owner) {
+                    if (add_borrow(&g_ownership_ctx, owner, stmt->line)) {
+                        ownership_bind_loan(&g_ownership_ctx, decl->name, owner, false);
+                    }
+                }
             }
 
             if (decl->type == TYPE_FUNC &&
@@ -2205,6 +2228,13 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         mark_moved(&g_ownership_ctx, assign->value->as.variable.name, stmt->line);
     }
 
+    if (assign->value->data_type == TYPE_SLICE &&
+        assign->target->type == EXPR_MEMBER_ACCESS) {
+        report_semantic_error(stmt->line, stmt->column,
+                              "Cannot store borrowed slice into class field");
+        return;
+    }
+
     // Type checking
     if (assign->target->data_type != TYPE_ERROR &&
         assign->value->data_type != TYPE_ERROR &&
@@ -2263,6 +2293,14 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "Cannot assign to immutable binding '%s'",
+                         assign->target->as.variable.name);
+                report_semantic_error(stmt->line, stmt->column, msg);
+                return;
+            }
+            if (ownership_is_borrowed(&g_ownership_ctx, assign->target->as.variable.name)) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "Cannot assign to '%s' while borrowed",
                          assign->target->as.variable.name);
                 report_semantic_error(stmt->line, stmt->column, msg);
                 return;
@@ -3170,6 +3208,19 @@ static void analyze_return_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         */
 
         /* ── Memory model safety: prevent returning references to local stack-allocated variables ── */
+        if (ret->value->data_type == TYPE_SLICE) {
+            const char* owner = slice_backing_var_name(ret->value);
+            if (owner) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "Cannot return slice borrowing local variable '%s'", owner);
+                report_semantic_error(stmt->line, stmt->column, msg);
+            } else {
+                report_semantic_error(stmt->line, stmt->column,
+                                      "Cannot return borrowed slice");
+            }
+            return;
+        }
         if (ret->value->type == EXPR_VARIABLE) {
             const char* var_name = ret->value->as.variable.name;
             Symbol* sym = lookup_symbol(analyzer->symbols, var_name);

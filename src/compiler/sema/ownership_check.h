@@ -152,6 +152,12 @@ void validate_scope_end(OwnershipChecker* checker, int scope_level);
 void ownership_bind_loan(OwnershipChecker* checker, const char* holder_name,
                          const char* place_name, bool is_mut);
 
+/* Query whether `var_name` currently has any active shared/mutable borrow. */
+bool ownership_is_borrowed(OwnershipChecker* checker, const char* var_name);
+
+/* Return the place borrowed by `var_name`, or NULL if it holds no borrow. */
+const char* ownership_borrow_target(OwnershipChecker* checker, const char* var_name);
+
 /* Free an OwnershipInfo blob stored in Symbol::ownership_data. */
 void ownership_info_free(void* ownership_data);
 

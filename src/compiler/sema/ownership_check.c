@@ -184,6 +184,22 @@ void ownership_bind_loan(OwnershipChecker* checker, const char* holder_name,
     info->borrow_of_mut = is_mut;
 }
 
+bool ownership_is_borrowed(OwnershipChecker* checker, const char* var_name) {
+    if (!checker || !var_name || checker->in_unsafe_block) return false;
+    Symbol* sym = lookup_symbol(checker->analyzer->symbols, var_name);
+    if (!sym || !sym->ownership_data) return false;
+    OwnershipInfo* info = (OwnershipInfo*)sym->ownership_data;
+    return info->borrow_count > 0 || info->has_mut_borrow;
+}
+
+const char* ownership_borrow_target(OwnershipChecker* checker, const char* var_name) {
+    if (!checker || !var_name) return NULL;
+    Symbol* sym = lookup_symbol(checker->analyzer->symbols, var_name);
+    if (!sym || !sym->ownership_data) return NULL;
+    OwnershipInfo* info = (OwnershipInfo*)sym->ownership_data;
+    return info->borrow_of;
+}
+
 void ownership_info_free(void* ownership_data) {
     if (!ownership_data) return;
     OwnershipInfo* info = (OwnershipInfo*)ownership_data;

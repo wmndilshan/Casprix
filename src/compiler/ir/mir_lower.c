@@ -96,7 +96,8 @@ static MirType* lower_type(MirLowerCtx* ctx, DataType dt) {
         case TYPE_RAWPTR:
         case TYPE_REF:    return mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
         case TYPE_CLASS:
-        case TYPE_ARRAY:  return mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
+        case TYPE_ARRAY:
+        case TYPE_SLICE:  return mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
         case TYPE_FUNC:   return mir_type_func(ctx->module, mir_type_void(ctx->module), NULL, 0);
         case TYPE_DYN:    return mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
         default:

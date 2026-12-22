@@ -597,8 +597,13 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
                         heap_array = true;
                         break;
                     }
-                    if (def->opcode == MIR_COPY || def->opcode == MIR_MOVE) {
+                    if (def->opcode == MIR_COPY || def->opcode == MIR_MOVE ||
+                        def->opcode == MIR_BORROW || def->opcode == MIR_BORROW_MUT) {
                         cur = def->as.transfer.source;
+                        continue;
+                    }
+                    if (def->opcode == MIR_GET_ELEM_PTR) {
+                        cur = def->as.gep.base;
                         continue;
                     }
                     break;
