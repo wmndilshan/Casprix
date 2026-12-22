@@ -23,6 +23,13 @@ void* casprix_native_array_alloc(int64_t length, int32_t elem_size,
 
 void casprix_native_array_bounds_check(const void* arr, int64_t index);
 
+/* Checked slice range validation (returns validated slice element count). */
+int64_t casprix_native_slice_range_check(const void* arr, int64_t start,
+                                         int64_t end, int32_t inclusive);
+int64_t casprix_native_slice_subrange_check(int64_t parent_len, int64_t start,
+                                            int64_t end, int32_t inclusive);
+void casprix_native_slice_bounds_check(int64_t index, int64_t slice_len);
+
 /* Test / observability hook: number of live interned array descriptors. */
 int casprix_native_array_info_count(void);
 

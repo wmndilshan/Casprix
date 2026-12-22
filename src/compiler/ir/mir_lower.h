@@ -33,8 +33,11 @@ typedef struct {
     struct {
         const char*  name;
         MirValueId   alloca_id;
+        MirValueId   slice_len_id;     /* companion i64 length slot for TYPE_SLICE */
         MirType*     type;
-        bool         arc_owned; /* strong ARC ref stored in this slot */
+        bool         arc_owned;        /* strong ARC ref stored in this slot */
+        bool         has_array_elem_dt;
+        DataType     array_elem_dt;    /* element type for packed heap array / slice */
     }*              var_map;
     int             var_map_count;
     int             var_map_capacity;

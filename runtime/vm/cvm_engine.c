@@ -1658,6 +1658,51 @@ static CvmReg cvm_dispatch_call(CvmState* vm, CvmFrame* caller_frame,
         }
         return 0;
     }
+    if (func_name &&
+        (strcmp(func_name, "casprix_native_slice_range_check") == 0 ||
+         strcmp(func_name, "casprix_native_slice_subrange_check") == 0)) {
+        bool is_arr = strcmp(func_name, "casprix_native_slice_range_check") == 0;
+        int64_t parent_len = 0;
+        if (is_arr) {
+            const void* arr = (actual > 0) ? (const void*)(uintptr_t)args[0] : NULL;
+            if (!arr) {
+                cvm_diag(vm, "[CVM] invalid slice range (null array)\n");
+                vm->trap_code = 7;
+                return 0;
+            }
+            parent_len = *(const int64_t*)((const char*)arr + 8);
+        } else {
+            parent_len = (actual > 0) ? (int64_t)args[0] : -1;
+        }
+        int64_t start = (actual > 1) ? (int64_t)args[1] : -1;
+        int64_t end = (actual > 2) ? (int64_t)args[2] : -1;
+        int32_t inclusive = (actual > 3) ? (int32_t)args[3] : 0;
+        if (parent_len < 0 || (inclusive && end == INT64_MAX)) {
+            cvm_diag(vm, "[CVM] invalid slice range (overflow/len=%lld)\n",
+                     (long long)parent_len);
+            vm->trap_code = 7;
+            return 0;
+        }
+        int64_t excl_end = inclusive ? (end + 1) : end;
+        if (start < 0 || excl_end < start || excl_end > parent_len) {
+            cvm_diag(vm, "[CVM] invalid slice range (start=%lld, end=%lld, len=%lld)\n",
+                     (long long)start, (long long)excl_end, (long long)parent_len);
+            vm->trap_code = 7;
+            return 0;
+        }
+        return (CvmReg)(excl_end - start);
+    }
+    if (func_name && strcmp(func_name, "casprix_native_slice_bounds_check") == 0) {
+        int64_t idx = (actual > 0) ? (int64_t)args[0] : -1;
+        int64_t slen = (actual > 1) ? (int64_t)args[1] : -1;
+        if (idx < 0 || idx >= slen) {
+            cvm_diag(vm, "[CVM] slice index out of bounds (index=%lld, len=%lld)\n",
+                     (long long)idx, (long long)slen);
+            vm->trap_code = 7;
+            return 0;
+        }
+        return 0;
+    }
 
     /* Host intrinsics take priority over in-module resolution. */
     const CvmIntrinsic* intrin = cvm_find_intrinsic(func_name);

@@ -176,6 +176,51 @@ void casprix_native_array_bounds_check(const void* arr, int64_t index) {
     }
 }
 
+int64_t casprix_native_slice_subrange_check(int64_t parent_len, int64_t start,
+                                            int64_t end, int32_t inclusive) {
+    int64_t excl_end;
+    if (parent_len < 0) {
+        fprintf(stderr, "NATIVE SLICE ERROR: invalid parent length (%" PRId64 ")\n",
+                parent_len);
+        abort();
+    }
+    if (inclusive) {
+        if (end == INT64_MAX) {
+            fprintf(stderr, "NATIVE SLICE ERROR: invalid slice range overflow\n");
+            abort();
+        }
+        excl_end = end + 1;
+    } else {
+        excl_end = end;
+    }
+    if (start < 0 || excl_end < start || excl_end > parent_len) {
+        fprintf(stderr,
+                "NATIVE SLICE ERROR: invalid slice range (start=%" PRId64 ", end=%" PRId64 ", len=%" PRId64 ")\n",
+                start, excl_end, parent_len);
+        abort();
+    }
+    return excl_end - start;
+}
+
+int64_t casprix_native_slice_range_check(const void* arr, int64_t start,
+                                         int64_t end, int32_t inclusive) {
+    if (!arr) {
+        fprintf(stderr, "NATIVE SLICE ERROR: invalid slice range (null array)\n");
+        abort();
+    }
+    return casprix_native_slice_subrange_check(array_length_of(arr),
+                                               start, end, inclusive);
+}
+
+void casprix_native_slice_bounds_check(int64_t index, int64_t slice_len) {
+    if (index < 0 || index >= slice_len) {
+        fprintf(stderr,
+                "NATIVE SLICE ERROR: slice index out of bounds (index=%" PRId64 ", len=%" PRId64 ")\n",
+                index, slice_len);
+        abort();
+    }
+}
+
 int casprix_native_array_info_count(void) {
     int count = 0;
     for (CasprixNativeArrayInfo* info = g_native_array_infos; info; info = info->next) {

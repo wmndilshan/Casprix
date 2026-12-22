@@ -1953,6 +1953,24 @@ static void analyze_await_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     }
 }
 
+static Symbol* slice_backing_sym(SymbolTable* symbols, Expr* expr) {
+    while (expr) {
+        if (expr->type == EXPR_VARIABLE && expr->as.variable.name) {
+            Symbol* target = (Symbol*)ownership_borrow_target_sym(&g_ownership_ctx,
+                                                                  expr->as.variable.name);
+            if (target) return target;
+            if (expr->data_type == TYPE_SLICE) return NULL;
+            return lookup_symbol(symbols, expr->as.variable.name);
+        }
+        if (expr->type == EXPR_INDEX && expr->as.index.array) {
+            expr = expr->as.index.array;
+            continue;
+        }
+        break;
+    }
+    return NULL;
+}
+
 static const char* slice_backing_var_name(Expr* expr) {
     while (expr) {
         if (expr->type == EXPR_VARIABLE && expr->as.variable.name) {
@@ -2143,8 +2161,16 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                     decl->initializer->as.unary.operand->as.variable.name,
                     decl->initializer->as.unary.is_mut);
             } else if (decl->initializer->data_type == TYPE_SLICE) {
-                const char* owner = slice_backing_var_name(decl->initializer);
-                if (owner) {
+                Symbol* owner_sym = slice_backing_sym(analyzer->symbols, decl->initializer);
+                const char* owner = owner_sym && owner_sym->name
+                    ? owner_sym->name
+                    : slice_backing_var_name(decl->initializer);
+                if (owner_sym) {
+                    if (add_borrow_sym(&g_ownership_ctx, owner_sym, stmt->line)) {
+                        ownership_bind_loan_sym(&g_ownership_ctx, decl->name,
+                                                owner, owner_sym, false);
+                    }
+                } else if (owner) {
                     if (add_borrow(&g_ownership_ctx, owner, stmt->line)) {
                         ownership_bind_loan(&g_ownership_ctx, decl->name, owner, false);
                     }
@@ -2357,6 +2383,29 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             symbol->is_initialized = true;
             /* Reinitialization restores ownership after a prior move. */
             mark_unmoved(&g_ownership_ctx, assign->target->as.variable.name);
+
+            if (symbol->type == TYPE_SLICE) {
+                ownership_unbind_loan(&g_ownership_ctx, assign->target->as.variable.name);
+                if (assign->value && assign->value->data_type == TYPE_SLICE) {
+                    Symbol* owner_sym = slice_backing_sym(analyzer->symbols, assign->value);
+                    const char* owner = owner_sym && owner_sym->name
+                        ? owner_sym->name
+                        : slice_backing_var_name(assign->value);
+                    if (owner_sym) {
+                        if (add_borrow_sym(&g_ownership_ctx, owner_sym, stmt->line)) {
+                            ownership_bind_loan_sym(&g_ownership_ctx,
+                                                    assign->target->as.variable.name,
+                                                    owner, owner_sym, false);
+                        }
+                    } else if (owner) {
+                        if (add_borrow(&g_ownership_ctx, owner, stmt->line)) {
+                            ownership_bind_loan(&g_ownership_ctx,
+                                                assign->target->as.variable.name,
+                                                owner, false);
+                        }
+                    }
+                }
+            }
 
             if (!symbol->has_heap_array_elem_type && assign->value) {
                 if (assign->value->type == EXPR_ARRAY_LITERAL) {
