@@ -41,7 +41,13 @@
 24. `ac2d14d` — `feat(arrays): add packed typed primitive heap arrays and byte-level layout oracle`
 25. `551297c` — `feat(slices): add symbol-identity borrow provenance and checked slice range/index bounds`
 26. `fdb3a0b` — `test(build): add runtime packaging and exe-relative archive discovery regression`
-27. This commit — `docs: update Phase R architecture, benchmarks, readiness assessment, and handover`
+27. `d9e1f2f` — `docs: update Phase R architecture, benchmarks, readiness assessment, and handover`
+28. `d0dec82` — `fix(mir): include <limits.h> for INT_MAX in mir_builder.c`
+29. `84859ff` — `fix(sema): initialize has_heap_array_elem_type and heap_array_elem_type in add_symbol`
+30. `e251e5d` — `fix(ast): initialize and clone ArrayLiteralExpr.element_type`
+31. `03ad0a1` — `fix(legacy): enforce 16-byte stack alignment around scope drop calls`
+32. `2ad5eac` — `fix(legacy): preserve rax return value across string concat/eq calls`
+33. This commit — `docs(handover): record WSL ASan/UBSan/LSan 25/25 pass and sanitizer-found fixes`
 
 ## Key Verification Evidence
 
@@ -64,26 +70,35 @@
   - `compiler_runtime_packaging`: PASS (4.67s) — exe-relative discovery from unrelated CWD, `CASPRIX_RUNTIME_LIB` override, and `.casprix-sanitizers` mismatch rejection.
   - `managed_graph_oracle.py --self-check --seed 20261222 --random-trials 500`: PASS.
 
+- **Windows `build/dev` key suite (`d9e1f2f`)**:
+  - 29/29 PASS in **570.60s** (`test_arc_gc`, `test_native_class`, `test_native_string`, `test_native_array`, `test_array_layout_oracle`, `test_managed_graph`, `test_arc_robust`, `MIR_VERIFY_corpus`, `CVM_JIT_tierup`, `CVM_backend_capabilities_*`, `CVM_class_metadata_identity`, `CVM_o0_scalar_semantics`, `compiler_suite`, `compiler_frontend_lifecycle`, `compiler_native_link_failure_integrity`, `compiler_cvm_cycle_reclaim`, `compiler_managed_graph_{oracle,runtime}`, `compiler_mir_x86_64_direct_{call,abi,mem,own}`, `compiler_mir_regalloc`, `compiler_neg_conditional_use_after_move`, `compiler_managed_{arrays,strings}`, `compiler_slice_lifetime`, `compiler_runtime_packaging`).
+- **WSL Ubuntu Linux ASan + UBSan + LeakSanitizer (`2ad5eac`, `build/wsl_unified_san`)**:
+  - **25/25 PASS** (zero ASan/UBSan/LSan errors or leaks!):
+    - Caught & fixed missing `<limits.h>` in `mir_builder.c` (`d0dec82`).
+    - Caught & fixed uninitialized `has_heap_array_elem_type` (`0xBE`) in `symtable.c:add_symbol` (`84859ff`) and initialized/cloned `ArrayLiteralExpr.element_type` in `ast.c` (`e251e5d`).
+    - Caught & fixed 8-byte stack misalignment in `asmgen.c:emit_scope_drops` (`03ad0a1`).
+    - Caught & fixed real heap-UAF / double-release & truthy-pointer bug in `asmgen.c` string concat/eq where `pop rax` clobbered the return value (`2ad5eac`; added `c == "wrong"` negative check).
+    - Verified `compiler_managed_arrays` (134.95s), `compiler_slice_lifetime` (93.58s), `compiler_runtime_packaging` (3.85s), `compiler_managed_strings` (45.04s — closes the historical WSL `str_in_cycle` stall!), `compiler_frontend_lifecycle` (1.02s), `test_native_array`, `test_array_layout_oracle`, `test_managed_graph`, and all remaining core runtime/CVM/MIR tests.
+
 ## Phase N — Ownership-Aware Optimization Readiness Assessment
 
 Current compiler foundations that are **ready** for future optimization research:
 - Explicit `MirAllocKind` (`CLASS` / `ARRAY` / `CLOSURE` / `VAR`), packed element layout metadata, and checked bounds contracts.
 - Single shared `MemoryManager`, iterative O(N) Bacon–Rajan cycle collector with Phase 3 UAF fixed, and independent 500-trial graph oracle.
 - Fixed-point interprocedural capture summaries in `mir_backend_caps.c` and symbol-identity lexical borrow tracking in `ownership_check.c`.
+- Verified Linux System V AMD64 ASan/UBSan/LeakSanitizer baseline (25/25 PASS on `2ad5eac`).
 
 Prerequisites **still missing** before enabling aggressive ARC elision or stack promotion:
-1. Complete WSL Linux ASan/UBSan/LSan verification of `6a85c8a`–`fdb3a0b`+.
-2. Alias analysis & SSA-level lifetime ranges across CFG merges/loops (current `ownership_check.c` is lexical; `mir_lower.c` emits paired `arc.retain`/`arc.release`).
-3. Formal single-owner proof for non-escaping managed arrays/classes before stack promotion (destructor/cycle-suspect invariants must remain exact).
-4. Optional immortal-literal flag for string constants (`ArcHeader`) while preserving `live_objects == 0` contracts.
-5. `MIR_DROP`, explicit `&Class` params, `strbuf`, and managed closures remain unimplemented.
+1. Alias analysis & SSA-level lifetime ranges across CFG merges/loops (current `ownership_check.c` is lexical; `mir_lower.c` emits paired `arc.retain`/`arc.release`).
+2. Formal single-owner proof for non-escaping managed arrays/classes before stack promotion (destructor/cycle-suspect invariants must remain exact).
+3. Optional immortal-literal flag for string constants (`ArcHeader`) while preserving `live_objects == 0` contracts.
+4. `MIR_DROP`, explicit `&Class` params, `strbuf`, and managed closures remain unimplemented.
 
 ## Known Remaining Limitations
-1. WSL remains stalled on host (Docker/`vmmem`); re-run WSL sanitizer build & suite once WSL is idle.
-2. `strbuf` (lexed/parsed only), closures (`MIR_ALLOC_CLOSURE` / `MIR_ALLOC_VAR`), `MIR_DROP`, explicit `&Class` params, owning slice views, and dynamic array resizing remain unsupported / future work.
-3. Historical intermittent Windows `observe=-3` linker flake did not reproduce (0 occurrences); root cause unresolved.
-4. Runtime is single-threaded (`g_arc_stats`, suspect buffers, and metadata intern lists are unsynchronized).
-5. Two pre-existing unused-function warnings remain in `src/compiler/codegen/asmgen.c` (`closure_call_arg_type`, `emit_closure_call_arg`).
+1. `strbuf` (lexed/parsed only), closures (`MIR_ALLOC_CLOSURE` / `MIR_ALLOC_VAR`), `MIR_DROP`, explicit `&Class` params, owning slice views, and dynamic array resizing remain unsupported / future work.
+2. Historical intermittent Windows `observe=-3` linker flake did not reproduce (0 occurrences); root cause unresolved.
+3. Runtime is single-threaded (`g_arc_stats`, suspect buffers, and metadata intern lists are unsynchronized).
+4. Two pre-existing unused-function warnings remain in `src/compiler/codegen/asmgen.c` (`closure_call_arg_type`, `emit_closure_call_arg`).
 
 ## Reproduction Commands
 
