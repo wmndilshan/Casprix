@@ -48,6 +48,7 @@
 #include "../memory/cycle_gc.h"
 #include "../memory/memory.h"
 #include "../memory/native_string.h"
+#include "../memory/native_strbuf.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -1601,16 +1602,75 @@ static CvmReg cvm_intrin_str_eq(CvmReg* args, int n) {
     return (CvmReg)(casprix_native_str_eq(a, b) ? 1 : 0);
 }
 
+static CvmReg cvm_intrin_strbuf_new(CvmReg* args, int n) {
+    (void)args; (void)n;
+    return (CvmReg)(uintptr_t)casprix_native_strbuf_new();
+}
+
+static CvmReg cvm_intrin_strbuf_with_cap(CvmReg* args, int n) {
+    int64_t cap = (n > 0) ? (int64_t)args[0] : 0;
+    return (CvmReg)(uintptr_t)casprix_native_strbuf_with_cap(cap);
+}
+
+static CvmReg cvm_intrin_strbuf_from_cstr(CvmReg* args, int n) {
+    const char* s = (n > 0) ? (const char*)(uintptr_t)args[0] : NULL;
+    return (CvmReg)(uintptr_t)casprix_native_strbuf_from_cstr(s);
+}
+
+static CvmReg cvm_intrin_strbuf_append(CvmReg* args, int n) {
+    CasprixStrBuf* sb = (n > 0) ? (CasprixStrBuf*)(uintptr_t)args[0] : NULL;
+    const char* s = (n > 1) ? (const char*)(uintptr_t)args[1] : NULL;
+    casprix_native_strbuf_append(sb, s);
+    return 0;
+}
+
+static CvmReg cvm_intrin_strbuf_append_buf(CvmReg* args, int n) {
+    CasprixStrBuf* sb = (n > 0) ? (CasprixStrBuf*)(uintptr_t)args[0] : NULL;
+    const CasprixStrBuf* other = (n > 1) ? (const CasprixStrBuf*)(uintptr_t)args[1] : NULL;
+    casprix_native_strbuf_append_buf(sb, other);
+    return 0;
+}
+
+static CvmReg cvm_intrin_strbuf_clear(CvmReg* args, int n) {
+    CasprixStrBuf* sb = (n > 0) ? (CasprixStrBuf*)(uintptr_t)args[0] : NULL;
+    casprix_native_strbuf_clear(sb);
+    return 0;
+}
+
+static CvmReg cvm_intrin_strbuf_len(CvmReg* args, int n) {
+    const CasprixStrBuf* sb = (n > 0) ? (const CasprixStrBuf*)(uintptr_t)args[0] : NULL;
+    return (CvmReg)casprix_native_strbuf_len(sb);
+}
+
+static CvmReg cvm_intrin_strbuf_cap(CvmReg* args, int n) {
+    const CasprixStrBuf* sb = (n > 0) ? (const CasprixStrBuf*)(uintptr_t)args[0] : NULL;
+    return (CvmReg)casprix_native_strbuf_cap(sb);
+}
+
+static CvmReg cvm_intrin_strbuf_to_string(CvmReg* args, int n) {
+    const CasprixStrBuf* sb = (n > 0) ? (const CasprixStrBuf*)(uintptr_t)args[0] : NULL;
+    return (CvmReg)(uintptr_t)casprix_native_strbuf_to_string(sb);
+}
+
 static const CvmIntrinsic CVM_INTRINSICS[] = {
-    { "nuwan_print_int",             cvm_intrin_print_int     },
-    { "nuwan_print_uint",            cvm_intrin_print_uint    },
-    { "nuwan_print_float",           cvm_intrin_print_float   },
-    { "nuwan_print_bool",            cvm_intrin_print_bool    },
-    { "nuwan_print_str",             cvm_intrin_print_str     },
-    { "casprix_native_str_from_cstr", cvm_intrin_str_from_cstr },
-    { "casprix_native_str_concat",   cvm_intrin_str_concat    },
-    { "casprix_native_str_len",      cvm_intrin_str_len       },
-    { "casprix_native_str_eq",       cvm_intrin_str_eq        },
+    { "nuwan_print_int",                  cvm_intrin_print_int           },
+    { "nuwan_print_uint",                 cvm_intrin_print_uint          },
+    { "nuwan_print_float",                cvm_intrin_print_float         },
+    { "nuwan_print_bool",                 cvm_intrin_print_bool          },
+    { "nuwan_print_str",                  cvm_intrin_print_str           },
+    { "casprix_native_str_from_cstr",     cvm_intrin_str_from_cstr       },
+    { "casprix_native_str_concat",        cvm_intrin_str_concat          },
+    { "casprix_native_str_len",           cvm_intrin_str_len             },
+    { "casprix_native_str_eq",            cvm_intrin_str_eq              },
+    { "casprix_native_strbuf_new",        cvm_intrin_strbuf_new          },
+    { "casprix_native_strbuf_with_cap",   cvm_intrin_strbuf_with_cap     },
+    { "casprix_native_strbuf_from_cstr",  cvm_intrin_strbuf_from_cstr    },
+    { "casprix_native_strbuf_append",     cvm_intrin_strbuf_append       },
+    { "casprix_native_strbuf_append_buf", cvm_intrin_strbuf_append_buf   },
+    { "casprix_native_strbuf_clear",      cvm_intrin_strbuf_clear        },
+    { "casprix_native_strbuf_len",        cvm_intrin_strbuf_len          },
+    { "casprix_native_strbuf_cap",        cvm_intrin_strbuf_cap          },
+    { "casprix_native_strbuf_to_string",  cvm_intrin_strbuf_to_string    },
 };
 
 static const CvmIntrinsic* cvm_find_intrinsic(const char* name) {
@@ -1717,7 +1777,11 @@ static CvmReg cvm_dispatch_call(CvmState* vm, CvmFrame* caller_frame,
     if (intrin) {
         CvmReg res = intrin->fn(args, actual);
         if (strcmp(func_name, "casprix_native_str_from_cstr") == 0 ||
-            strcmp(func_name, "casprix_native_str_concat") == 0) {
+            strcmp(func_name, "casprix_native_str_concat") == 0 ||
+            strcmp(func_name, "casprix_native_strbuf_new") == 0 ||
+            strcmp(func_name, "casprix_native_strbuf_with_cap") == 0 ||
+            strcmp(func_name, "casprix_native_strbuf_from_cstr") == 0 ||
+            strcmp(func_name, "casprix_native_strbuf_to_string") == 0) {
             if (!cvm_track_managed_ptr(vm, (void*)(uintptr_t)res)) {
                 vm->trap_code = 1;
                 return 0;

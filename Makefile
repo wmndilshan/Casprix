@@ -225,7 +225,8 @@ CVM_EXEC_SOURCES = \
     $(RUNTIME_DIR)/memory/memory.c \
     $(RUNTIME_DIR)/memory/ownership.c \
     $(RUNTIME_DIR)/memory/tlocal_heap.c \
-    $(RUNTIME_DIR)/memory/native_string.c
+    $(RUNTIME_DIR)/memory/native_string.c \
+    $(RUNTIME_DIR)/memory/native_strbuf.c
 CVM_EXEC_OBJECTS = $(patsubst $(RUNTIME_DIR)/%.c,$(OBJ_DIR)/runtime/%.o,$(CVM_EXEC_SOURCES))
 
 # ============================================================================
@@ -248,6 +249,7 @@ RUNTIME_MEMORY = \
     $(RUNTIME_DIR)/memory/tlocal_heap.c \
     $(RUNTIME_DIR)/memory/native_class.c \
     $(RUNTIME_DIR)/memory/native_string.c \
+    $(RUNTIME_DIR)/memory/native_strbuf.c \
     $(RUNTIME_DIR)/memory/native_array.c
 
 MANAGED_RT_RUNTIME_SOURCES = \
@@ -258,6 +260,7 @@ MANAGED_RT_RUNTIME_SOURCES = \
     $(RUNTIME_DIR)/memory/tlocal_heap.c \
     $(RUNTIME_DIR)/memory/native_class.c \
     $(RUNTIME_DIR)/memory/native_string.c \
+    $(RUNTIME_DIR)/memory/native_strbuf.c \
     $(RUNTIME_DIR)/memory/native_array.c \
     $(RUNTIME_DIR)/object.c \
     $(RUNTIME_DIR)/stdlib/string_ops.c

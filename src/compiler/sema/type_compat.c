@@ -101,10 +101,10 @@ TypeConvKind type_conversion_kind(DataType from, DataType to) {
     if (type_is_float(from) && type_is_integer(to))
         return TYPE_CONV_EXPLICIT_ONLY;
 
-    /* string ↔ strbuf */
+    /* string ↔ strbuf require explicit strbuf_from() / .to_string() */
     if ((from == TYPE_STRING && to == TYPE_STRBUF) ||
         (from == TYPE_STRBUF && to == TYPE_STRING))
-        return TYPE_CONV_IMPLICIT;
+        return TYPE_CONV_EXPLICIT_ONLY;
 
     /* class/struct → ref (implicit reborrow of instance) */
     if ((from == TYPE_CLASS || from == TYPE_STRUCT) && to == TYPE_REF)

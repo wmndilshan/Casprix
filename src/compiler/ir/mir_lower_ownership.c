@@ -95,6 +95,11 @@ bool mir_lower_expr_transfers_fresh_arc(Expr* expr) {
         (expr->data_type == TYPE_CLASS || expr->data_type == TYPE_STRING ||
          expr->data_type == TYPE_STRBUF || expr->data_type == TYPE_ARRAY))
         return true;
+    if (expr->type == EXPR_MEMBER_ACCESS && expr->as.member.is_method_call &&
+        expr->data_type == TYPE_STRING &&
+        expr->as.member.object &&
+        expr->as.member.object->data_type == TYPE_STRBUF)
+        return true;
     if (expr->type == EXPR_VARIABLE && expr->as.variable.is_move) return true;
     if (expr->type == EXPR_UNARY && expr->as.unary.operator == TOKEN_MOVE) return true;
     return false;
