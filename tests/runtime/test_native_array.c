@@ -133,6 +133,28 @@ static void test_shared_refs(void) {
     printf("PASS shared managed refs across 80-slot array\n");
 }
 
+static void test_deep_chain_iterative(void) {
+    int node_off[1] = { 8 };
+    int base = casprix_native_live_objects();
+    int d0 = casprix_native_destroy_count();
+    enum { DEPTH = 10000 };
+    void* tail = casprix_native_obj_alloc(16, 1, node_off, "Node");
+    void* prev = tail;
+    for (int i = 1; i < DEPTH; i++) {
+        void* cur = casprix_native_obj_alloc(16, 1, node_off, "Node");
+        store_field(cur, 8, prev);
+        casprix_native_arc_release(prev);
+        prev = cur;
+    }
+    /* Close a 10,000-node cycle; recursive collector would risk stack overflow. */
+    store_field(tail, 8, prev);
+    casprix_native_arc_release(prev);
+    casprix_native_collect_cycles();
+    assert(casprix_native_live_objects() == base);
+    assert(casprix_native_destroy_count() == d0 + DEPTH);
+    printf("PASS deep 10,000-node cycle collected iteratively\n");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {
         if (strcmp(argv[1], "oob_pos") == 0) {
@@ -160,5 +182,6 @@ int main(int argc, char** argv) {
     test_primitive_lengths();
     test_managed_lengths_and_cycles();
     test_shared_refs();
+    test_deep_chain_iterative();
     return 0;
 }
