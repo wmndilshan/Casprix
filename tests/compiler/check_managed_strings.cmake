@@ -146,4 +146,31 @@ func main() -> int {
 }"
 13)
 
+# Legacy AST backend regression (previously crashed with 0xC0000005 on string concat).
+set(legacy_input "${OUTPUT_DIR}/legacy_str_concat.cpx")
+file(WRITE "${legacy_input}" "func main() -> int {
+    let a = \"hi \"
+    let b = \"cpx\"
+    let c = a + b
+    if c == \"hi cpx\" {
+        if a != b {
+            return 11
+        }
+    }
+    return 0
+}\n")
+set(legacy_base "${OUTPUT_DIR}/legacy_str_concat")
+execute_process(COMMAND "${CASPRIX_EXE}" --legacy-backend -O0
+        -o "${legacy_base}" "${legacy_input}"
+    WORKING_DIRECTORY "${SOURCE_ROOT}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 120)
+if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "legacy_str_concat compile failed (${rc}):\n${errv}\n${outv}")
+endif()
+execute_process(COMMAND "${legacy_base}${EXE_SUFFIX}"
+    WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc TIMEOUT 30)
+if(NOT "${rc}" STREQUAL "11")
+    message(FATAL_ERROR "legacy_str_concat returned ${rc}, expected 11")
+endif()
+
 message("managed strings cross-backend regression passed")

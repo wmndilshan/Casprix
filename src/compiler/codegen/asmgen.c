@@ -982,7 +982,19 @@ static void generate_asm_literal(AssemblyGenerator* gen, Expr* expr, const char*
         }
         case TYPE_STRING: {
             int str_id = add_string_literal(gen, lit->value.string_value);
-            emit_asm(gen, "    lea %s, [rel str_%d]\n", reg, str_id);
+            /* Always align rsp to 16 bytes before calling into C runtime
+             * (expression evaluation may have pushed temporaries). */
+            emit_asm(gen, "    push r12\n");
+            emit_asm(gen, "    mov r12, rsp\n");
+            emit_asm(gen, "    and rsp, -16\n");
+            if (ABI_SHADOW_SPACE > 0)
+                emit_asm(gen, "    sub rsp, %d\n", ABI_SHADOW_SPACE);
+            emit_asm(gen, "    lea %s, [rel str_%d]\n", ABI_I_REGS[0], str_id);
+            emit_asm(gen, "    call casprix_native_str_from_cstr\n");
+            emit_asm(gen, "    mov rsp, r12\n");
+            emit_asm(gen, "    pop r12\n");
+            if (strcmp(reg, "rax") != 0)
+                emit_asm(gen, "    mov %s, rax\n", reg);
             break;
         }
         case TYPE_BOOL:
@@ -1224,16 +1236,38 @@ static void generate_asm_binary(AssemblyGenerator* gen, Expr* expr, const char* 
     switch (binary->operator) {
         case TOKEN_PLUS:
             if (expr->data_type == TYPE_STRING) {
-                // String concatenation: call nuwan_string_concat(left, right)
-                // Windows x64 calling convention: first arg in RCX, second in RDX
-                // Left operand is in reg, right is in rbx
-                emit_asm(gen, "    mov %s, %s  ; First arg (left string)\n", ABI_I_REGS[0], reg);
-                emit_asm(gen, "    mov %s, rbx  ; Second arg (right string)\n", ABI_I_REGS[1]);
-                int str_stack_adj = ABI_SHADOW_SPACE > 0 ? ABI_SHADOW_SPACE : 16;
-                emit_asm(gen, "    sub rsp, %d  ; Shadow space/alignment\n", str_stack_adj);
-                emit_asm(gen, "    call nuwan_string_concat\n");
-                emit_asm(gen, "    add rsp, %d  ; Restore stack\n", str_stack_adj);
-                emit_asm(gen, "    mov %s, rax  ; Result\n", reg);
+                /* String concatenation via ARC-managed casprix_native_str_concat.
+                 * Save operands so fresh temporaries can be released safely. */
+                emit_asm(gen, "    push %s\n", reg);
+                emit_asm(gen, "    push rbx\n");
+                emit_asm(gen, "    push r12\n");
+                emit_asm(gen, "    mov r12, rsp\n");
+                emit_asm(gen, "    and rsp, -16\n");
+                if (ABI_SHADOW_SPACE > 0)
+                    emit_asm(gen, "    sub rsp, %d\n", ABI_SHADOW_SPACE);
+                emit_asm(gen, "    mov %s, %s\n", ABI_I_REGS[0], reg);
+                emit_asm(gen, "    mov %s, rbx\n", ABI_I_REGS[1]);
+                emit_asm(gen, "    call casprix_native_str_concat\n");
+                emit_asm(gen, "    mov rsp, r12\n");
+                emit_asm(gen, "    pop r12\n");
+                emit_asm(gen, "    pop rbx\n");
+                emit_asm(gen, "    pop %s\n", reg);
+                emit_asm(gen, "    push rax\n");
+                if (binary->left->type == EXPR_LITERAL &&
+                    binary->left->as.literal.type == TYPE_STRING) {
+                    emit_asm(gen, "    push rbx\n    push r12\n    mov r12, rsp\n    and rsp, -16\n");
+                    if (ABI_SHADOW_SPACE > 0) emit_asm(gen, "    sub rsp, %d\n", ABI_SHADOW_SPACE);
+                    emit_asm(gen, "    mov %s, %s\n    call casprix_managed_arc_release\n", ABI_I_REGS[0], reg);
+                    emit_asm(gen, "    mov rsp, r12\n    pop r12\n    pop rbx\n");
+                }
+                if (binary->right->type == EXPR_LITERAL &&
+                    binary->right->as.literal.type == TYPE_STRING) {
+                    emit_asm(gen, "    push r12\n    mov r12, rsp\n    and rsp, -16\n");
+                    if (ABI_SHADOW_SPACE > 0) emit_asm(gen, "    sub rsp, %d\n", ABI_SHADOW_SPACE);
+                    emit_asm(gen, "    mov %s, rbx\n    call casprix_managed_arc_release\n", ABI_I_REGS[0]);
+                    emit_asm(gen, "    mov rsp, r12\n    pop r12\n");
+                }
+                emit_asm(gen, "    pop %s\n", reg);
             } else {
                 emit_asm(gen, "    add %s, rbx\n", reg);
                 asm_normalize_reg(gen, reg, expr->data_type);
@@ -1283,13 +1317,52 @@ static void generate_asm_binary(AssemblyGenerator* gen, Expr* expr, const char* 
             }
             break;
         case TOKEN_EQUAL:
-            emit_asm(gen, "    cmp %s, rbx\n", reg);
-            emit_asm(gen, "    sete al\n");
-            emit_asm(gen, "    movzx %s, al\n", reg);
-            break;
         case TOKEN_NOT_EQUAL:
+            if (binary->left->data_type == TYPE_STRING ||
+                binary->right->data_type == TYPE_STRING) {
+                emit_asm(gen, "    push %s\n", reg);
+                emit_asm(gen, "    push rbx\n");
+                emit_asm(gen, "    push r12\n");
+                emit_asm(gen, "    mov r12, rsp\n");
+                emit_asm(gen, "    and rsp, -16\n");
+                if (ABI_SHADOW_SPACE > 0)
+                    emit_asm(gen, "    sub rsp, %d\n", ABI_SHADOW_SPACE);
+                emit_asm(gen, "    mov %s, %s\n", ABI_I_REGS[0], reg);
+                emit_asm(gen, "    mov %s, rbx\n", ABI_I_REGS[1]);
+                emit_asm(gen, "    call casprix_native_str_eq\n");
+                emit_asm(gen, "    mov rsp, r12\n");
+                emit_asm(gen, "    pop r12\n");
+                emit_asm(gen, "    pop rbx\n");
+                emit_asm(gen, "    pop %s\n", reg);
+                emit_asm(gen, "    movzx eax, al\n");
+                if (binary->operator == TOKEN_NOT_EQUAL)
+                    emit_asm(gen, "    xor eax, 1\n");
+                emit_asm(gen, "    push rax\n");
+                if ((binary->left->type == EXPR_LITERAL &&
+                     binary->left->as.literal.type == TYPE_STRING) ||
+                    (binary->left->type == EXPR_BINARY &&
+                     binary->left->as.binary.operator == TOKEN_PLUS &&
+                     binary->left->data_type == TYPE_STRING)) {
+                    emit_asm(gen, "    push rbx\n    push r12\n    mov r12, rsp\n    and rsp, -16\n");
+                    if (ABI_SHADOW_SPACE > 0) emit_asm(gen, "    sub rsp, %d\n", ABI_SHADOW_SPACE);
+                    emit_asm(gen, "    mov %s, %s\n    call casprix_managed_arc_release\n", ABI_I_REGS[0], reg);
+                    emit_asm(gen, "    mov rsp, r12\n    pop r12\n    pop rbx\n");
+                }
+                if ((binary->right->type == EXPR_LITERAL &&
+                     binary->right->as.literal.type == TYPE_STRING) ||
+                    (binary->right->type == EXPR_BINARY &&
+                     binary->right->as.binary.operator == TOKEN_PLUS &&
+                     binary->right->data_type == TYPE_STRING)) {
+                    emit_asm(gen, "    push r12\n    mov r12, rsp\n    and rsp, -16\n");
+                    if (ABI_SHADOW_SPACE > 0) emit_asm(gen, "    sub rsp, %d\n", ABI_SHADOW_SPACE);
+                    emit_asm(gen, "    mov %s, rbx\n    call casprix_managed_arc_release\n", ABI_I_REGS[0]);
+                    emit_asm(gen, "    mov rsp, r12\n    pop r12\n");
+                }
+                emit_asm(gen, "    pop %s\n", reg);
+                break;
+            }
             emit_asm(gen, "    cmp %s, rbx\n", reg);
-            emit_asm(gen, "    setne al\n");
+            emit_asm(gen, binary->operator == TOKEN_EQUAL ? "    sete al\n" : "    setne al\n");
             emit_asm(gen, "    movzx %s, al\n", reg);
             break;
         case TOKEN_LESS:
@@ -2198,8 +2271,7 @@ static void generate_asm_declaration(AssemblyGenerator* gen, Stmt* stmt, SymbolT
     ClassSymbol* declared_class = decl->class_name
         ? lookup_class(symbols, decl->class_name) : NULL;
     if ((decl->type == TYPE_CLASS && !(declared_class && declared_class->is_enum)) ||
-        decl->type == TYPE_STRING || decl->type == TYPE_STRBUF ||
-        decl->type == TYPE_SLICE) {
+        decl->type == TYPE_STRING || decl->type == TYPE_STRBUF) {
         int off = find_local(gen, decl->name);
         drop_planner_register(&gen->drop_ctx, decl->name,
                                off, DROP_ARC, NULL, false);
@@ -2210,6 +2282,9 @@ static bool legacy_expr_is_fresh_arc(Expr* expr) {
     if (!expr) return false;
     if (expr->type == EXPR_NEW) return true;
     if (expr->type == EXPR_CALL) return true;
+    if (expr->type == EXPR_LITERAL && expr->as.literal.type == TYPE_STRING) return true;
+    if (expr->type == EXPR_BINARY && expr->as.binary.operator == TOKEN_PLUS &&
+        expr->data_type == TYPE_STRING) return true;
     if (expr->type == EXPR_VARIABLE && expr->as.variable.is_move) return true;
     if (expr->type == EXPR_UNARY && expr->as.unary.operator == TOKEN_MOVE) return true;
     return false;
@@ -2217,7 +2292,7 @@ static bool legacy_expr_is_fresh_arc(Expr* expr) {
 
 static bool legacy_type_is_managed(DataType type) {
     return type == TYPE_CLASS || type == TYPE_STRING ||
-           type == TYPE_STRBUF || type == TYPE_SLICE;
+           type == TYPE_STRBUF;
 }
 
 static void emit_legacy_retain_rax(AssemblyGenerator* gen) {
@@ -3508,6 +3583,9 @@ void generate_assembly(AssemblyGenerator* gen, Stmt** statements, int count, Sym
     emit_asm(gen, "extern arc_retain\n");
     emit_asm(gen, "extern arc_release\n");
     emit_asm(gen, "extern casprix_managed_arc_release\n");
+    emit_asm(gen, "extern casprix_native_str_from_cstr\n");
+    emit_asm(gen, "extern casprix_native_str_concat\n");
+    emit_asm(gen, "extern casprix_native_str_eq\n");
     emit_asm(gen, "extern casprix_cycle_clear_managed_child\n");
     emit_asm(gen, "; Rc<T> / scope guard (drop planner)\n");
     emit_asm(gen, "extern rc_release\n");
