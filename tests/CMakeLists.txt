@@ -914,6 +914,18 @@ if(BUILD_COMPILER AND TARGET casprix)
     set_tests_properties(compiler_slice_lifetime PROPERTIES
         TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend;ownership")
 
+    if(BUILD_RUNTIME AND TARGET casprix_runtime)
+        add_test(NAME compiler_runtime_packaging
+            COMMAND ${CMAKE_COMMAND}
+                -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+                -DFULL_RUNTIME_LIB=$<TARGET_FILE:casprix_runtime>
+                -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/runtime_packaging
+                -DHOST_WINDOWS=${WIN32}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_runtime_packaging.cmake)
+        set_tests_properties(compiler_runtime_packaging PROPERTIES
+            TIMEOUT 300 LABELS "compiler;toolchain;native;packaging")
+    endif()
+
     # Disable tests that require the Skia GUI framework when it is not built
     if(NOT ENABLE_SKIA_GUI)
         set(SKIA_TESTS
