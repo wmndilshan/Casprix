@@ -475,6 +475,8 @@ static DataType parse_type(Parser* parser) {
         DataType elem = parse_type(parser);
         (void)elem;
         if (match(parser, TOKEN_RBRACKET)) {
+            g_pending_fn_type_info = create_parameterized_type(
+                TYPE_SLICE, create_type_info(elem));
             return TYPE_SLICE;
         }
         consume(parser, TOKEN_SEMICOLON, "Expected ';' or ']' in array type");
@@ -638,6 +640,8 @@ static DataType parse_type_with_class(Parser* parser, char** out_class_name) {
         DataType elem = parse_type(parser);
         (void)elem;
         if (match(parser, TOKEN_RBRACKET)) {
+            g_pending_fn_type_info = create_parameterized_type(
+                TYPE_SLICE, create_type_info(elem));
             return TYPE_SLICE;
         }
         consume(parser, TOKEN_SEMICOLON, "Expected ';' or ']' in array type");

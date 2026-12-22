@@ -827,37 +827,79 @@ static MirValueId lower_call(MirLowerCtx* ctx, Expr* expr) {
     MirValueId* args = NULL;
     Symbol* direct_lookup = (call->name && ctx->symtable)
         ? lookup_symbol(ctx->symtable, call->name) : NULL;
-    if (call->arg_count > 0) {
+    int total_mir_args = call->arg_count;
+    if (direct_lookup && direct_lookup->kind == SYMBOL_FUNCTION &&
+        direct_lookup->param_types && direct_lookup->param_count > 0) {
+        int n = call->arg_count < direct_lookup->param_count
+            ? call->arg_count : direct_lookup->param_count;
+        for (int i = 0; i < n; i++) {
+            if (direct_lookup->param_types[i] == TYPE_SLICE) total_mir_args++;
+        }
+    }
+    if (total_mir_args > 0) {
         args = (MirValueId*)mir_arena_alloc(ctx->module->arena,
-                call->arg_count * sizeof(MirValueId));
+                total_mir_args * sizeof(MirValueId));
+        int out_i = 0;
         for (int i = 0; i < call->arg_count; i++) {
             Expr* arg = call->arguments[i];
+            DataType expected_dt = (direct_lookup &&
+                                    direct_lookup->kind == SYMBOL_FUNCTION &&
+                                    direct_lookup->param_types &&
+                                    i < direct_lookup->param_count)
+                ? direct_lookup->param_types[i] : TYPE_ERROR;
             OwnershipMode pown = (direct_lookup &&
                                   direct_lookup->kind == SYMBOL_FUNCTION &&
                                   direct_lookup->param_ownerships &&
                                   i < direct_lookup->param_count)
                 ? direct_lookup->param_ownerships[i] : OWNERSHIP_OWNED;
-            if (pown != OWNERSHIP_OWNED && arg &&
-                arg->type == EXPR_UNARY &&
-                arg->as.unary.operator == TOKEN_BITAND &&
-                arg->as.unary.operand &&
-                mir_lower_type_is_arc_class(ctx, arg->as.unary.operand->data_type,
-                                            arg->as.unary.operand->class_name)) {
+            if (expected_dt == TYPE_SLICE) {
+                MirValueId slen = MIR_VALUE_NONE;
+                MirValueId sptr;
+                if (expr_is_slice_range(arg)) {
+                    sptr = lower_slice_expr(ctx, arg, &slen);
+                } else {
+                    sptr = lower_expr(ctx, arg);
+                    if (arg && arg->type == EXPR_VARIABLE && arg->as.variable.name) {
+                        MirValueId slot = var_map_get_slice_len(ctx, arg->as.variable.name);
+                        if (slot != MIR_VALUE_NONE) {
+                            slen = mir_build_load(&ctx->builder, slot,
+                                                  mir_type_i64(ctx->module));
+                        }
+                    }
+                }
+                if (slen == MIR_VALUE_NONE) {
+                    slen = mir_build_const_int(&ctx->builder, 0,
+                                               mir_type_i64(ctx->module));
+                }
+                args[out_i++] = sptr;
+                args[out_i++] = slen;
+            } else if (pown != OWNERSHIP_OWNED && arg &&
+                       arg->type == EXPR_UNARY &&
+                       arg->as.unary.operator == TOKEN_BITAND &&
+                       arg->as.unary.operand &&
+                       mir_lower_type_is_arc_class(ctx, arg->as.unary.operand->data_type,
+                                                   arg->as.unary.operand->class_name)) {
                 /* Borrowed managed parameter receives the object pointer
                  * wrapped in MIR_BORROW / MIR_BORROW_MUT (no retain, no
                  * stack-alloca indirection). */
                 MirValueId obj = lower_expr(ctx, arg->as.unary.operand);
-                args[i] = arg->as.unary.is_mut
+                args[out_i++] = arg->as.unary.is_mut
                     ? mir_build_borrow_mut(&ctx->builder, obj)
                     : mir_build_borrow(&ctx->builder, obj);
             } else {
-                args[i] = lower_expr(ctx, arg);
+                MirValueId av = lower_expr(ctx, arg);
                 if (direct_lookup && direct_lookup->kind == SYMBOL_FUNCTION &&
                     pown == OWNERSHIP_OWNED && arg &&
                     mir_lower_type_is_arc_class(ctx, arg->data_type, arg->class_name) &&
                     !mir_lower_expr_transfers_fresh_arc(arg)) {
-                    mir_build_arc_retain(&ctx->builder, args[i]);
+                    mir_build_arc_retain(&ctx->builder, av);
                 }
+                if (direct_lookup && direct_lookup->kind == SYMBOL_FUNCTION &&
+                    direct_lookup->param_types && i < direct_lookup->param_count && arg) {
+                    av = widen_integer_arg(ctx, av, arg->data_type,
+                                           direct_lookup->param_types[i]);
+                }
+                args[out_i++] = av;
             }
         }
     }
@@ -866,17 +908,7 @@ static MirValueId lower_call(MirLowerCtx* ctx, Expr* expr) {
     if (call->name && ctx->symtable) {
         direct_symbol = lookup_symbol(ctx->symtable, call->name);
         if (direct_symbol && direct_symbol->kind == SYMBOL_FUNCTION) {
-            if (args && direct_symbol->param_types && direct_symbol->param_count > 0) {
-                int n = call->arg_count < direct_symbol->param_count
-                    ? call->arg_count : direct_symbol->param_count;
-                for (int i = 0; i < n; i++) {
-                    DataType from = call->arguments[i]
-                        ? call->arguments[i]->data_type : TYPE_ERROR;
-                    args[i] = widen_integer_arg(ctx, args[i], from,
-                                                direct_symbol->param_types[i]);
-                }
-            }
-            return mir_build_call(&ctx->builder, call->name, args, call->arg_count, ret_type);
+            return mir_build_call(&ctx->builder, call->name, args, total_mir_args, ret_type);
         }
     }
 
@@ -2201,19 +2233,47 @@ MirFunction* mir_lower_function(MirLowerCtx* ctx, Stmt* func_stmt) {
 
     MirType* ret_type = lower_type(ctx, f->return_type);
 
+    int mir_param_count = 0;
+    for (int i = 0; i < f->param_count; i++) {
+        mir_param_count += (f->parameters[i].type == TYPE_SLICE) ? 2 : 1;
+    }
+
     MirParam* params = NULL;
-    if (f->param_count > 0) {
+    if (mir_param_count > 0) {
         params = (MirParam*)mir_arena_alloc(ctx->module->arena,
-                  f->param_count * sizeof(MirParam));
+                  mir_param_count * sizeof(MirParam));
+        int mp = 0;
         for (int i = 0; i < f->param_count; i++) {
-            params[i].name = f->parameters[i].name;
-            params[i].type = lower_type(ctx, f->parameters[i].type);
-            params[i].value_id = MIR_VALUE_NONE;
+            if (f->parameters[i].type == TYPE_SLICE) {
+                DataType et = TYPE_INT;
+                if (f->parameters[i].type_info &&
+                    f->parameters[i].type_info->element_type) {
+                    et = f->parameters[i].type_info->element_type->base;
+                }
+                MirType* elem_mir = heap_array_scalar_elem_type(et)
+                    ? lower_type(ctx, et) : mir_type_i8(ctx->module);
+                char len_name[160];
+                snprintf(len_name, sizeof(len_name), "%s__len",
+                         f->parameters[i].name ? f->parameters[i].name : "slice");
+                params[mp].name = f->parameters[i].name;
+                params[mp].type = mir_type_ptr(ctx->module, elem_mir);
+                params[mp].value_id = MIR_VALUE_NONE;
+                mp++;
+                params[mp].name = mir_arena_strdup(ctx->module->arena, len_name);
+                params[mp].type = mir_type_i64(ctx->module);
+                params[mp].value_id = MIR_VALUE_NONE;
+                mp++;
+            } else {
+                params[mp].name = f->parameters[i].name;
+                params[mp].type = lower_type(ctx, f->parameters[i].type);
+                params[mp].value_id = MIR_VALUE_NONE;
+                mp++;
+            }
         }
     }
 
     MirFunction* mir_func = mir_module_add_function(ctx->module, f->name,
-                                                     ret_type, params, f->param_count);
+                                                     ret_type, params, mir_param_count);
 
     /* Save and set up context */
     MirBuilder saved_builder = ctx->builder;
@@ -2231,20 +2291,38 @@ MirFunction* mir_lower_function(MirLowerCtx* ctx, Stmt* func_stmt) {
     ctx->arc_scope_depth = 0;
 
     /* Bind parameters to alloca slots */
-    for (int i = 0; i < mir_func->param_count; i++) {
-        MirValueId param_alloca = allocate_var_storage(ctx, mir_func->params[i].name, mir_func->params[i].type);
-        mir_build_store(&ctx->builder, param_alloca, mir_func->params[i].value_id);
-        var_map_set(ctx, mir_func->params[i].name, param_alloca, mir_func->params[i].type);
+    {
+        int mp = 0;
+        for (int i = 0; i < f->param_count; i++) {
+            MirValueId param_alloca = allocate_var_storage(ctx, mir_func->params[mp].name, mir_func->params[mp].type);
+            mir_build_store(&ctx->builder, param_alloca, mir_func->params[mp].value_id);
+            var_map_set(ctx, mir_func->params[mp].name, param_alloca, mir_func->params[mp].type);
 
-        /* Match native: only OWNED class/string params are dropped by the callee. */
-        if (i < f->param_count &&
-            f->parameters[i].ownership == OWNERSHIP_OWNED &&
-            mir_lower_type_is_arc_class(ctx, f->parameters[i].type, f->parameters[i].class_name)) {
-            for (int vi = 0; vi < ctx->var_map_count; vi++) {
-                if (ctx->var_map[vi].alloca_id == param_alloca)
-                    ctx->var_map[vi].arc_owned = true;
+            if (f->parameters[i].type == TYPE_SLICE) {
+                DataType et = TYPE_INT;
+                if (f->parameters[i].type_info &&
+                    f->parameters[i].type_info->element_type) {
+                    et = f->parameters[i].type_info->element_type->base;
+                }
+                MirValueId len_alloca = allocate_var_storage(ctx, mir_func->params[mp + 1].name,
+                                                             mir_type_i64(ctx->module));
+                mir_build_store(&ctx->builder, len_alloca, mir_func->params[mp + 1].value_id);
+                var_map_set_slice_len(ctx, param_alloca, len_alloca);
+                var_map_set_array_elem_dt(ctx, param_alloca, et);
+                mp += 2;
+                continue;
             }
-            mir_lower_arc_owned_push(ctx, param_alloca);
+
+            /* Match native: only OWNED class/string params are dropped by the callee. */
+            if (f->parameters[i].ownership == OWNERSHIP_OWNED &&
+                mir_lower_type_is_arc_class(ctx, f->parameters[i].type, f->parameters[i].class_name)) {
+                for (int vi = 0; vi < ctx->var_map_count; vi++) {
+                    if (ctx->var_map[vi].alloca_id == param_alloca)
+                        ctx->var_map[vi].arc_owned = true;
+                }
+                mir_lower_arc_owned_push(ctx, param_alloca);
+            }
+            mp++;
         }
     }
 

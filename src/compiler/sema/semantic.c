@@ -3384,6 +3384,18 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                     fn_sym->param_ownerships[i] = func->parameters[i].ownership;
                 }
             }
+            if (func->param_count > 0 && !fn_sym->param_elem_types) {
+                fn_sym->param_elem_types = ALLOCATE(DataType, func->param_count);
+                for (int i = 0; i < func->param_count; i++) {
+                    DataType et = TYPE_INT;
+                    if (func->parameters[i].type == TYPE_SLICE &&
+                        func->parameters[i].type_info &&
+                        func->parameters[i].type_info->element_type) {
+                        et = func->parameters[i].type_info->element_type->base;
+                    }
+                    fn_sym->param_elem_types[i] = et;
+                }
+            }
         }
     }
     
@@ -3407,6 +3419,15 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 param->param_ownership = func->parameters[i].ownership;
                 if (func->parameters[i].ownership == OWNERSHIP_BORROW) {
                     param->is_mutable = false;
+                }
+                if (func->parameters[i].type == TYPE_SLICE) {
+                    DataType et = TYPE_INT;
+                    if (func->parameters[i].type_info &&
+                        func->parameters[i].type_info->element_type) {
+                        et = func->parameters[i].type_info->element_type->base;
+                    }
+                    param->has_heap_array_elem_type = true;
+                    param->heap_array_elem_type = et;
                 }
 
                 // Set class_info for class-type parameters

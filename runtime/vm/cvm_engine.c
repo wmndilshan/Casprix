@@ -457,6 +457,14 @@ static int cvm_pointer_origin(MirFunction* func, MirValueId id,
     color[id] = 1;
     def = cvm_def(func, id);
     int origin = CVM_ORIGIN_UNKNOWN;
+    if (!def) {
+        for (int p = 0; p < func->param_count; p++) {
+            if (func->params[p].value_id == id && func->params[p].is_typed_ptr) {
+                origin = CVM_ORIGIN_TYPED;
+                break;
+            }
+        }
+    }
     if (def) {
         switch (def->opcode) {
             case MIR_OBJ_ALLOC:

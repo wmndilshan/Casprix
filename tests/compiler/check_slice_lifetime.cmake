@@ -280,4 +280,79 @@ run_slice_rt_neg(rt_slice_range_past_len
 }"
 "invalid slice range")
 
+run_slice_pos(slice_arg_subrange
+"func sum2(s: [int]) -> int {
+    return s[0] + s[1]
+}
+func main() -> int {
+    let a = [10, 20, 30, 40]
+    return sum2(a[1..3])
+}"
+50)
+
+run_slice_pos(slice_arg_nested_and_var
+"func sum2(s: [int]) -> int {
+    return s[0] + s[1]
+}
+func main() -> int {
+    let a = [10, 20, 30, 40, 50]
+    let s = a[1..4]
+    let t = s[1..3]
+    return sum2(t)
+}"
+70)
+
+run_slice_pos(slice_arg_packed_i8
+"func sum_i8(s: [i8]) -> int {
+    let tot: i8 = s[0] + s[1]
+    if tot == 55i8 {
+        return 55
+    }
+    return 1
+}
+func main() -> int {
+    let x: i8 = 11i8
+    let y: i8 = 22i8
+    let z: i8 = 33i8
+    let a = [x, y, z]
+    return sum_i8(a[1..3])
+}"
+55)
+
+run_slice_pos(slice_arg_multi_and_stack
+"func mix(a: int, b: int, s1: [int], c: int, s2: [int], d: int) -> int {
+    return a + b + s1[0] + c + s2[1] + d
+}
+func main() -> int {
+    let arr = [10, 20, 30, 40]
+    return mix(1, 2, arr[0..2], 3, arr[2..4], 4)
+}"
+60)
+
+run_slice_pos(slice_arg_empty
+"func ignore_slice(s: [int]) -> int {
+    return 9
+}
+func main() -> int {
+    let a = [1, 2, 3]
+    return ignore_slice(a[2..2])
+}"
+9)
+
+run_slice_neg(neg_return_slice_param
+"func bad(s: [int]) -> int {
+    return s
+}"
+"Cannot return borrowed slice")
+
+run_slice_rt_neg(rt_slice_arg_oob_in_callee
+"func bad(s: [int]) -> int {
+    return s[2]
+}
+func main() -> int {
+    let a = [10, 20, 30, 40]
+    return bad(a[1..3])
+}"
+"slice index out of bounds")
+
 message("slice lifetime safety regression passed")

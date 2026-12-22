@@ -410,6 +410,7 @@ MirFunction* mir_module_add_function(MirModule* module, const char* name,
             func->params[i].name = mir_arena_strdup(module->arena, params[i].name);
             func->params[i].type = params[i].type;
             func->params[i].value_id = mir_function_new_value(func, params[i].type);
+            func->params[i].is_typed_ptr = params[i].is_typed_ptr;
         }
     } else {
         func->params = NULL;

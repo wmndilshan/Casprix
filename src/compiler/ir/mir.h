@@ -422,6 +422,7 @@ typedef struct {
     const char*     name;
     MirType*        type;
     MirValueId      value_id;      /* SSA value for this parameter */
+    bool            is_typed_ptr;  /* pointer parameter has known element stride (e.g. slice data) */
 } MirParam;
 
 struct MirFunction {
