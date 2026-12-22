@@ -96,6 +96,7 @@ runtime/
     cycle_gc.c / cycle_gc.h   Bacon-Rajan synchronous trial-deletion cycle collector
     native_class.c / .h       Interned class metadata & casprix_native_* / casprix_managed_* adapters
     native_string.c / .h      ARC-managed acyclic NUL-terminated strings (casprix_native_str_*)
+    native_array.c / .h       Scalable ARC-managed arrays (O(1) interned metadata, bounds checks)
     ownership.c / .h          Debug-only runtime borrow checker (CASPERIX_DEBUG_BORROWS)
     tlocal_heap.c / .h        Thread-local slab heap pool
     gc.c / refcount.c / region.c  Legacy/auxiliary memory subsystems
@@ -141,7 +142,8 @@ Defined in `CMakeLists.txt` and `tests/CMakeLists.txt`:
 
 - `casprix_compiler` (static library): compiler frontend, sema, middle, MIR, codegen, opt, util, driver (excluding `main.c`).
 - `casprix_cvm_exec_objs` (`OBJECT` library): shared CVM + I/O + ARC/cycle-GC runtime sources (`cvm_engine.c`, `jit_bridge.c`, `direct_io.c`, `fast_format.c`, `arc.c`, `cycle_gc.c`, `memory.c`, `native_string.c`, `ownership.c`, `tlocal_heap.c`). Compiled once and linked into `casprix`, `test_frontend_lifecycle`, and default-dispatch CVM/JIT tests.
-- `casprix_runtime` (static library): full runtime including `native_class.c`, `native_string.c`, `object.c`, `ai/`, `net/`, `stdlib/`, `skia/`.
+- `casprix_managed_rt` (static library): lightweight 10-member runtime archive (`arc.c`, `cycle_gc.c`, `ownership.c`, `memory.c`, `tlocal_heap.c`, `native_class.c`, `native_string.c`, `native_array.c`, `object.c`, `arena.c`, `string_ops.c` — 11 objects after adding `native_array.c`). Automatically discovered next to the `casprix` executable when `CASPRIX_RUNTIME_LIB`, Skia, and AI core are not requested, eliminating per-link C recompilation and avoiding `-lws2_32 -ladvapi32`.
+- `casprix_runtime` (static library): full runtime including `native_class.c`, `native_string.c`, `native_array.c`, `object.c`, `ai/`, `net/`, `stdlib/`, `skia/`.
 - `casprix` (executable): `src/main.c` + `casprix_compiler` + `casprix_cvm_exec_objs`.
 - Switch-dispatch tests (`test_mir_backend_capabilities_switch`, `test_cvm_integer_arithmetic_switch`) compile `${CASPRIX_CVM_EXEC_SOURCES}` directly with `-DCVM_FORCE_SWITCH=1`.
 - Opt-in sanitizer builds use `-DCASPRIX_SANITIZERS=address|undefined|address,undefined` (GCC/Clang; unsupported on MSVC).

@@ -86,3 +86,47 @@ Long-running stability checks (observed before process exit):
 
 Strings carry `ARC_FLAG_ACYCLIC` and `destructor = NULL`, so destructor count
 is 0 while `live_delta = 0` confirms every allocation was reclaimed.
+
+## Native Build & Linking Optimization (`6a85c8a`)
+
+Root cause diagnosed on Windows x64 (MinGW GCC 12.2.0, Ninja Debug):
+`find_prebuilt_lib_path()` did not search beside the running `casprix`
+executable, so callers without `CASPRIX_RUNTIME_LIB` recompiled all 9 runtime
+`.c` sources on every link. Link map (`build/bench_link/before_full.map`)
+confirmed `managed_class` pulls only 6 of 80 members from
+`libcasprix_runtime.a`.
+
+| Archive | Byte Size | Members |
+| --- | ---: | ---: |
+| `libcasprix_runtime.a` (before / full) | 1,435,696 B | 80 |
+| `libcasprix_managed_rt.a` (after / lightweight) | **146,452 B** | **10** (9.8× smaller) |
+
+End-to-end `--mir-native-direct -O0` compile+link measurements:
+
+| Workload | Before (`no_env`, inline `.c`) | Before (`with_full_rt`) | After (`auto_managed_rt`) | Speedup vs `no_env` | Exe Size (before → after) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `scalar` (cold 1st run) | 179,236 ms | 1,280 ms | 5,819 ms | 30.8× | 165,736 B → **58,289 B** |
+| `int_arith` | 12,686 ms | 657 ms | **292 ms** | **43.4×** | 165,736 B → **58,289 B** |
+| `func_call` | 9,491 ms | 801 ms | **688 ms** | **13.8×** | 165,754 B → **58,307 B** |
+| `managed_class` | 9,677 ms | 3,260 ms | **278 ms** | **34.8×** | 166,349 B → **152,801 B** |
+| `managed_str_arr` | 11,781 ms | 429 ms | **319 ms** | **36.9×** | 166,971 B → **158,285 B** |
+
+Test-suite impact on Windows `build/dev`:
+- `#85 compiler_mir_native_direct_int`: previously timed out at **3600s** → now **PASSED in 982.72s**
+- `compiler_managed_strings` (32/32 cells): **248.45s → 61.75s** (4.0× faster)
+- `compiler_managed_arrays` (40/40 cells, incl. 70-elem array & OOB tests): **262.00s → 55.58s** (4.7× faster)
+
+## Scalable `native_array` Benchmarks & Stability (`3ca87d4`)
+
+Measured with `gcc -std=c11 -O2` linked against `build/dev/libcasprix_managed_rt.a`:
+
+| Workload | Iterations | Live delta | Destructors | Live `array_info` | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `native_array_70_cycle` | 100 | 0 | 200 | 0 | PASS |
+| `native_array_70_cycle` | 1,000 | 0 | 2,000 | 0 | PASS |
+| `native_array_70_cycle` | 10,000 | 0 | 20,000 | 0 | PASS |
+
+| Metric | Iterations | Min | Median | Max |
+| --- | ---: | ---: | ---: | ---: |
+| `native_array_cycle` (len=128) | 100 | 1,090.0 µs | **1,167.6 µs** | 1,439.8 µs |
+| `native_array_cycle` (len=1024) | 20 | 67,040.6 µs | **70,024.7 µs** | 98,796.2 µs |

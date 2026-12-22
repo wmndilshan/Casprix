@@ -652,12 +652,112 @@ exit=11
 CVM_ARC_STATS live_objects=0 live_bytes=0 allocations=5 releases=5 collections=2 suspects=0 collected=0
 ```
 
-### 4.4 Non-Owning Slices
+### 4.4 Borrowed Non-Owning Slices & Lifetime Safety (`2e96dc4`)
 
 `TYPE_SLICE` was removed from `mir_lower_type_is_arc_class` because slices
 are non-owning interior pointers into backing storage; emitting ARC retain
-or release directly on a slice pointer is invalid. Full owning slice views
-remain unimplemented.
+or release directly on a slice pointer is invalid.
+
+Compile-time lifetime enforcement (`src/compiler/sema/semantic.c`,
+`src/compiler/sema/ownership_check.c`):
+
+- Binding `let s = a[lo..hi]` records a shared borrow (`add_borrow` +
+  `ownership_bind_loan`) against `a`, released automatically in
+  `validate_scope_end`.
+- Moving (`move a`) or reassigning (`a = ...`) a backing array while a slice
+  borrows it is rejected (`"Cannot move 'a' while borrowed"`,
+  `"Cannot assign to 'a' while borrowed"`).
+- Returning a slice borrowing a local array is rejected
+  (`"Cannot return slice borrowing local variable '...'"`).
+- Storing a borrowed slice into a class field is rejected
+  (`"Cannot store borrowed slice into class field"`).
+- At the MIR verification level, `mir_backend_caps.c:direct_ptr_class`
+  classifies `MIR_GET_ELEM_PTR` derived from `MIR_ALLOC_ARRAY` as `3`
+  (non-escaping interior pointer).
+
+#### Real Trace: Subrange Slice (`slice_subrange.cpx`)
+
+```cpx
+func main() -> int {
+    let a = [10, 20, 30, 40]
+    let s = a[1..3]
+    return s[0] + s[1]
+}
+```
+
+Prepared MIR (`build/traces_tmp/slice_subrange.mir`):
+```text
+define i32 @main() {
+  bb0 (entry):
+    %v2 = obj.alloc @Array, 48 [array len=4 elem=8 managed=0]
+    ...
+    %v23 = gep.elem %v2, %v22    ; slice s = a[1..3] (biased by +2)
+    %v26 = gep.elem %v23, %v25   ; s[0] (zero-based, 8B stride)
+    %v27 = load i32, %v26
+    %v30 = gep.elem %v23, %v29   ; s[1]
+    %v31 = load i32, %v30
+    %v32 = add i32 %v27, %v31
+    arc.release %v2             ; releases owning array a only — never s
+    ret %v32
+}
+```
+
+CVM observation:
+```text
+exit=50
+CVM_ARC_STATS live_objects=0 live_bytes=0 allocations=1 releases=1 collections=2 suspects=0 collected=0
+```
+
+### 4.5 Scalable `native_array` Runtime & Checked Bounds (`3ca87d4`)
+
+Implemented in `runtime/memory/native_array.h`,
+`runtime/memory/native_array.c`, and `cvm_heap_object_alloc_array` in
+`runtime/vm/cvm_engine.c`:
+
+- Payload layout: `[CasprixNativeArrayInfo* @ 0][int64_t length @ 8][elements @ 16...]`.
+- Interned descriptor `CasprixNativeArrayInfo` is keyed solely by
+  `(elem_size, managed_elems)` — O(1) metadata across arbitrary lengths
+  (`0`, `1`, `63`, `64`, `65`, `128`, `1,024`, `10,000`).
+- Scanner, cycle-clear, and destructor iterate `0..length-1` using the
+  payload length slot, completely removing the historical 64-offset cap.
+- Overflow-checked size calculation:
+  `(uint64_t)length > (SIZE_MAX - 16u) / (size_t)elem_size` aborts cleanly
+  with `NATIVE ARRAY ERROR: array allocation size overflow`.
+- Heap-array element reads and writes emit a noncapturing call to
+  `casprix_native_array_bounds_check(arr, idx_i64)` before `gep.elem`:
+  aborts on native with `NATIVE ARRAY ERROR: index out of bounds (...)` and
+  traps cleanly on CVM (`trap_code = 7`).
+- Shared `MemoryManager` and destroy counter are reused via
+  `casprix_native_mm()` / `casprix_native_record_destroy()`.
+
+#### Real Trace: 70-Element Managed Array (`managed_70_elems.cpx`)
+
+```text
+define i32 @main() {
+  bb0 (entry):
+    %v2 = obj.alloc @Node, 16
+    ...
+    %v7 = obj.alloc @Array, 576 [array len=70 elem=8 managed=1]
+    ...
+}
+```
+
+Native assembly calls `casprix_native_array_alloc` with zero `.rodata`
+offset array. CVM observation:
+```text
+exit=19
+CVM_ARC_STATS live_objects=0 live_bytes=0 allocations=2 releases=72 collections=2 suspects=0 collected=0
+```
+
+### 4.6 Lightweight Native Runtime Archive (`6a85c8a`)
+
+`CMakeLists.txt` and `Makefile` build `libcasprix_managed_rt.a` (lightweight
+runtime archive placed next to `casprix`), and `src/driver/pipeline.c`
+discovers it via `GetModuleFileNameA` (Windows) / `/proc/self/exe` (Unix)
+when `CASPRIX_RUNTIME_LIB`, Skia, and AI core are not requested. This
+eliminates per-link C recompilation (13.8×–43.4× faster end-to-end
+compile+link on Windows) and omits unnecessary `-lws2_32 -ladvapi32` flags
+while preserving strict `.casprix-sanitizers` metadata verification.
 
 ---
 
@@ -670,13 +770,15 @@ remain unimplemented.
 - Closures / `MIR_ALLOC_CLOSURE` and heap-boxed captured variables /
   `MIR_ALLOC_VAR` on direct x86-64.
 - Hidden allocation names beginning with `$` or `_` for `MIR_ALLOC_CLASS`.
-- Managed array literals with more than 64 tracked managed element offsets.
-- Owning slice views and general runtime bounds checking.
+- Owning slice views, slice length bounds checks, and dynamic array resizing.
+- Fixed 8-byte element slots for heap arrays (packed narrow primitive arrays
+  remain future work).
 - Concurrent / multi-threaded cycle collection and global runtime stats /
   metadata interning synchronization.
 - Resurrection inside destructors.
-- Legacy AST backend string concatenation on minimal runtime links (emits
-  unresolved `nuwan_string_concat`).
+- Legacy AST backend string concatenation crashes at runtime (`0xC0000005`,
+  separate `asmgen.c` bug even though `nuwan_string_concat` now links via
+  `libcasprix_managed_rt.a`).
 
 ---
 
