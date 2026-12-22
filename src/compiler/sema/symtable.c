@@ -17,6 +17,12 @@ void free_symbol_table(SymbolTable* table) {
         if (table->symbols[i]->param_types) {
             free(table->symbols[i]->param_types);
         }
+        if (table->symbols[i]->param_ownerships) {
+            free(table->symbols[i]->param_ownerships);
+        }
+        if (table->symbols[i]->param_elem_types) {
+            free(table->symbols[i]->param_elem_types);
+        }
         if (table->symbols[i]->closure_capture_types) {
             free(table->symbols[i]->closure_capture_types);
         }
@@ -102,7 +108,10 @@ bool add_symbol(SymbolTable* table, const char* name, SymbolKind kind,
     symbol->elem_extra = NULL;
     symbol->array_len = 0;
     symbol->param_types = NULL;
+    symbol->param_ownerships = NULL;
+    symbol->param_elem_types = NULL;
     symbol->param_count = 0;
+    symbol->param_ownership = OWNERSHIP_OWNED;
     symbol->return_type = TYPE_ERROR;
     symbol->return_type_info = NULL;
     symbol->class_info = NULL;
@@ -176,6 +185,12 @@ void exit_scope(SymbolTable* table, int* scope_depth) {
         free(symbol->name);
         if (symbol->param_types) {
             free(symbol->param_types);
+        }
+        if (symbol->param_ownerships) {
+            free(symbol->param_ownerships);
+        }
+        if (symbol->param_elem_types) {
+            free(symbol->param_elem_types);
         }
         if (symbol->closure_capture_types) {
             free(symbol->closure_capture_types);

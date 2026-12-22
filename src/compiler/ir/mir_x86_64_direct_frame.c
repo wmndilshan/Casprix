@@ -79,7 +79,8 @@ size_t mir_x86_64_direct_outgoing_bytes(const MirFunction* func) {
         for (const MirInst* inst = bb->first; inst; inst = inst->next) {
             int stack;
             if (inst->opcode == MIR_OBJ_ALLOC || inst->opcode == MIR_CONST_STRING ||
-                inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE) {
+                inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE ||
+                inst->opcode == MIR_DROP) {
                 user_call = true;
                 continue;
             }
@@ -94,7 +95,8 @@ size_t mir_x86_64_direct_outgoing_bytes(const MirFunction* func) {
         for (const MirInst* inst = bb->first; inst; inst = inst->next) {
             if (inst->opcode == MIR_CALL || inst->opcode == MIR_OBJ_ALLOC ||
                 inst->opcode == MIR_CONST_STRING ||
-                inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE)
+                inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE ||
+                inst->opcode == MIR_DROP)
                 user_call = true;
         }
     }
@@ -198,7 +200,8 @@ int mir_direct_call_marshal_slots(const MirFunction* func) {
             int regs;
             if (inst->opcode == MIR_OBJ_ALLOC) regs = 4;
             else if (inst->opcode == MIR_CONST_STRING ||
-                     inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE)
+                     inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE ||
+                     inst->opcode == MIR_DROP)
                 regs = 1;
             else if (inst->opcode != MIR_CALL) continue;
             else regs = inst->as.call.n_args < abi->reg_arg_count

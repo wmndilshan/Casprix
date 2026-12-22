@@ -755,6 +755,28 @@ static MirValueId lower_call(MirLowerCtx* ctx, Expr* expr) {
     if (call->callee &&
         call->callee->type == EXPR_VARIABLE &&
         call->callee->as.variable.name &&
+        strcmp(call->callee->as.variable.name, "drop") == 0) {
+        if (call->arg_count == 1 && call->arguments[0] &&
+            call->arguments[0]->type == EXPR_VARIABLE &&
+            call->arguments[0]->as.variable.name) {
+            const char* name = call->arguments[0]->as.variable.name;
+            MirType* vt = NULL;
+            MirValueId aid = var_map_get(ctx, name, &vt);
+            if (aid != MIR_VALUE_NONE) {
+                MirValueId cur = mir_build_load(&ctx->builder, aid,
+                    vt ? vt : mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+                MirValueId nul = mir_build_const_null(&ctx->builder,
+                    vt ? vt : mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+                mir_build_store(&ctx->builder, aid, nul);
+                mir_build_drop(&ctx->builder, cur);
+            }
+        }
+        return MIR_VALUE_NONE;
+    }
+
+    if (call->callee &&
+        call->callee->type == EXPR_VARIABLE &&
+        call->callee->as.variable.name &&
         strcmp(call->callee->as.variable.name, "dyn") == 0) {
         if (call->arg_count == 1) {
             DataType arg_type = call->arguments[0] ? call->arguments[0]->data_type : TYPE_ERROR;
@@ -803,11 +825,40 @@ static MirValueId lower_call(MirLowerCtx* ctx, Expr* expr) {
     }
 
     MirValueId* args = NULL;
+    Symbol* direct_lookup = (call->name && ctx->symtable)
+        ? lookup_symbol(ctx->symtable, call->name) : NULL;
     if (call->arg_count > 0) {
         args = (MirValueId*)mir_arena_alloc(ctx->module->arena,
                 call->arg_count * sizeof(MirValueId));
         for (int i = 0; i < call->arg_count; i++) {
-            args[i] = lower_expr(ctx, call->arguments[i]);
+            Expr* arg = call->arguments[i];
+            OwnershipMode pown = (direct_lookup &&
+                                  direct_lookup->kind == SYMBOL_FUNCTION &&
+                                  direct_lookup->param_ownerships &&
+                                  i < direct_lookup->param_count)
+                ? direct_lookup->param_ownerships[i] : OWNERSHIP_OWNED;
+            if (pown != OWNERSHIP_OWNED && arg &&
+                arg->type == EXPR_UNARY &&
+                arg->as.unary.operator == TOKEN_BITAND &&
+                arg->as.unary.operand &&
+                mir_lower_type_is_arc_class(ctx, arg->as.unary.operand->data_type,
+                                            arg->as.unary.operand->class_name)) {
+                /* Borrowed managed parameter receives the object pointer
+                 * wrapped in MIR_BORROW / MIR_BORROW_MUT (no retain, no
+                 * stack-alloca indirection). */
+                MirValueId obj = lower_expr(ctx, arg->as.unary.operand);
+                args[i] = arg->as.unary.is_mut
+                    ? mir_build_borrow_mut(&ctx->builder, obj)
+                    : mir_build_borrow(&ctx->builder, obj);
+            } else {
+                args[i] = lower_expr(ctx, arg);
+                if (direct_lookup && direct_lookup->kind == SYMBOL_FUNCTION &&
+                    pown == OWNERSHIP_OWNED && arg &&
+                    mir_lower_type_is_arc_class(ctx, arg->data_type, arg->class_name) &&
+                    !mir_lower_expr_transfers_fresh_arc(arg)) {
+                    mir_build_arc_retain(&ctx->builder, args[i]);
+                }
+            }
         }
     }
 

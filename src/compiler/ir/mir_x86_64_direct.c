@@ -639,6 +639,8 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
         }
         case MIR_GET_FIELD_PTR: {
             MirType* base = mir_function_value_type(func, inst->as.gep.base);
+            if (base && (base->kind == MIR_TYPE_REF || base->kind == MIR_TYPE_MUT_REF))
+                base = base->as.ref.pointee;
             MirType* st = (base && base->kind == MIR_TYPE_PTR) ? base->as.ptr.pointee : NULL;
             size_t offset = 0;
             if (st && st->kind == MIR_TYPE_STRUCT) {
@@ -701,7 +703,8 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             return emit_runtime_call(em, "casprix_native_obj_alloc", 4, inst->result);
         }
         case MIR_ARC_RETAIN:
-        case MIR_ARC_RELEASE: {
+        case MIR_ARC_RELEASE:
+        case MIR_DROP: {
             const char* symbol = inst->opcode == MIR_ARC_RETAIN
                 ? "casprix_native_arc_retain" : "casprix_native_arc_release";
             if (inst->opcode == MIR_ARC_RETAIN) em->saw_retain = true;

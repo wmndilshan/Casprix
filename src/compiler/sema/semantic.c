@@ -592,8 +592,10 @@ static void analyze_variable_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         return;
     }
 
-    /* Verify ownership/borrowing validity */
-    if (!check_ownership_valid(&g_ownership_ctx, var->name, expr->line)) {
+    /* Verify ownership/borrowing validity. Whole-variable assignment targets
+     * are exempt because reassignment reinitializes a moved/dropped binding. */
+    if (!(analyzer->in_lvalue && !analyzer->in_index_base) &&
+        !check_ownership_valid(&g_ownership_ctx, var->name, expr->line)) {
         // Error reported by check_ownership_valid
         expr->data_type = TYPE_ERROR;
         return;
@@ -678,6 +680,73 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
 
     if (!call->callee) {
         expr->data_type = TYPE_ERROR;
+        return;
+    }
+
+    if (call->callee->type == EXPR_VARIABLE &&
+        call->callee->as.variable.name &&
+        strcmp(call->callee->as.variable.name, "drop") == 0) {
+        if (call->arg_count != 1 || !call->arguments[0]) {
+            report_semantic_error(expr->line, expr->column,
+                "drop(...) expects exactly one argument");
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        Expr* arg = call->arguments[0];
+        if (arg->type != EXPR_VARIABLE || !arg->as.variable.name) {
+            report_semantic_error(arg->line, arg->column,
+                "drop(...) requires an owned variable binding");
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        const char* name = arg->as.variable.name;
+        Symbol* sym = lookup_symbol(analyzer->symbols, name);
+        if (!sym) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Undefined variable '%s'", name);
+            report_semantic_error(arg->line, arg->column, msg);
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        if (sym->kind == SYMBOL_PARAMETER && sym->param_ownership != OWNERSHIP_OWNED) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Cannot drop borrowed parameter '%s'", name);
+            report_semantic_error(arg->line, arg->column, msg);
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        if (ownership_borrow_target(&g_ownership_ctx, name) != NULL) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Cannot drop borrowed reference '%s'", name);
+            report_semantic_error(arg->line, arg->column, msg);
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        if (ownership_is_borrowed(&g_ownership_ctx, name)) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Cannot drop '%s' while borrowed", name);
+            report_semantic_error(arg->line, arg->column, msg);
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        if (sym->type != TYPE_CLASS && sym->type != TYPE_STRING &&
+            sym->type != TYPE_STRBUF && sym->type != TYPE_ARRAY) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "drop(...) requires a managed value (got %s)",
+                     type_to_string(sym->type));
+            report_type_error(arg->line, arg->column, msg);
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        analyze_expr(analyzer, arg);
+        if (arg->data_type == TYPE_ERROR) {
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        mark_moved(&g_ownership_ctx, name, expr->line);
+        expr->data_type = TYPE_VOID;
+        expr->class_name = NULL;
         return;
     }
 
@@ -779,6 +848,10 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     }
 
     bool has_error = false;
+    const char* tmp_borrows[32];
+    int tmp_borrow_count = 0;
+    OwnershipMode* param_owns = (callee_symbol && callee_symbol->kind == SYMBOL_FUNCTION)
+        ? callee_symbol->param_ownerships : NULL;
     for (int i = 0; i < call->arg_count; i++) {
         if (!call->arguments[i]) {
             has_error = true;
@@ -786,6 +859,17 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         }
         
         analyze_expr(analyzer, call->arguments[i]);
+
+        if (call->arguments[i]->type == EXPR_UNARY &&
+            call->arguments[i]->as.unary.operator == TOKEN_BITAND &&
+            call->arguments[i]->as.unary.operand &&
+            call->arguments[i]->as.unary.operand->type == EXPR_VARIABLE &&
+            call->arguments[i]->as.unary.operand->as.variable.name &&
+            call->arguments[i]->data_type != TYPE_ERROR &&
+            tmp_borrow_count < 32) {
+            tmp_borrows[tmp_borrow_count++] =
+                call->arguments[i]->as.unary.operand->as.variable.name;
+        }
         
         if (call->arguments[i]->data_type == TYPE_ERROR) {
             has_error = true;
@@ -795,6 +879,82 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         DataType expected_type = TYPE_ERROR;
         if (signature->param_types && signature->param_types[i]) {
             expected_type = signature->param_types[i]->base;
+        }
+        OwnershipMode expected_own = (param_owns && i < callee_symbol->param_count)
+            ? param_owns[i] : OWNERSHIP_OWNED;
+
+        if (expected_own == OWNERSHIP_BORROW_MUT) {
+            Expr* a = call->arguments[i];
+            bool ok_mut = false;
+            if (a->type == EXPR_UNARY && a->as.unary.operator == TOKEN_BITAND &&
+                a->as.unary.is_mut) {
+                ok_mut = true;
+            } else if (a->type == EXPR_VARIABLE && a->as.variable.name) {
+                Symbol* asym = lookup_symbol(analyzer->symbols, a->as.variable.name);
+                if (asym && asym->kind == SYMBOL_PARAMETER &&
+                    asym->param_ownership == OWNERSHIP_BORROW_MUT) {
+                    ok_mut = true;
+                }
+            }
+            if (!ok_mut) {
+                report_semantic_error(a->line, a->column,
+                    "Mutable borrow parameter requires '&mut <place>' or a '&mut' parameter");
+                has_error = true;
+            }
+        } else if (expected_own == OWNERSHIP_BORROW) {
+            Expr* a = call->arguments[i];
+            bool ok_sh = false;
+            if (a->type == EXPR_UNARY && a->as.unary.operator == TOKEN_BITAND) {
+                ok_sh = true;
+            } else if (a->type == EXPR_VARIABLE && a->as.variable.name) {
+                Symbol* asym = lookup_symbol(analyzer->symbols, a->as.variable.name);
+                if (asym && asym->kind == SYMBOL_PARAMETER &&
+                    (asym->param_ownership == OWNERSHIP_BORROW ||
+                     asym->param_ownership == OWNERSHIP_BORROW_MUT)) {
+                    ok_sh = true;
+                }
+            }
+            if (!ok_sh) {
+                report_semantic_error(a->line, a->column,
+                    "Borrowed parameter requires '&<place>' or a borrowed parameter");
+                has_error = true;
+            }
+        } else if (expected_type == TYPE_CLASS || expected_type == TYPE_STRING ||
+                   expected_type == TYPE_STRBUF) {
+            Expr* a = call->arguments[i];
+            if (a->type == EXPR_UNARY && a->as.unary.operator == TOKEN_BITAND) {
+                report_semantic_error(a->line, a->column,
+                    "Cannot pass borrowed reference to owning parameter");
+                has_error = true;
+            } else if (a->type == EXPR_VARIABLE && a->as.variable.name) {
+                Symbol* asym = lookup_symbol(analyzer->symbols, a->as.variable.name);
+                if (asym && asym->kind == SYMBOL_PARAMETER &&
+                    asym->param_ownership != OWNERSHIP_OWNED) {
+                    char msg[256];
+                    snprintf(msg, sizeof(msg),
+                             "Cannot move or transfer borrowed reference '%s'",
+                             a->as.variable.name);
+                    report_semantic_error(a->line, a->column, msg);
+                    has_error = true;
+                }
+            }
+        } else if (callee_symbol && callee_symbol->is_extern &&
+                   call->arguments[i]->type == EXPR_VARIABLE &&
+                   call->arguments[i]->as.variable.name) {
+            Symbol* asym = lookup_symbol(analyzer->symbols,
+                                         call->arguments[i]->as.variable.name);
+            if (asym && asym->kind == SYMBOL_PARAMETER &&
+                asym->param_ownership != OWNERSHIP_OWNED &&
+                (asym->type == TYPE_CLASS || asym->type == TYPE_STRING ||
+                 asym->type == TYPE_STRBUF)) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "Cannot pass borrowed reference '%s' to extern function",
+                         call->arguments[i]->as.variable.name);
+                report_semantic_error(call->arguments[i]->line,
+                                      call->arguments[i]->column, msg);
+                has_error = true;
+            }
         }
 
         if (expected_type != TYPE_ERROR &&
@@ -823,6 +983,9 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
                 "supported yet (pass a plain function or a non-capturing lambda)");
             has_error = true;
         }
+    }
+    for (int bi = 0; bi < tmp_borrow_count; bi++) {
+        release_borrow(&g_ownership_ctx, tmp_borrows[bi]);
     }
 
     if (has_error) {
@@ -1347,8 +1510,13 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         }
     }
 
-    // Analyze the object expression
-    analyze_expr(analyzer, member->object);
+    // Analyze the object expression (always an rvalue read of the receiver)
+    {
+        bool saved_lvalue = analyzer->in_lvalue;
+        analyzer->in_lvalue = false;
+        analyze_expr(analyzer, member->object);
+        analyzer->in_lvalue = saved_lvalue;
+    }
 
     if (member->object->data_type == TYPE_ERROR) {
         expr->data_type = TYPE_ERROR;
@@ -2310,6 +2478,37 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         return;
     }
 
+    if (assign->target->type == EXPR_MEMBER_ACCESS &&
+        assign->target->as.member.object &&
+        assign->target->as.member.object->type == EXPR_VARIABLE &&
+        assign->target->as.member.object->as.variable.name) {
+        Symbol* recv = lookup_symbol(analyzer->symbols,
+                                     assign->target->as.member.object->as.variable.name);
+        if (recv && recv->kind == SYMBOL_PARAMETER &&
+            recv->param_ownership == OWNERSHIP_BORROW) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "Cannot mutate field through immutable borrow '%s'",
+                     assign->target->as.member.object->as.variable.name);
+            report_semantic_error(stmt->line, stmt->column, msg);
+            return;
+        }
+    }
+
+    if (assign->target->type == EXPR_MEMBER_ACCESS &&
+        assign->value->type == EXPR_VARIABLE &&
+        assign->value->as.variable.name) {
+        Symbol* vs = lookup_symbol(analyzer->symbols, assign->value->as.variable.name);
+        if (vs && vs->kind == SYMBOL_PARAMETER &&
+            vs->param_ownership != OWNERSHIP_OWNED &&
+            (vs->type == TYPE_CLASS || vs->type == TYPE_STRING ||
+             vs->type == TYPE_STRBUF)) {
+            report_semantic_error(stmt->line, stmt->column,
+                                  "Cannot store borrowed reference into class field");
+            return;
+        }
+    }
+
     // Type checking
     if (assign->target->data_type != TYPE_ERROR &&
         assign->value->data_type != TYPE_ERROR &&
@@ -2360,6 +2559,15 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "Cannot assign to constant '%s'",
+                         assign->target->as.variable.name);
+                report_semantic_error(stmt->line, stmt->column, msg);
+                return;
+            }
+            if (symbol->kind == SYMBOL_PARAMETER &&
+                symbol->param_ownership != OWNERSHIP_OWNED) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "Cannot reassign borrowed parameter '%s'",
                          assign->target->as.variable.name);
                 report_semantic_error(stmt->line, stmt->column, msg);
                 return;
@@ -3166,8 +3374,16 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
      * of this function yields a result whose arity can be checked. */
     {
         Symbol* fn_sym = lookup_symbol(analyzer->symbols, func->name);
-        if (fn_sym && fn_sym->kind == SYMBOL_FUNCTION && func->return_type_info) {
-            fn_sym->return_type_info = func->return_type_info;
+        if (fn_sym && fn_sym->kind == SYMBOL_FUNCTION) {
+            if (func->return_type_info) {
+                fn_sym->return_type_info = func->return_type_info;
+            }
+            if (func->param_count > 0 && !fn_sym->param_ownerships) {
+                fn_sym->param_ownerships = ALLOCATE(OwnershipMode, func->param_count);
+                for (int i = 0; i < func->param_count; i++) {
+                    fn_sym->param_ownerships[i] = func->parameters[i].ownership;
+                }
+            }
         }
     }
     
@@ -3188,6 +3404,10 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             Symbol* param = lookup_symbol(analyzer->symbols, func->parameters[i].name);
             if (param) {
                 param->is_initialized = true;
+                param->param_ownership = func->parameters[i].ownership;
+                if (func->parameters[i].ownership == OWNERSHIP_BORROW) {
+                    param->is_mutable = false;
+                }
 
                 // Set class_info for class-type parameters
                 if (func->parameters[i].type == TYPE_CLASS && func->parameters[i].class_name) {
@@ -3227,11 +3447,12 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         if (!func->parameters[i].name) continue;
         escape_register_var(&g_escape_ctx, func->parameters[i].name, true);
 
-        /* Parameters with class type get ARC drop tracking */
+        /* Only OWNED class/string/strbuf parameters get callee ARC drop tracking. */
         DropKind dk = DROP_NONE;
-        if (func->parameters[i].type == TYPE_CLASS ||
-            func->parameters[i].type == TYPE_STRING ||
-            func->parameters[i].type == TYPE_STRBUF) {
+        if (func->parameters[i].ownership == OWNERSHIP_OWNED &&
+            (func->parameters[i].type == TYPE_CLASS ||
+             func->parameters[i].type == TYPE_STRING ||
+             func->parameters[i].type == TYPE_STRBUF)) {
             dk = DROP_ARC;
         }
         drop_planner_register(&g_drop_ctx, func->parameters[i].name,
@@ -3338,6 +3559,16 @@ static void analyze_return_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             const char* var_name = ret->value->as.variable.name;
             Symbol* sym = lookup_symbol(analyzer->symbols, var_name);
             DataType ret_type = analyzer->current_function_return_type;
+            if (sym && sym->kind == SYMBOL_PARAMETER &&
+                sym->param_ownership != OWNERSHIP_OWNED &&
+                (sym->type == TYPE_CLASS || sym->type == TYPE_STRING ||
+                 sym->type == TYPE_STRBUF)) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "Cannot return borrowed parameter '%s'", var_name);
+                report_semantic_error(stmt->line, stmt->column, msg);
+                return;
+            }
             
             if (sym && (ret_type == TYPE_REF || ret_type == TYPE_PTR || ret_type == TYPE_RAWPTR)) {
                 bool is_stack = false;

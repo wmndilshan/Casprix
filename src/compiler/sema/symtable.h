@@ -97,7 +97,10 @@ typedef struct {
 
     // For functions
     DataType* param_types;
+    OwnershipMode* param_ownerships;
+    DataType* param_elem_types;
     int param_count;
+    OwnershipMode param_ownership; /* For SYMBOL_PARAMETER: OWNED, BORROW, BORROW_MUT */
     DataType return_type;
     /* When this symbol's callable type has a structured signature that the flat
      * DataType fields cannot express (e.g. `-> lambda(int) -> int`, or a

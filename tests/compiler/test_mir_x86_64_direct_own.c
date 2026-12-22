@@ -472,18 +472,23 @@ static MirModule* case_pressure(void) {
     return module;
 }
 
-static MirModule* case_drop_rejected(void) {
-    MirModule* module = mir_module_create("drop_rejected");
+static MirModule* case_drop(void) {
+    MirModule* module = mir_module_create("drop_exec");
+    MirType* i32 = mir_type_i32(module);
     MirType* i64 = mir_type_i64(module);
     MirFunction* func = mir_module_add_function(module, "main", i64, NULL, 0);
     MirBuilder b;
-    MirValueId obj;
+    MirValueId obj, field, value, wide;
     mir_function_add_block(func, "entry");
     mir_builder_init(&b, module, func);
     mir_builder_set_block(&b, func->entry_block);
     obj = mir_build_obj_alloc(&b, "Box", 16);
+    field = mir_build_get_field_ptr(&b, obj, 1);
+    mir_build_store(&b, field, mir_build_const_int(&b, 13, i32));
+    value = mir_build_load(&b, field, i32);
+    wide = mir_build_sext(&b, value, i64);
     mir_build_drop(&b, obj);
-    mir_build_ret(&b, mir_build_const_int(&b, 0, i64));
+    mir_build_ret(&b, wide);
     return module;
 }
 
@@ -521,8 +526,8 @@ int main(void) {
         run_named("nested_fields", case_nested_fields, "casprix_native_obj_alloc", 11, 2, opt);
         run_named("cycle", case_cycle, "casprix_native_arc_release", 2, 2, opt);
         run_named("pressure", case_pressure, "casprix_native_obj_alloc", 78, 1, opt);
+        run_named("drop_exec", case_drop, "casprix_native_arc_release", 13, 1, opt);
     }
-    CHECK(expect_reject("drop", case_drop_rejected()));
     CHECK(expect_reject("hidden", case_hidden_class_rejected()));
     printf("direct ownership tests: %d passed, %d failed\n", passes, failures);
     return failures ? 1 : 0;

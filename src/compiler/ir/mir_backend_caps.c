@@ -83,8 +83,8 @@ static bool opcode_supported_emit_c(MirOpcode op) {
 
 static bool opcode_supported_mir_c_native(MirOpcode op) {
     /* Ordinary class allocation uses the shared native class runtime.
-     * DROP, virtual calls, and suspend remain unsupported. */
-    if (op == MIR_DROP || op == MIR_CALL_VIRTUAL || op == MIR_SUSPEND)
+     * DROP lowers to collector-aware release; virtual calls and suspend remain unsupported. */
+    if (op == MIR_CALL_VIRTUAL || op == MIR_SUSPEND)
         return false;
     return opcode_supported_emit_c(op);
 }
@@ -99,7 +99,7 @@ static bool opcode_supported_mir_x86_64_direct(MirOpcode op) {
         case MIR_NOP: case MIR_DEBUGLOC:
         case MIR_CONST_INT: case MIR_CONST_BOOL: case MIR_CONST_NULL: case MIR_CONST_STRING: case MIR_COPY:
         case MIR_MOVE: case MIR_BORROW: case MIR_BORROW_MUT:
-        case MIR_OBJ_ALLOC: case MIR_ARC_RETAIN: case MIR_ARC_RELEASE:
+        case MIR_OBJ_ALLOC: case MIR_ARC_RETAIN: case MIR_ARC_RELEASE: case MIR_DROP:
         case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
         case MIR_NEG:
         case MIR_BAND: case MIR_BOR: case MIR_BXOR: case MIR_BNOT:
@@ -242,6 +242,13 @@ static bool direct_class_pointer(MirType* type) {
             type->as.ptr.pointee->kind == MIR_TYPE_U8);
 }
 
+static bool direct_class_ref_or_ptr(MirType* type) {
+    if (!type) return false;
+    if (direct_class_pointer(type)) return true;
+    return (type->kind == MIR_TYPE_REF || type->kind == MIR_TYPE_MUT_REF) &&
+           direct_class_pointer(type->as.ref.pointee);
+}
+
 static bool direct_class_object(MirFunction* func, MirValueId id, unsigned char* seen) {
     MirInst* def;
     MirType* type;
@@ -251,7 +258,7 @@ static bool direct_class_object(MirFunction* func, MirValueId id, unsigned char*
     if (seen[id] == 3) return false;
     seen[id] = 1;
     type = mir_function_value_type(func, id);
-    if (!direct_class_pointer(type)) {
+    if (!direct_class_ref_or_ptr(type)) {
         seen[id] = 3;
         return false;
     }
@@ -276,6 +283,8 @@ static bool direct_class_object(MirFunction* func, MirValueId id, unsigned char*
             return true;
         case MIR_COPY:
         case MIR_MOVE:
+        case MIR_BORROW:
+        case MIR_BORROW_MUT:
             if (direct_class_object(func, def->as.transfer.source, seen)) {
                 seen[id] = 2;
                 return true;
@@ -304,7 +313,7 @@ static bool direct_class_field_ptr(MirFunction* func, MirValueId id) {
     bool ok;
     if (!def || def->opcode != MIR_GET_FIELD_PTR || def->as.gep.field_index < 0)
         return false;
-    if (!direct_class_pointer(mir_function_value_type(func, def->as.gep.base)))
+    if (!direct_class_ref_or_ptr(mir_function_value_type(func, def->as.gep.base)))
         return false;
     seen = (unsigned char*)calloc(func->next_value_id, 1);
     if (!seen) return false;
@@ -983,6 +992,7 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 break;
             case MIR_ARC_RETAIN:
             case MIR_ARC_RELEASE:
+            case MIR_DROP:
                 operands[0] = inst->as.refop.ptr;
                 operand_count = 1;
                 if (inst->result != MIR_VALUE_NONE ||
@@ -1115,7 +1125,11 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                         return direct_fail(diag, inst, "invalid or non-dominating SSA operand");
                     }
                     arg_type = mir_function_value_type(func, id);
-                    if (!direct_same_type(arg_type, callee->params[a].type)) {
+                    if (!direct_same_type(arg_type, callee->params[a].type) &&
+                        !((arg_type && (arg_type->kind == MIR_TYPE_REF ||
+                                        arg_type->kind == MIR_TYPE_MUT_REF)) &&
+                          direct_class_pointer(arg_type->as.ref.pointee) &&
+                          direct_class_pointer(callee->params[a].type))) {
                         free(defined);
                         return direct_fail(diag, inst, "call argument type mismatch");
                     }
@@ -1244,7 +1258,7 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                     break;
                 }
                 if (direct_class_field_ptr(func, inst->result) &&
-                    direct_class_pointer(result_type) &&
+                    direct_class_ref_or_ptr(result_type) &&
                     inst->as.gep.field_index <= 4096) {
                     break;
                 }
@@ -1374,7 +1388,8 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                    !(inst->opcode == MIR_CALL && inst->type &&
                      inst->type->kind == MIR_TYPE_VOID) &&
                    inst->opcode != MIR_ARC_RETAIN &&
-                   inst->opcode != MIR_ARC_RELEASE) {
+                   inst->opcode != MIR_ARC_RELEASE &&
+                   inst->opcode != MIR_DROP) {
             free(defined);
             return direct_fail(diag, inst, "value-producing instruction has no result");
         }

@@ -914,6 +914,16 @@ if(BUILD_COMPILER AND TARGET casprix)
     set_tests_properties(compiler_slice_lifetime PROPERTIES
         TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend;ownership")
 
+    add_test(NAME compiler_explicit_ownership
+        COMMAND ${CMAKE_COMMAND}
+            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
+            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/explicit_ownership
+            -DHOST_WINDOWS=${WIN32}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_explicit_ownership.cmake)
+    set_tests_properties(compiler_explicit_ownership PROPERTIES
+        TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend;ownership")
+
     if(BUILD_RUNTIME AND TARGET casprix_runtime)
         add_test(NAME compiler_runtime_packaging
             COMMAND ${CMAKE_COMMAND}
