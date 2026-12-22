@@ -146,6 +146,35 @@ SCENARIOS = {
         ("unroot", "s2"),
         ("collect",),
     ],
+    "large_array_cycle": [
+        ("allocate", "Arr"),
+        ("allocate", "Leaf"),
+        ("root", "arr", "Arr"),
+        ("root", "leaf", "Leaf"),
+        *[("allocate", f"N{i}") for i in range(1, 128)],
+        *[("edge", f"N{i}", "arr", "Arr") for i in range(1, 128)],
+        *[("edge", "Arr", f"e{i}", f"N{i}") for i in range(1, 128)],
+        ("edge", "Arr", "e0", "Leaf"),
+        ("unroot", "leaf"),
+        ("unroot", "arr"),
+        ("collect",),
+    ],
+    "multi_component_cycle": [
+        ("allocate", "C1a"),
+        ("allocate", "C1b"),
+        ("allocate", "C2a"),
+        ("allocate", "C2b"),
+        ("allocate", "Root"),
+        ("root", "r", "Root"),
+        ("edge", "C1a", "next", "C1b"),
+        ("edge", "C1b", "next", "C1a"),
+        ("edge", "C2a", "next", "C2b"),
+        ("edge", "C2b", "next", "C2a"),
+        ("edge", "Root", "child", "C2a"),
+        ("collect",),
+        ("unroot", "r"),
+        ("collect",),
+    ],
 }
 
 
@@ -290,6 +319,8 @@ def main() -> int:
             "rooted_cycle": run_scenario("rooted_cycle"),
             "parent_cycle": run_scenario("parent_cycle"),
             "cross_type_cycle": run_scenario("cross_type_cycle"),
+            "large_array_cycle": run_scenario("large_array_cycle"),
+            "multi_component_cycle": run_scenario("multi_component_cycle"),
         }
         proc = subprocess.run([args.compare_runtime], capture_output=True, text=True)
         if proc.returncode != 0:
@@ -363,6 +394,32 @@ def main() -> int:
                 },
             )
         )
+        large_obs = observed.get("large_array_cycle", {})
+        if large_obs.get("live_count") != expected["large_array_cycle"]["live_count"]:
+            failures.append(f"large_array_cycle: live_count={large_obs.get('live_count')}")
+        if not large_obs.get("destroyed_arr") or not large_obs.get("destroyed_leaf") or not large_obs.get("all_nodes_dead"):
+            failures.append(f"large_array_cycle: incomplete destroy {large_obs}")
+        if large_obs.get("array_info_count") != 0:
+            failures.append(f"large_array_cycle: array_info_count={large_obs.get('array_info_count')}")
+        multi_obs = observed.get("multi_component_cycle", {})
+        if multi_obs.get("mid_live_count") != 3:
+            failures.append(f"multi_component_cycle: mid_live_count={multi_obs.get('mid_live_count')}, expected 3")
+        failures.extend(
+            f"multi_component_cycle: {e}"
+            for e in verify_trace(
+                expected["multi_component_cycle"],
+                {
+                    "live_count": multi_obs.get("live_count"),
+                    "destroyed": {
+                        "C1a": multi_obs.get("destroyed_c1a", 0),
+                        "C1b": multi_obs.get("destroyed_c1b", 0),
+                        "C2a": multi_obs.get("destroyed_c2a", 0),
+                        "C2b": multi_obs.get("destroyed_c2b", 0),
+                        "Root": multi_obs.get("destroyed_root", 0),
+                    },
+                },
+            )
+        )
         if failures:
             print("\n".join(failures), file=sys.stderr)
             return 1
@@ -387,6 +444,14 @@ def main() -> int:
             "A": 1, "B": 1, "Arr": 1, "S1": 1, "S2": 1
         }:
             failures.append(f"cross_type_cycle {cross}")
+        large = run_scenario("large_array_cycle")
+        if large["live_count"] != 0 or len(large["destroyed"]) != 129:
+            failures.append(f"large_array_cycle {large['live_count']} {len(large['destroyed'])}")
+        multi = run_scenario("multi_component_cycle")
+        if multi["live_count"] != 0 or multi["destroyed"] != {
+            "C1a": 1, "C1b": 1, "C2a": 1, "C2b": 1, "Root": 1
+        }:
+            failures.append(f"multi_component_cycle {multi}")
         expected_bad = {
             "leak": "leak",
             "double_destroy": "double-destroy",

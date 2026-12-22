@@ -3,6 +3,7 @@
  * destroyed counts are printed as JSON so the Python oracle can compare
  * them with reachability, not with Bacon-Rajan trial deletion. */
 
+#include "memory/native_array.h"
 #include "memory/native_class.h"
 #include "memory/native_string.h"
 #include "memory/arc.h"
@@ -165,6 +166,101 @@ static int run_cross_type_cycle(void) {
            casprix_native_destroy_count() == destroys + 3 ? 0 : 1;
 }
 
+static int run_large_array_cycle(void) {
+    int node_off[1] = { 8 };
+    enum { N = 128 };
+    void* arr;
+    char* leaf;
+    ArcWeak warr;
+    ArcWeak wleaf;
+    ArcWeak wnodes[N];
+    int all_dead = 1;
+    int baseline = casprix_native_live_objects();
+    int destroys = casprix_native_destroy_count();
+    arr = casprix_native_array_alloc(N, 8, 1);
+    leaf = casprix_native_str_from_cstr("large-arr-leaf");
+    for (int i = 0; i < N; i++) {
+        void* node = casprix_native_obj_alloc(16, 1, node_off, "Node");
+        store_managed(node, 8, arr);
+        store_managed(arr, 16 + i * 8, node);
+        wnodes[i] = arc_weak_create(node);
+        casprix_native_arc_release(node);
+    }
+    /* Replace slot 0 with a string leaf to mix string + class + array. */
+    store_managed(arr, 16, leaf);
+    warr = arc_weak_create(arr);
+    wleaf = arc_weak_create(leaf);
+    casprix_native_arc_release(leaf);
+    casprix_native_arc_release(arr);
+    casprix_native_collect_cycles();
+    for (int i = 0; i < N; i++) {
+        if (arc_weak_is_alive(wnodes[i])) all_dead = 0;
+        arc_weak_release(&wnodes[i]);
+    }
+    printf("{\"scenario\":\"large_array_cycle\",\"live_count\":%d,"
+           "\"destroyed_arr\":%d,\"destroyed_leaf\":%d,\"all_nodes_dead\":%d,"
+           "\"array_info_count\":%d}\n",
+           casprix_native_live_objects() - baseline,
+           arc_weak_is_alive(warr) ? 0 : 1,
+           arc_weak_is_alive(wleaf) ? 0 : 1,
+           all_dead,
+           casprix_native_array_info_count());
+    arc_weak_release(&warr);
+    arc_weak_release(&wleaf);
+    return casprix_native_live_objects() == baseline &&
+           casprix_native_destroy_count() == destroys + N + 1 &&
+           all_dead && casprix_native_array_info_count() == 0 ? 0 : 1;
+}
+
+static int run_multi_component_cycle(void) {
+    int node_off[1] = { 8 };
+    int baseline = casprix_native_live_objects();
+    int destroys = casprix_native_destroy_count();
+    void* c1a = casprix_native_obj_alloc(16, 1, node_off, "Node");
+    void* c1b = casprix_native_obj_alloc(16, 1, node_off, "Node");
+    void* c2a = casprix_native_obj_alloc(16, 1, node_off, "Node");
+    void* c2b = casprix_native_obj_alloc(16, 1, node_off, "Node");
+    void* root = casprix_native_obj_alloc(16, 1, node_off, "Root");
+    ArcWeak wc1a = arc_weak_create(c1a);
+    ArcWeak wc1b = arc_weak_create(c1b);
+    ArcWeak wc2a = arc_weak_create(c2a);
+    ArcWeak wc2b = arc_weak_create(c2b);
+    ArcWeak wroot = arc_weak_create(root);
+    store_managed(c1a, 8, c1b);
+    store_managed(c1b, 8, c1a);
+    store_managed(c2a, 8, c2b);
+    store_managed(c2b, 8, c2a);
+    store_managed(root, 8, c2a);
+    casprix_native_arc_release(c1a);
+    casprix_native_arc_release(c1b);
+    casprix_native_arc_release(c2a);
+    casprix_native_arc_release(c2b);
+    casprix_native_collect_cycles();
+    int mid_live = casprix_native_live_objects() - baseline;
+    int mid_ok = !arc_weak_is_alive(wc1a) && !arc_weak_is_alive(wc1b) &&
+                 arc_weak_is_alive(wc2a) && arc_weak_is_alive(wc2b) &&
+                 arc_weak_is_alive(wroot) && mid_live == 3;
+    casprix_native_arc_release(root);
+    casprix_native_collect_cycles();
+    printf("{\"scenario\":\"multi_component_cycle\",\"mid_live_count\":%d,"
+           "\"live_count\":%d,\"destroyed_c1a\":%d,\"destroyed_c1b\":%d,"
+           "\"destroyed_c2a\":%d,\"destroyed_c2b\":%d,\"destroyed_root\":%d}\n",
+           mid_live,
+           casprix_native_live_objects() - baseline,
+           arc_weak_is_alive(wc1a) ? 0 : 1,
+           arc_weak_is_alive(wc1b) ? 0 : 1,
+           arc_weak_is_alive(wc2a) ? 0 : 1,
+           arc_weak_is_alive(wc2b) ? 0 : 1,
+           arc_weak_is_alive(wroot) ? 0 : 1);
+    arc_weak_release(&wc1a);
+    arc_weak_release(&wc1b);
+    arc_weak_release(&wc2a);
+    arc_weak_release(&wc2b);
+    arc_weak_release(&wroot);
+    return mid_ok && casprix_native_live_objects() == baseline &&
+           casprix_native_destroy_count() == destroys + 5 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const char* scenario = argc > 1 ? argv[1] : "all";
     int rc = 0;
@@ -177,5 +273,9 @@ int main(int argc, char** argv) {
         rc |= run_parent_cycle();
     if (strcmp(scenario, "cross_type_cycle") == 0 || strcmp(scenario, "all") == 0)
         rc |= run_cross_type_cycle();
+    if (strcmp(scenario, "large_array_cycle") == 0 || strcmp(scenario, "all") == 0)
+        rc |= run_large_array_cycle();
+    if (strcmp(scenario, "multi_component_cycle") == 0 || strcmp(scenario, "all") == 0)
+        rc |= run_multi_component_cycle();
     return rc;
 }
