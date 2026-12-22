@@ -288,16 +288,17 @@ void mir_build_store(MirBuilder* b, MirValueId ptr, MirValueId value) {
     emit_void(b, inst);
 }
 
-MirValueId mir_build_get_field_ptr(MirBuilder* b, MirValueId base, int field_idx) {
+MirValueId mir_build_get_field_ptr_typed(MirBuilder* b, MirValueId base,
+                                          int field_idx, MirType* result_type) {
     MirType* base_type = mir_function_value_type(b->func, base);
-    MirType* result_type = base_type; /* Simplified — real impl resolves field type */
-
-    /* If base is ptr to struct, get the field type */
-    if (base_type && base_type->kind == MIR_TYPE_PTR &&
-        base_type->as.ptr.pointee && base_type->as.ptr.pointee->kind == MIR_TYPE_STRUCT) {
-        MirType* st = base_type->as.ptr.pointee;
-        if (field_idx < st->as.strct.n_fields) {
-            result_type = mir_type_ptr(b->module, st->as.strct.fields[field_idx]);
+    if (!result_type) {
+        result_type = base_type;
+        if (base_type && base_type->kind == MIR_TYPE_PTR &&
+            base_type->as.ptr.pointee && base_type->as.ptr.pointee->kind == MIR_TYPE_STRUCT) {
+            MirType* st = base_type->as.ptr.pointee;
+            if (field_idx < st->as.strct.n_fields) {
+                result_type = mir_type_ptr(b->module, st->as.strct.fields[field_idx]);
+            }
         }
     }
 
@@ -306,6 +307,10 @@ MirValueId mir_build_get_field_ptr(MirBuilder* b, MirValueId base, int field_idx
     inst->as.gep.field_index = field_idx;
     inst->as.gep.index = MIR_VALUE_NONE;
     return emit(b, inst);
+}
+
+MirValueId mir_build_get_field_ptr(MirBuilder* b, MirValueId base, int field_idx) {
+    return mir_build_get_field_ptr_typed(b, base, field_idx, NULL);
 }
 
 MirValueId mir_build_get_elem_ptr(MirBuilder* b, MirValueId base, MirValueId idx) {

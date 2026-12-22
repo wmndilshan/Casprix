@@ -612,6 +612,8 @@ MirValueId mir_build_alloca(MirBuilder* b, MirType* type);
 MirValueId mir_build_load(MirBuilder* b, MirValueId ptr, MirType* type);
 void       mir_build_store(MirBuilder* b, MirValueId ptr, MirValueId value);
 MirValueId mir_build_get_field_ptr(MirBuilder* b, MirValueId base, int field_idx);
+MirValueId mir_build_get_field_ptr_typed(MirBuilder* b, MirValueId base,
+                                          int field_idx, MirType* result_type);
 MirValueId mir_build_get_elem_ptr(MirBuilder* b, MirValueId base, MirValueId idx);
 
 /* Control flow */

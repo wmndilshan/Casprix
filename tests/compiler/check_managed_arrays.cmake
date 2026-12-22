@@ -193,4 +193,72 @@ run_oob_case(oob_empty
     return a[0]
 }")
 
+run_array_case(packed_i8
+"func main() -> int {
+    let x: i8 = 12i8
+    let y: i8 = 25i8
+    let z: i8 = -5i8
+    let a = [x, y, z]
+    let sum: i8 = a[0] + a[1] + a[2]
+    if sum == 32i8 {
+        if a[2] < 0i8 {
+            return 32
+        }
+    }
+    return 1
+}"
+32)
+
+run_array_case(packed_u8
+"func main() -> int {
+    let x: u8 = 200u8
+    let y: u8 = 10u8
+    let a = [x, y]
+    let diff: u8 = a[0] - a[1]
+    if diff == 190u8 {
+        if a[0] > a[1] {
+            return 190
+        }
+    }
+    return 1
+}"
+190)
+
+run_array_case(packed_i16
+"func main() -> int {
+    let x: i16 = 30i16
+    let y: i16 = -7i16
+    let a = [x, y]
+    let sum: i16 = a[0] + a[1]
+    if sum == 23i16 {
+        if a[1] < 0i16 {
+            return 23
+        }
+    }
+    return 1
+}"
+23)
+
+run_array_case(packed_i32
+"func main() -> int {
+    let a = [100, -40, 15]
+    return a[0] + a[1] + a[2]
+}"
+75)
+
+run_array_case(packed_bool
+"func main() -> int {
+    let a = [true, false, true]
+    if a[0] {
+        if a[1] {
+            return 1
+        }
+        if a[2] {
+            return 7
+        }
+    }
+    return 1
+}"
+7)
+
 message("managed arrays cross-backend regression passed")

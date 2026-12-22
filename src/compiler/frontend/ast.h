@@ -198,6 +198,7 @@ typedef struct Expr Expr;
 typedef struct {
     Expr** elements;
     int element_count;
+    DataType element_type;
 } ArrayLiteralExpr;
 
 typedef struct {

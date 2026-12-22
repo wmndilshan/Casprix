@@ -581,9 +581,11 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             MirType* base = mir_function_value_type(func, inst->as.gep.base);
             MirType* elem = (base && base->kind == MIR_TYPE_PTR) ? base->as.ptr.pointee : NULL;
             int scale;
-            bool heap_array = false;
-            /* Trace whether base originates from MIR_ALLOC_ARRAY so heap arrays
-             * use 8-byte word stride while stack i8 arrays keep 1-byte stride. */
+            int heap_elem_size = 0;
+            /* Trace whether base originates from MIR_ALLOC_ARRAY so untyped
+             * i8* heap-array pointers use their recorded element stride while
+             * stack i8 arrays keep 1-byte stride. Typed pointers (bool, i16,
+             * i32, i64, ...) scale directly by mir_type_size(elem). */
             if (elem && (elem->kind == MIR_TYPE_I8 || elem->kind == MIR_TYPE_U8)) {
                 MirValueId cur = inst->as.gep.base;
                 for (int hops = 0; hops < 16 && cur != MIR_VALUE_NONE; hops++) {
@@ -594,7 +596,8 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
                     if (!def) break;
                     if (def->opcode == MIR_OBJ_ALLOC &&
                         def->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY) {
-                        heap_array = true;
+                        heap_elem_size = def->as.obj_alloc.array_elem_size > 0
+                            ? def->as.obj_alloc.array_elem_size : 8;
                         break;
                     }
                     if (def->opcode == MIR_COPY || def->opcode == MIR_MOVE ||
@@ -602,15 +605,26 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
                         cur = def->as.transfer.source;
                         continue;
                     }
-                    if (def->opcode == MIR_GET_ELEM_PTR) {
+                    if (def->opcode == MIR_GET_ELEM_PTR ||
+                        def->opcode == MIR_GET_FIELD_PTR) {
                         cur = def->as.gep.base;
                         continue;
+                    }
+                    if (def->opcode == MIR_LOAD && def->as.mem.ptr != MIR_VALUE_NONE) {
+                        MirValueId found = MIR_VALUE_NONE;
+                        for (MirBlock* bb = func->block_list; bb && found == MIR_VALUE_NONE; bb = bb->next_block)
+                            for (MirInst* st = bb->first; st; st = st->next)
+                                if (st->opcode == MIR_STORE && st->as.mem.ptr == def->as.mem.ptr) {
+                                    found = st->as.mem.value;
+                                    break;
+                                }
+                        if (found != MIR_VALUE_NONE) { cur = found; continue; }
                     }
                     break;
                 }
             }
-            if (heap_array) {
-                scale = 8;
+            if (heap_elem_size > 0) {
+                scale = heap_elem_size;
             } else {
                 if (elem && elem->kind == MIR_TYPE_ARRAY) elem = elem->as.array.elem;
                 scale = elem ? mir_type_size(elem) : 0;

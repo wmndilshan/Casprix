@@ -341,6 +341,31 @@ static bool direct_is_heap_array_obj(MirFunction* func, MirValueId id,
         seen[id] = 2;
         return true;
     }
+    if (def->opcode == MIR_GET_FIELD_PTR &&
+        def->as.gep.field_index == 2 &&
+        direct_is_heap_array_obj(func, def->as.gep.base, seen)) {
+        seen[id] = 2;
+        return true;
+    }
+    if (def->opcode == MIR_LOAD && def->as.mem.ptr != MIR_VALUE_NONE) {
+        int acc = 0;
+        for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+            for (MirInst* st = bb->first; st; st = st->next) {
+                if (st->opcode != MIR_STORE || st->as.mem.ptr != def->as.mem.ptr)
+                    continue;
+                if (!direct_is_heap_array_obj(func, st->as.mem.value, seen)) {
+                    acc = -1;
+                    break;
+                }
+                acc = 1;
+            }
+            if (acc < 0) break;
+        }
+        if (acc == 1) {
+            seen[id] = 2;
+            return true;
+        }
+    }
     if (def->opcode == MIR_PHI && def->as.phi.n_edges > 0) {
         int ok = 1;
         for (int e = 0; ok && e < def->as.phi.n_edges; e++)
@@ -357,7 +382,7 @@ static bool direct_is_heap_array_obj(MirFunction* func, MirValueId id,
 static bool direct_heap_array_ptr(MirFunction* func, MirValueId id) {
     unsigned char* seen;
     bool ok;
-    if (!func || !direct_class_pointer(mir_function_value_type(func, id)))
+    if (!func || !mir_x86_64_direct_supported_pointer(mir_function_value_type(func, id)))
         return false;
     seen = (unsigned char*)calloc(func->next_value_id, 1);
     if (!seen) return false;
@@ -401,8 +426,9 @@ static bool direct_alloc_supported(const MirInst* inst, bool check_direct_name) 
                 if (count > 64) return false;
                 return size >= 16 && direct_managed_layout_ok(size, offsets, count);
             }
-            if (len < 0 || esz != 8) return false;
-            return (uint64_t)len <= (SIZE_MAX - 16u) / 8u;
+            if (len < 0 || (esz != 1 && esz != 2 && esz != 4 && esz != 8)) return false;
+            if (inst->as.obj_alloc.managed_elements && esz != 8) return false;
+            return (uint64_t)len <= (SIZE_MAX - 16u) / (size_t)esz;
         }
         case MIR_ALLOC_CLOSURE:
         case MIR_ALLOC_VAR:
@@ -570,6 +596,12 @@ static int direct_ptr_class(MirFunction* func, MirValueId id, unsigned char* sta
             }
             /* fallthrough */
         case MIR_GET_FIELD_PTR:
+            if (def->opcode == MIR_GET_FIELD_PTR &&
+                direct_heap_array_ptr(func, def->as.gep.base)) {
+                state[id] = 3;
+                return 3;
+            }
+            /* fallthrough */
         case MIR_COPY:
         case MIR_MOVE:
         case MIR_BORROW:
@@ -1178,7 +1210,8 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 if (elem && elem->kind == MIR_TYPE_ARRAY) elem = elem->as.array.elem;
                 if (direct_heap_array_ptr(func, inst->as.gep.base) &&
                     direct_type_is_integer(mir_function_value_type(func, inst->as.gep.index)) &&
-                    direct_class_pointer(result_type))
+                    (direct_class_pointer(result_type) ||
+                     mir_x86_64_direct_supported_pointer(result_type)))
                     break;
                 if (!mir_x86_64_direct_supported_pointer(base_type) ||
                     !direct_type_is_integer(mir_function_value_type(func, inst->as.gep.index)) ||
@@ -1205,6 +1238,11 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                     mir_x86_64_direct_supported_pointer(result_type) &&
                     direct_same_type(result_type->as.ptr.pointee, field))
                     break;
+                if (direct_heap_array_ptr(func, inst->as.gep.base) &&
+                    (inst->as.gep.field_index == 1 || inst->as.gep.field_index == 2) &&
+                    mir_x86_64_direct_supported_pointer(result_type)) {
+                    break;
+                }
                 if (direct_class_field_ptr(func, inst->result) &&
                     direct_class_pointer(result_type) &&
                     inst->as.gep.field_index <= 4096) {

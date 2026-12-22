@@ -200,6 +200,17 @@ static MirType* lower_declaration_storage_type(MirLowerCtx* ctx,
         var_type = lower_symbol_closure_handle_type(ctx, symbol);
     }
 
+    if (!var_type && decl->type == TYPE_SLICE && symbol &&
+        symbol->has_heap_array_elem_type) {
+        DataType et = symbol->heap_array_elem_type;
+        if (et == TYPE_BOOL || et == TYPE_I8 || et == TYPE_U8 ||
+            et == TYPE_I16 || et == TYPE_U16 || et == TYPE_I32 ||
+            et == TYPE_U32 || et == TYPE_I64 || et == TYPE_U64 ||
+            et == TYPE_F32 || et == TYPE_F64) {
+            var_type = mir_type_ptr(ctx->module, lower_type(ctx, et));
+        }
+    }
+
     if (!var_type) {
         var_type = lower_type(ctx, decl->type);
     }
@@ -876,6 +887,106 @@ static bool index_uses_length_slot(DataType dt) {
     return dt != TYPE_SLICE && dt != TYPE_STATIC_ARRAY;
 }
 
+static int32_t heap_array_elem_size(DataType dt) {
+    switch (dt) {
+        case TYPE_BOOL:
+        case TYPE_I8:
+        case TYPE_U8:
+            return 1;
+        case TYPE_I16:
+        case TYPE_U16:
+            return 2;
+        case TYPE_I32:
+        case TYPE_U32:
+        case TYPE_CHAR:
+        case TYPE_F32:
+            return 4;
+        case TYPE_I64:
+        case TYPE_U64:
+        case TYPE_F64:
+        case TYPE_CLASS:
+        case TYPE_STRING:
+        case TYPE_ARRAY:
+        case TYPE_PTR:
+        case TYPE_RAWPTR:
+        case TYPE_REF:
+        case TYPE_DYN:
+        default:
+            return 8;
+    }
+}
+
+static bool heap_array_scalar_elem_type(DataType dt) {
+    return dt == TYPE_BOOL || dt == TYPE_I8 || dt == TYPE_U8 ||
+           dt == TYPE_I16 || dt == TYPE_U16 || dt == TYPE_I32 ||
+           dt == TYPE_U32 || dt == TYPE_I64 || dt == TYPE_U64 ||
+           dt == TYPE_F32 || dt == TYPE_F64;
+}
+
+static bool expr_heap_array_elem_type(MirLowerCtx* ctx, Expr* expr, DataType* out_dt) {
+    if (!expr || !out_dt) return false;
+    if (expr->type == EXPR_ARRAY_LITERAL) {
+        *out_dt = expr->as.array_literal.element_type;
+        return true;
+    }
+    if (expr->type == EXPR_VARIABLE && expr->as.variable.name && ctx->symtable) {
+        Symbol* sym = lookup_symbol(ctx->symtable, expr->as.variable.name);
+        if (sym && sym->has_heap_array_elem_type) {
+            *out_dt = sym->heap_array_elem_type;
+            return true;
+        }
+    }
+    if (expr->type == EXPR_INDEX && expr->as.index.array) {
+        return expr_heap_array_elem_type(ctx, expr->as.index.array, out_dt);
+    }
+    return false;
+}
+
+static MirType* heap_array_data_ptr_type(MirLowerCtx* ctx, Expr* arr_expr,
+                                         DataType fallback_dt) {
+    DataType elem_dt = fallback_dt;
+    if (expr_heap_array_elem_type(ctx, arr_expr, &elem_dt) &&
+        heap_array_scalar_elem_type(elem_dt)) {
+        return mir_type_ptr(ctx->module, lower_type(ctx, elem_dt));
+    }
+    if (heap_array_scalar_elem_type(fallback_dt)) {
+        return mir_type_ptr(ctx->module, lower_type(ctx, fallback_dt));
+    }
+    return mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
+}
+
+static int mir_int_bits(MirTypeKind k) {
+    switch (k) {
+        case MIR_TYPE_I8:  case MIR_TYPE_U8:  return 8;
+        case MIR_TYPE_I16: case MIR_TYPE_U16: return 16;
+        case MIR_TYPE_I32: case MIR_TYPE_U32: return 32;
+        case MIR_TYPE_I64: case MIR_TYPE_U64: return 64;
+        default: return 0;
+    }
+}
+
+static bool mir_int_unsigned(MirTypeKind k) {
+    return k == MIR_TYPE_U8 || k == MIR_TYPE_U16 ||
+           k == MIR_TYPE_U32 || k == MIR_TYPE_U64;
+}
+
+static MirValueId coerce_array_elem_value(MirLowerCtx* ctx, MirValueId val,
+                                          MirType* target_ty) {
+    MirType* src_ty = mir_function_value_type(ctx->builder.func, val);
+    if (!src_ty || !target_ty || src_ty->kind == target_ty->kind) return val;
+    int sb = mir_int_bits(src_ty->kind);
+    int tb = mir_int_bits(target_ty->kind);
+    if (sb > 0 && tb > 0) {
+        if (tb < sb) return mir_build_trunc(&ctx->builder, val, target_ty);
+        if (tb > sb) {
+            return mir_int_unsigned(src_ty->kind)
+                ? mir_build_zext(&ctx->builder, val, target_ty)
+                : mir_build_sext(&ctx->builder, val, target_ty);
+        }
+    }
+    return val;
+}
+
 static void emit_array_bounds_check(MirLowerCtx* ctx, MirValueId base, MirValueId index) {
     MirType* ptr_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
     MirType* i64_ty = mir_type_i64(ctx->module);
@@ -914,7 +1025,6 @@ static void emit_array_bounds_check(MirLowerCtx* ctx, MirValueId base, MirValueI
 static MirValueId lower_index(MirLowerCtx* ctx, Expr* expr) {
     IndexExpr* idx = &expr->as.index;
     MirValueId base = lower_expr(ctx, idx->array);
-    MirType* int_type = mir_type_i64(ctx->module);
     if (idx->index && idx->index->type == EXPR_BINARY &&
         (idx->index->as.binary.operator == TOKEN_RANGE ||
          idx->index->as.binary.operator == TOKEN_RANGE_INCLUSIVE)) {
@@ -922,23 +1032,19 @@ static MirValueId lower_index(MirLowerCtx* ctx, Expr* expr) {
          * source array owns the backing storage for the expression lifetime. */
         MirValueId start = lower_expr(ctx, idx->index->as.binary.left);
         if (index_uses_length_slot(idx->array->data_type)) {
-            MirType* start_type = mir_function_value_type(ctx->builder.func, start);
-            MirValueId bias = mir_build_const_int(&ctx->builder, 2,
-                                                  start_type ? start_type : int_type);
-            start = mir_build_add(&ctx->builder, start, bias);
+            MirType* data_ptr_ty = heap_array_data_ptr_type(ctx, idx->array, TYPE_INT);
+            base = mir_build_get_field_ptr_typed(&ctx->builder, base, 2, data_ptr_ty);
         }
         return mir_build_get_elem_ptr(&ctx->builder, base, start);
     }
     MirValueId index = lower_expr(ctx, idx->index);
+    MirType* elem_type = lower_type(ctx, expr->data_type);
     if (index_uses_length_slot(idx->array->data_type)) {
         emit_array_bounds_check(ctx, base, index);
-        MirType* index_type = mir_function_value_type(ctx->builder.func, index);
-        MirValueId bias = mir_build_const_int(&ctx->builder, 2,
-                                              index_type ? index_type : int_type);
-        index = mir_build_add(&ctx->builder, index, bias);
+        MirType* data_ptr_ty = heap_array_data_ptr_type(ctx, idx->array, expr->data_type);
+        base = mir_build_get_field_ptr_typed(&ctx->builder, base, 2, data_ptr_ty);
     }
     MirValueId elem_ptr = mir_build_get_elem_ptr(&ctx->builder, base, index);
-    MirType* elem_type = lower_type(ctx, expr->data_type);
     return mir_build_load(&ctx->builder, elem_ptr, elem_type);
 }
 
@@ -965,23 +1071,33 @@ static MirValueId lower_array_literal(MirLowerCtx* ctx, Expr* expr) {
         return mir_build_const_null(&ctx->builder,
                                     mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
     }
-    /* Slot 0 is reserved for the runtime metadata pointer.
-     * Slot 1 stores the array element count; elements start at slot 2.
+    DataType elem_dt = array->element_type;
+    bool is_managed = managed_count > 0;
+    int32_t elem_size = is_managed ? 8 : heap_array_elem_size(elem_dt);
+    MirType* elem_mir_ty = (!is_managed && heap_array_scalar_elem_type(elem_dt))
+        ? lower_type(ctx, elem_dt)
+        : mir_type_i8(ctx->module);
+    MirType* data_ptr_ty = mir_type_ptr(ctx->module, elem_mir_ty);
+    /* Offset 0: runtime metadata pointer.
+     * Offset 8 (field 1): int64 element count.
+     * Offset 16 (field 2): packed element storage (stride = elem_size).
      * Length-driven native_array / CVM scanning removes the 64-offset cap. */
-    MirValueId storage = mir_build_array_alloc(&ctx->builder, count, 8,
-                                               managed_count > 0);
-    MirValueId len_slot = mir_build_const_int(&ctx->builder, 1, int_type);
-    MirValueId length_ptr = mir_build_get_elem_ptr(&ctx->builder, storage, len_slot);
+    MirValueId storage = mir_build_array_alloc(&ctx->builder, count, elem_size,
+                                               is_managed);
+    MirValueId length_ptr = mir_build_get_field_ptr(&ctx->builder, storage, 1);
     MirValueId length = mir_build_const_int(&ctx->builder, count, int_type);
     mir_build_store(&ctx->builder, length_ptr, length);
+    MirValueId data_ptr = mir_build_get_field_ptr_typed(&ctx->builder, storage, 2, data_ptr_ty);
     for (int i = 0; i < count; i++) {
         Expr* elem = array->elements[i];
-        MirValueId index = mir_build_const_int(&ctx->builder, i + 2, int_type);
-        MirValueId ptr = mir_build_get_elem_ptr(&ctx->builder, storage, index);
+        MirValueId index = mir_build_const_int(&ctx->builder, i, int_type);
+        MirValueId ptr = mir_build_get_elem_ptr(&ctx->builder, data_ptr, index);
         MirValueId val = lower_expr(ctx, elem);
         if (elem && mir_lower_type_is_arc_class(ctx, elem->data_type, elem->class_name) &&
             !mir_lower_expr_transfers_fresh_arc(elem)) {
             mir_build_arc_retain(&ctx->builder, val);
+        } else if (!is_managed && heap_array_scalar_elem_type(elem_dt)) {
+            val = coerce_array_elem_value(ctx, val, elem_mir_ty);
         }
         mir_build_store(&ctx->builder, ptr, val);
     }
@@ -1351,23 +1467,28 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
         }
     } else if (assign->target->type == EXPR_INDEX) {
         /* Array element assignment: arr[i] = value */
-        MirValueId base = lower_expr(ctx, assign->target->as.index.array);
+        Expr* arr_expr = assign->target->as.index.array;
+        MirValueId base = lower_expr(ctx, arr_expr);
         MirValueId idx = lower_expr(ctx, assign->target->as.index.index);
-        if (index_uses_length_slot(assign->target->as.index.array->data_type)) {
+        DataType elem_dt = assign->target->data_type;
+        const char* elem_class = assign->target->class_name;
+        if (index_uses_length_slot(arr_expr->data_type)) {
             emit_array_bounds_check(ctx, base, idx);
-            MirType* index_type = mir_function_value_type(ctx->builder.func, idx);
-            MirValueId bias = mir_build_const_int(&ctx->builder, 2,
-                index_type ? index_type : mir_type_i64(ctx->module));
-            idx = mir_build_add(&ctx->builder, idx, bias);
+            MirType* data_ptr_ty = heap_array_data_ptr_type(ctx, arr_expr, elem_dt);
+            base = mir_build_get_field_ptr_typed(&ctx->builder, base, 2, data_ptr_ty);
         }
         MirValueId elem_ptr = mir_build_get_elem_ptr(&ctx->builder, base, idx);
         MirValueId value = lower_expr(ctx, assign->value);
-        DataType elem_dt = assign->target->data_type;
-        const char* elem_class = assign->target->class_name;
         if (mir_lower_type_is_arc_class(ctx, elem_dt, elem_class)) {
             mir_lower_store_arc_owned(ctx, elem_ptr, value,
                                       mir_lower_expr_transfers_fresh_arc(assign->value));
         } else {
+            DataType resolved_dt = elem_dt;
+            if (index_uses_length_slot(arr_expr->data_type) &&
+                expr_heap_array_elem_type(ctx, arr_expr, &resolved_dt) &&
+                heap_array_scalar_elem_type(resolved_dt)) {
+                value = coerce_array_elem_value(ctx, value, lower_type(ctx, resolved_dt));
+            }
             mir_build_store(&ctx->builder, elem_ptr, value);
         }
     }

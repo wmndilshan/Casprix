@@ -111,6 +111,8 @@ typedef struct {
     DataType* closure_capture_types;
     int closure_lambda_id;
     bool is_heap_allocated;
+    bool has_heap_array_elem_type;
+    DataType heap_array_elem_type;
     bool is_enum_variant;
     int64_t const_int_value;
     char* enum_name;

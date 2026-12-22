@@ -532,6 +532,40 @@ static int cvm_pointer_origin_of(MirFunction* func, MirValueId id) {
     return origin;
 }
 
+static uint64_t cvm_heap_array_elem_size(MirFunction* func, MirValueId base) {
+    MirValueId cur = base;
+    for (int hops = 0; hops < 16 && cur != MIR_VALUE_NONE; hops++) {
+        MirInst* def = cvm_def(func, cur);
+        if (!def) break;
+        if (def->opcode == MIR_OBJ_ALLOC &&
+            def->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY &&
+            def->as.obj_alloc.array_elem_size > 0) {
+            return (uint64_t)def->as.obj_alloc.array_elem_size;
+        }
+        if (def->opcode == MIR_COPY || def->opcode == MIR_MOVE ||
+            def->opcode == MIR_BORROW || def->opcode == MIR_BORROW_MUT) {
+            cur = def->as.transfer.source;
+            continue;
+        }
+        if (def->opcode == MIR_GET_ELEM_PTR || def->opcode == MIR_GET_FIELD_PTR) {
+            cur = def->as.gep.base;
+            continue;
+        }
+        if (def->opcode == MIR_LOAD && def->as.mem.ptr != MIR_VALUE_NONE) {
+            MirValueId found = MIR_VALUE_NONE;
+            for (MirBlock* bb = func->block_list; bb && found == MIR_VALUE_NONE; bb = bb->next_block)
+                for (MirInst* st = bb->first; st; st = st->next)
+                    if (st->opcode == MIR_STORE && st->as.mem.ptr == def->as.mem.ptr) {
+                        found = st->as.mem.value;
+                        break;
+                    }
+            if (found != MIR_VALUE_NONE) { cur = found; continue; }
+        }
+        break;
+    }
+    return 0u;
+}
+
 static uint64_t cvm_elem_scale(MirFunction* func, MirValueId base) {
     MirType* bt = mir_function_value_type(func, base);
     MirType* pointee = (bt && bt->kind == MIR_TYPE_PTR) ? bt->as.ptr.pointee : NULL;
@@ -541,10 +575,18 @@ static uint64_t cvm_elem_scale(MirFunction* func, MirValueId base) {
         sz = mir_type_size(pointee->as.array.elem);
         return sz > 0 ? (uint64_t)sz : 0u;
     }
-    /* Heap objects are word-addressed. A typed alloca uses the pointee's
-     * byte size. An unproved i8* is not assumed to be a heap array. */
+    if (pointee && pointee->kind != MIR_TYPE_I8 && pointee->kind != MIR_TYPE_U8) {
+        sz = mir_type_size(pointee);
+        if (sz > 0) return (uint64_t)sz;
+    }
+    /* Untyped i8* heap objects use their array element size (or 8 for
+     * legacy/class allocations). A typed alloca uses the pointee's byte
+     * size. An unproved i8* is not assumed to be a heap array. */
     origin = cvm_pointer_origin_of(func, base);
-    if (origin == CVM_ORIGIN_HEAP) return 8u;
+    if (origin == CVM_ORIGIN_HEAP) {
+        uint64_t esz = cvm_heap_array_elem_size(func, base);
+        return esz > 0u ? esz : 8u;
+    }
     if (origin == CVM_ORIGIN_TYPED && pointee) {
         sz = mir_type_size(pointee);
         return sz > 0 ? (uint64_t)sz : 0u;

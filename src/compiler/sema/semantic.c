@@ -1207,9 +1207,24 @@ static void analyze_index_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         return;
     }
 
-    /* Heap arrays stay untyped at the source level and are treated as int.
-     * A static array uses the element type recorded on its declaration. */
+    /* Heap arrays use element_type propagated from their literal/declaration
+     * (defaulting to int when untyped). Static arrays use their declaration's
+     * element type. */
     expr->data_type = TYPE_INT;
+    if (index_expr->array->type == EXPR_ARRAY_LITERAL) {
+        DataType et = index_expr->array->as.array_literal.element_type;
+        if (et != TYPE_ERROR && et != TYPE_VOID) expr->data_type = et;
+    } else if ((index_expr->array->data_type == TYPE_CLASS ||
+                index_expr->array->data_type == TYPE_ARRAY ||
+                index_expr->array->data_type == TYPE_SLICE) &&
+               index_expr->array->type == EXPR_VARIABLE &&
+               index_expr->array->as.variable.name) {
+        Symbol* array_sym = lookup_symbol(analyzer->symbols,
+                                           index_expr->array->as.variable.name);
+        if (array_sym && array_sym->has_heap_array_elem_type) {
+            expr->data_type = array_sym->heap_array_elem_type;
+        }
+    }
     if (index_expr->array->data_type == TYPE_STATIC_ARRAY &&
         index_expr->array->type == EXPR_VARIABLE &&
         index_expr->array->as.variable.name) {
@@ -1251,6 +1266,7 @@ static void analyze_array_literal_expr(SemanticAnalyzer* analyzer, Expr* expr) {
                               "Array elements must have compatible types");
         }
     }
+    array_literal->element_type = element_type;
     expr->data_type = TYPE_CLASS;
     if (expr->class_name) free(expr->class_name);
     expr->class_name = strdup("Array");
@@ -2084,6 +2100,39 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             symbol->is_const = decl->is_const;
 
             if (decl->initializer->data_type != TYPE_ERROR) {
+            /* Propagate packed heap-array / slice element type. */
+            if (decl->initializer->type == EXPR_ARRAY_LITERAL) {
+                symbol->has_heap_array_elem_type = true;
+                symbol->heap_array_elem_type = decl->initializer->as.array_literal.element_type;
+            } else if (decl->initializer->type == EXPR_VARIABLE &&
+                       decl->initializer->as.variable.name) {
+                Symbol* init_sym = lookup_symbol(analyzer->symbols,
+                                                 decl->initializer->as.variable.name);
+                if (init_sym && init_sym->has_heap_array_elem_type) {
+                    symbol->has_heap_array_elem_type = true;
+                    symbol->heap_array_elem_type = init_sym->heap_array_elem_type;
+                }
+            } else if (decl->initializer->data_type == TYPE_SLICE &&
+                       decl->initializer->type == EXPR_INDEX &&
+                       decl->initializer->as.index.array) {
+                Expr* arr = decl->initializer->as.index.array;
+                if (arr->type == EXPR_ARRAY_LITERAL) {
+                    symbol->has_heap_array_elem_type = true;
+                    symbol->heap_array_elem_type = arr->as.array_literal.element_type;
+                } else if (arr->type == EXPR_VARIABLE && arr->as.variable.name) {
+                    Symbol* arr_sym = lookup_symbol(analyzer->symbols, arr->as.variable.name);
+                    if (arr_sym && arr_sym->has_heap_array_elem_type) {
+                        symbol->has_heap_array_elem_type = true;
+                        symbol->heap_array_elem_type = arr_sym->heap_array_elem_type;
+                    } else if (arr_sym && arr_sym->type == TYPE_STATIC_ARRAY &&
+                               arr_sym->array_type_info &&
+                               arr_sym->array_type_info->element_type) {
+                        symbol->has_heap_array_elem_type = true;
+                        symbol->heap_array_elem_type = arr_sym->array_type_info->element_type->base;
+                    }
+                }
+            }
+
             /* Bind loan holder → place so scope exit releases the loan. */
             if (decl->initializer->type == EXPR_UNARY &&
                 decl->initializer->as.unary.operator == TOKEN_BITAND &&
@@ -2308,6 +2357,21 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             symbol->is_initialized = true;
             /* Reinitialization restores ownership after a prior move. */
             mark_unmoved(&g_ownership_ctx, assign->target->as.variable.name);
+
+            if (!symbol->has_heap_array_elem_type && assign->value) {
+                if (assign->value->type == EXPR_ARRAY_LITERAL) {
+                    symbol->has_heap_array_elem_type = true;
+                    symbol->heap_array_elem_type = assign->value->as.array_literal.element_type;
+                } else if (assign->value->type == EXPR_VARIABLE &&
+                           assign->value->as.variable.name) {
+                    Symbol* vs = lookup_symbol(analyzer->symbols,
+                                               assign->value->as.variable.name);
+                    if (vs && vs->has_heap_array_elem_type) {
+                        symbol->has_heap_array_elem_type = true;
+                        symbol->heap_array_elem_type = vs->heap_array_elem_type;
+                    }
+                }
+            }
 
             if (symbol->type == TYPE_FUNC) {
                 if (assign->value->type == EXPR_LAMBDA) {
