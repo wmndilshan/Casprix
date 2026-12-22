@@ -18,6 +18,10 @@
 #include <stdint.h>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <direct.h>
 #include <process.h>
 #define casprix_getcwd(buf, sz) _getcwd((buf), (int)(sz))
@@ -213,13 +217,18 @@ static const char* const k_inline_runtime_sources[] = {
     "runtime/memory/ownership.c", "runtime/memory/memory.c",
     "runtime/memory/tlocal_heap.c", "runtime/memory/native_class.c",
     "runtime/memory/native_string.c", "runtime/object.c",
-    "src/support/arena.c"
+    "src/support/arena.c", "runtime/stdlib/string_ops.c"
 };
 
 static const char* const k_inline_ai_sources[] = {
     "runtime/ai/core/tensor.c", "runtime/ai/core/autograd.c",
     "runtime/ai/core/bindings.c"
 };
+
+static bool find_preferred_runtime_lib(const char* obj_path, const char* exe_path,
+                                       bool need_skia, bool need_ai_core,
+                                       char* out, size_t outsz,
+                                       bool* out_is_managed_rt);
 
 static void append_inline_runtime_includes(DriverArgv* args, const char* root,
                                            bool have_root, char inc_bufs[3][1200]) {
@@ -239,7 +248,7 @@ static void append_inline_runtime_includes(DriverArgv* args, const char* root,
 
 static void append_inline_runtime_sources(DriverArgv* args, const char* root,
                                           bool have_root, bool include_ai,
-                                          char source_bufs[12][1200]) {
+                                          char source_bufs[13][1200]) {
     size_t basic_count = sizeof(k_inline_runtime_sources) / sizeof(k_inline_runtime_sources[0]);
     size_t ai_count = include_ai
         ? sizeof(k_inline_ai_sources) / sizeof(k_inline_ai_sources[0])
@@ -775,12 +784,16 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
                 const char* opt_flags = g_config.optimize ? "-O2" : "-g";
                 char rt_path[1024] = "";
                 char root[1024] = "";
-                char inline_sources[12][1200];
+                char inline_sources[13][1200];
                 char inc_bufs[3][1200];
                 bool have_root = false;
+                bool is_managed_rt = false;
                 char final_path[1200], temp_path[1300];
-                bool have_rt = find_prebuilt_lib_path("libcasprix_runtime.a",
-                                                     rt_path, sizeof(rt_path));
+                bool have_rt = find_preferred_runtime_lib(NULL, exe_path,
+                                                          g_link_needs_skia,
+                                                          g_link_needs_ai_core,
+                                                          rt_path, sizeof(rt_path),
+                                                          &is_managed_rt);
                 if (have_rt && !runtime_archive_matches_build(rt_path)) {
                     fprintf(stderr,
                         "Casprix runtime compatibility error: '%s' does not match this compiler's sanitizer/target configuration (%s, %s).\n",
@@ -821,9 +834,9 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
                 argv_add(&args, "-o");
                 argv_add(&args, temp_path);
                 if (have_rt) argv_add(&args, rt_path);
-                argv_add(&args, "-lws2_32");
+                if (!is_managed_rt) argv_add(&args, "-lws2_32");
                 argv_add(&args, "-lpthread");
-                argv_add(&args, "-ladvapi32");
+                if (!is_managed_rt) argv_add(&args, "-ladvapi32");
 #else
                 argv_add(&args, "-no-pie");
                 argv_add(&args, c_path);
@@ -1048,8 +1061,25 @@ static bool find_lib_next_to_path(const char* anchor_path, const char* name,
     return true;
 }
 
+static bool find_casprix_exe_dir(char* out, size_t outsz) {
+    char exe_buf[1024];
+    if (!out || outsz == 0) return false;
+#ifdef _WIN32
+    DWORD len = GetModuleFileNameA(NULL, exe_buf, (DWORD)sizeof(exe_buf));
+    if (len == 0 || len >= (DWORD)sizeof(exe_buf)) return false;
+    exe_buf[len] = '\0';
+#else
+    ssize_t len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (len <= 0) return false;
+    exe_buf[len] = '\0';
+#endif
+    extract_parent_dir(exe_buf, out, outsz);
+    return out[0] != '\0';
+}
+
 static bool find_prebuilt_lib_path(const char* name, char* out, size_t outsz) {
-    char path[512];
+    char path[1200];
+    char exe_dir[1024];
 
     if (!name || !out || outsz == 0) return false;
     out[0] = '\0';
@@ -1060,6 +1090,16 @@ static bool find_prebuilt_lib_path(const char* name, char* out, size_t outsz) {
         file_exists_readable(env)) {
         snprintf(out, outsz, "%s", env);
         return true;
+    }
+
+    /* Check beside the running casprix executable first so build trees work
+     * without requiring CASPRIX_RUNTIME_LIB in every caller. */
+    if (find_casprix_exe_dir(exe_dir, sizeof(exe_dir))) {
+        int n = snprintf(path, sizeof(path), "%s/%s", exe_dir, name);
+        if (n > 0 && (size_t)n < sizeof(path) && file_exists_readable(path)) {
+            snprintf(out, outsz, "%s", path);
+            return true;
+        }
     }
 
     static const char* dirs[] = {
@@ -1086,6 +1126,25 @@ static bool find_prebuilt_lib_path(const char* name, char* out, size_t outsz) {
     return false;
 }
 
+static bool find_preferred_runtime_lib(const char* obj_path, const char* exe_path,
+                                       bool need_skia, bool need_ai_core,
+                                       char* out, size_t outsz,
+                                       bool* out_is_managed_rt) {
+    const char* env = getenv("CASPRIX_RUNTIME_LIB");
+    if (out_is_managed_rt) *out_is_managed_rt = false;
+    if (!need_skia && !need_ai_core && (!env || !*env)) {
+        if ((obj_path && find_lib_next_to_path(obj_path, "libcasprix_managed_rt.a", out, outsz)) ||
+            (exe_path && find_lib_next_to_path(exe_path, "libcasprix_managed_rt.a", out, outsz)) ||
+            find_prebuilt_lib_path("libcasprix_managed_rt.a", out, outsz)) {
+            if (out_is_managed_rt) *out_is_managed_rt = true;
+            return true;
+        }
+    }
+    return (obj_path && find_lib_next_to_path(obj_path, "libcasprix_runtime.a", out, outsz)) ||
+           (exe_path && find_lib_next_to_path(exe_path, "libcasprix_runtime.a", out, outsz)) ||
+           find_prebuilt_lib_path("libcasprix_runtime.a", out, outsz);
+}
+
 int pipeline_link(const char* obj_file_path, const char* asm_file_path,
                   const char* exe_path) {
     const char* gcc       = get_tool_command(TOOL_GCC);
@@ -1096,9 +1155,13 @@ int pipeline_link(const char* obj_file_path, const char* asm_file_path,
     char std_path[1024] = "";
     char skia_gui_path[1024] = "";
     char skia_c_path[1024] = "";
-    bool have_rt = find_lib_next_to_path(obj_file_path, "libcasprix_runtime.a", rt_path, sizeof(rt_path)) ||
-                   find_lib_next_to_path(exe_path, "libcasprix_runtime.a", rt_path, sizeof(rt_path)) ||
-                   find_prebuilt_lib_path("libcasprix_runtime.a", rt_path, sizeof(rt_path));
+    bool need_skia = g_link_needs_skia;
+    bool need_ai_core = g_link_needs_ai_core;
+    bool is_managed_rt = false;
+    bool have_rt = find_preferred_runtime_lib(obj_file_path, exe_path,
+                                              need_skia, need_ai_core,
+                                              rt_path, sizeof(rt_path),
+                                              &is_managed_rt);
     bool have_std = find_lib_next_to_path(obj_file_path, "libcasprix_stdlib.a", std_path, sizeof(std_path)) ||
                     find_lib_next_to_path(exe_path, "libcasprix_stdlib.a", std_path, sizeof(std_path)) ||
                     find_prebuilt_lib_path("libcasprix_stdlib.a", std_path, sizeof(std_path));
@@ -1108,8 +1171,6 @@ int pipeline_link(const char* obj_file_path, const char* asm_file_path,
     bool have_skia_c = find_lib_next_to_path(obj_file_path, "libskia_c.a", skia_c_path, sizeof(skia_c_path)) ||
                        find_lib_next_to_path(exe_path, "libskia_c.a", skia_c_path, sizeof(skia_c_path)) ||
                        find_prebuilt_lib_path("libskia_c.a", skia_c_path, sizeof(skia_c_path));
-    bool need_skia = g_link_needs_skia;
-    bool need_ai_core = g_link_needs_ai_core;
     bool have_skia = have_skia_gui && have_skia_c;
 
     if (need_skia && !have_skia) {
@@ -1152,7 +1213,7 @@ int pipeline_link(const char* obj_file_path, const char* asm_file_path,
 #endif
 
     char root[1024] = "";
-    char inline_sources[12][1200];
+    char inline_sources[13][1200];
     char inc_bufs[3][1200];
     if (!have_rt) {
         bool have_root = find_source_root_for_runtime(root, sizeof(root));
@@ -1176,8 +1237,9 @@ int pipeline_link(const char* obj_file_path, const char* asm_file_path,
         argv_add(&args, "-lmsimg32");
     }
     if (have_rt) {
-        argv_add(&args, "-lws2_32"); argv_add(&args, "-lpthread");
-        argv_add(&args, "-ladvapi32");
+        if (!is_managed_rt) argv_add(&args, "-lws2_32");
+        argv_add(&args, "-lpthread");
+        if (!is_managed_rt) argv_add(&args, "-ladvapi32");
     }
 #else
     argv_add(&args, "-lm");

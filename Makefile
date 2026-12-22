@@ -108,8 +108,9 @@ INCLUDES = -I$(SRC_DIR) -I$(INCLUDE_DIR)
 # Output artefacts
 # ============================================================================
 
-TARGET      = $(BIN_DIR)/casprix$(EXE_EXT)
-RUNTIME_LIB = $(BIN_DIR)/libcasprix_runtime.a
+TARGET         = $(BIN_DIR)/casprix$(EXE_EXT)
+RUNTIME_LIB    = $(BIN_DIR)/libcasprix_runtime.a
+MANAGED_RT_LIB = $(BIN_DIR)/libcasprix_managed_rt.a
 
 # ============================================================================
 # Compiler sources
@@ -248,6 +249,20 @@ RUNTIME_MEMORY = \
     $(RUNTIME_DIR)/memory/native_class.c \
     $(RUNTIME_DIR)/memory/native_string.c
 
+MANAGED_RT_RUNTIME_SOURCES = \
+    $(RUNTIME_DIR)/memory/arc.c \
+    $(RUNTIME_DIR)/memory/cycle_gc.c \
+    $(RUNTIME_DIR)/memory/ownership.c \
+    $(RUNTIME_DIR)/memory/memory.c \
+    $(RUNTIME_DIR)/memory/tlocal_heap.c \
+    $(RUNTIME_DIR)/memory/native_class.c \
+    $(RUNTIME_DIR)/memory/native_string.c \
+    $(RUNTIME_DIR)/object.c \
+    $(RUNTIME_DIR)/stdlib/string_ops.c
+MANAGED_RT_OBJECTS = \
+    $(patsubst $(RUNTIME_DIR)/%.c,$(OBJ_DIR)/runtime/%.o,$(MANAGED_RT_RUNTIME_SOURCES)) \
+    $(OBJ_DIR)/compiler/support/arena.o
+
 ifeq ($(OS),Windows_NT)
     COROUTINE_SRC = $(wildcard $(RUNTIME_DIR)/async/coroutine_win32.c)
 else
@@ -292,9 +307,9 @@ endif
 
 all: $(TARGET)
 
-runtime: $(RUNTIME_LIB)
+runtime: $(RUNTIME_LIB) $(MANAGED_RT_LIB)
 
-all-libs: $(TARGET) $(RUNTIME_LIB)
+all-libs: $(TARGET) $(RUNTIME_LIB) $(MANAGED_RT_LIB)
 
 # ============================================================================
 # Link
@@ -310,6 +325,12 @@ $(RUNTIME_LIB): $(ALL_RUNTIME_OBJECTS) | $(BIN_DIR)
 	$(AR) rcs $@ $(ALL_RUNTIME_OBJECTS)
 	$(RANLIB) $@
 	@echo "Runtime library: $@"
+
+$(MANAGED_RT_LIB): $(MANAGED_RT_OBJECTS) | $(BIN_DIR)
+	@echo "[AR]   $@"
+	$(AR) rcs $@ $(MANAGED_RT_OBJECTS)
+	$(RANLIB) $@
+	@echo "Managed runtime library: $@"
 
 # ============================================================================
 # Compiler object rules

@@ -549,6 +549,45 @@ if(BUILD_RUNTIME)
 
     install(TARGETS casprix_runtime DESTINATION lib)
     install(FILES "${CASPRIX_RUNTIME_METADATA}" DESTINATION lib)
+
+    # Lightweight static runtime archive for compiled native programs that do
+    # not pull in Skia/AI/net/CVM. Located next to the casprix executable so
+    # direct-native and legacy links avoid recompiling runtime C sources on
+    # every invocation.
+    set(CASPRIX_MANAGED_RT_SOURCES
+        runtime/memory/arc.c
+        runtime/memory/cycle_gc.c
+        runtime/memory/ownership.c
+        runtime/memory/memory.c
+        runtime/memory/tlocal_heap.c
+        runtime/memory/native_class.c
+        runtime/memory/native_string.c
+        runtime/object.c
+        src/support/arena.c
+        runtime/stdlib/string_ops.c
+    )
+    add_library(casprix_managed_rt STATIC ${CASPRIX_MANAGED_RT_SOURCES})
+    target_include_directories(casprix_managed_rt PUBLIC
+        ${CMAKE_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/src
+    )
+    target_link_libraries(casprix_managed_rt PUBLIC
+        casprix_compile_options
+        $<$<NOT:$<BOOL:${MSVC}>>:m>
+        $<$<NOT:$<BOOL:${MSVC}>>:pthread>
+    )
+    set_target_properties(casprix_managed_rt PROPERTIES
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+    set(CASPRIX_MANAGED_RT_METADATA
+        "${CMAKE_BINARY_DIR}/libcasprix_managed_rt.a.casprix-sanitizers")
+    file(GENERATE OUTPUT "${CASPRIX_MANAGED_RT_METADATA}"
+        CONTENT "casprix-runtime-v1\nsanitizers=${CASPRIX_SANITIZERS}\nabi=${CASPRIX_RUNTIME_ABI}\n")
+    install(TARGETS casprix_managed_rt DESTINATION lib)
+    install(FILES "${CASPRIX_MANAGED_RT_METADATA}" DESTINATION lib)
 endif()
 
 # ============================================================================
