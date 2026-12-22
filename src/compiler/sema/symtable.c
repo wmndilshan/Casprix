@@ -114,6 +114,8 @@ bool add_symbol(SymbolTable* table, const char* name, SymbolKind kind,
     symbol->closure_capture_types = NULL;
     symbol->closure_lambda_id = -1;
     symbol->is_heap_allocated = false;
+    symbol->has_heap_array_elem_type = false;
+    symbol->heap_array_elem_type = TYPE_VOID;
     symbol->is_enum_variant = false;
     symbol->const_int_value = 0;
     symbol->enum_name = NULL;
