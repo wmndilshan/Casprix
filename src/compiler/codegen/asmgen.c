@@ -578,34 +578,31 @@ static void emit_scope_drops(AssemblyGenerator* gen, const DropEntry* drops,
         int skip_label = gen->label_count++;
         emit_asm(gen, "    jz .drop_skip_%d\n", skip_label);
 
-        int drop_stack_adj = ABI_SHADOW_SPACE > 0 ? ABI_SHADOW_SPACE : 16;
+        emit_asm(gen, "    push r12\n");
+        emit_asm(gen, "    mov r12, rsp\n");
+        emit_asm(gen, "    and rsp, -16\n");
+        if (ABI_SHADOW_SPACE > 0)
+            emit_asm(gen, "    sub rsp, %d\n", ABI_SHADOW_SPACE);
 
         switch (d->kind) {
             case DROP_ARC:
-                emit_asm(gen, "    sub rsp, %d\n", drop_stack_adj);
                 emit_asm(gen, "    call casprix_managed_arc_release\n");
-                emit_asm(gen, "    add rsp, %d\n", drop_stack_adj);
                 break;
             case DROP_RC:
-                emit_asm(gen, "    sub rsp, %d\n", drop_stack_adj);
                 emit_asm(gen, "    call rc_release\n");
-                emit_asm(gen, "    add rsp, %d\n", drop_stack_adj);
                 break;
             case DROP_DTOR:
-                if (d->dtor_name) {
-                    emit_asm(gen, "    sub rsp, %d\n", drop_stack_adj);
+                if (d->dtor_name)
                     emit_asm(gen, "    call %s\n", d->dtor_name);
-                    emit_asm(gen, "    add rsp, %d\n", drop_stack_adj);
-                }
                 break;
             case DROP_SCOPE_GUARD:
-                emit_asm(gen, "    sub rsp, %d\n", drop_stack_adj);
                 emit_asm(gen, "    call scope_guard_drop_extern\n");
-                emit_asm(gen, "    add rsp, %d\n", drop_stack_adj);
                 break;
             default:
                 break;
         }
+        emit_asm(gen, "    mov rsp, r12\n");
+        emit_asm(gen, "    pop r12\n");
         emit_asm(gen, ".drop_skip_%d:\n", skip_label);
     }
     emit_asm(gen, "    ; --- end scope drops ---\n");
