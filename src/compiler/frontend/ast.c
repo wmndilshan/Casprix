@@ -178,6 +178,7 @@ Expr* create_array_literal_expr(Expr** elements, int count, int line, int col) {
     expr->column = col;
     expr->as.array_literal.elements = elements;
     expr->as.array_literal.element_count = count;
+    expr->as.array_literal.element_type = TYPE_I32;
     return expr;
 }
 
@@ -646,6 +647,7 @@ Expr* clone_expr(const Expr* expr) {
             break;
         case EXPR_ARRAY_LITERAL:
             clone->as.array_literal.element_count = expr->as.array_literal.element_count;
+            clone->as.array_literal.element_type = expr->as.array_literal.element_type;
             if (expr->as.array_literal.elements) {
                 clone->as.array_literal.elements = ALLOCATE(Expr*, expr->as.array_literal.element_count);
                 for (int i = 0; i < expr->as.array_literal.element_count; i++) {
