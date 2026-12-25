@@ -1,15 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include <stdlib.h>
 #include <string.h>
-#include "compiler/sema/semantic.h"
+#include "compiler/sema/sema_internal.h"
 #include "compiler/sema/sema_classes.h"
 #include "compiler/sema/sema_closures.h"
 #include "compiler/sema/sema_types.h"
 #include "compiler/sema/sema_strbuf.h"
-#include "compiler/sema/escape_analysis.h"
-#include "compiler/sema/drop_planner.h"
-#include "compiler/sema/ownership_check.h"
-#include "compiler/sema/linear_view.h"
 #include "compiler/sema/type_compat.h"
 #include "compiler/middle/closure.h"
 #include "support/error.h"
@@ -48,16 +44,6 @@ static bool is_module_alias(const SemanticAnalyzer* analyzer, const char* name) 
     return false;
 }
 
-/* ─── Global memory-model analysis contexts ─── */
-static EscapeAnalyzer   g_escape_ctx;
-static DropPlanner      g_drop_ctx;
-static OwnershipChecker g_ownership_ctx;
-/* Per-function log of StringView bindings; reset at every function entry
- * so escape promotion (which runs after all local scopes have already been
- * torn down) can still recover the view ↔ parent map. */
-static LinearViewLog    g_linear_view_log;
-static bool             g_memory_model_inited = false;
-
 void init_semantic_analyzer(SemanticAnalyzer* analyzer) {
     analyzer->symbols = ALLOCATE(SymbolTable, 1);
     init_symbol_table(analyzer->symbols);
@@ -78,13 +64,11 @@ void init_semantic_analyzer(SemanticAnalyzer* analyzer) {
     analyzer->mir_backend = true;
     init_closure_analyzer();
 
-    /* Initialize memory-model analysis subsystems */
-    if (!g_memory_model_inited) {
-        escape_analyzer_init(&g_escape_ctx);
-        drop_planner_init(&g_drop_ctx);
-        ownership_checker_init(&g_ownership_ctx, analyzer);
-        g_memory_model_inited = true;
-    }
+    analyzer->memory = ALLOCATE(struct SemaMemory, 1);
+    memset(analyzer->memory, 0, sizeof(*analyzer->memory));
+    escape_analyzer_init(&analyzer->memory->escape);
+    drop_planner_init(&analyzer->memory->drops);
+    ownership_checker_init(&analyzer->memory->ownership, analyzer);
 }
 
 void free_semantic_analyzer(SemanticAnalyzer* analyzer) {
@@ -101,8 +85,12 @@ void free_semantic_analyzer(SemanticAnalyzer* analyzer) {
         free(analyzer->symbols);
         analyzer->symbols = NULL;
     }
-    if (g_memory_model_inited) ownership_checker_destroy(&g_ownership_ctx);
-    g_memory_model_inited = false;
+    if (analyzer->memory) {
+        ownership_checker_destroy(&analyzer->memory->ownership);
+        linear_view_log_reset(&analyzer->memory->views);
+        free(analyzer->memory);
+        analyzer->memory = NULL;
+    }
 }
 
 static const char* type_to_string(DataType type) {
@@ -656,8 +644,8 @@ static void analyze_unary_expr(SemanticAnalyzer* analyzer, Expr* expr) {
                 unary->operand->as.variable.name) {
                 const char* place = unary->operand->as.variable.name;
                 bool ok = unary->is_mut
-                    ? add_mut_borrow(&g_ownership_ctx, place, expr->line)
-                    : add_borrow(&g_ownership_ctx, place, expr->line);
+                    ? add_mut_borrow(&analyzer->memory->ownership, place, expr->line)
+                    : add_borrow(&analyzer->memory->ownership, place, expr->line);
                 if (!ok) {
                     expr->data_type = TYPE_ERROR;
                 }
@@ -748,7 +736,7 @@ static void analyze_variable_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     /* Verify ownership/borrowing validity. Whole-variable assignment targets
      * are exempt because reassignment reinitializes a moved/dropped binding. */
     if (!(analyzer->in_lvalue && !analyzer->in_index_base) &&
-        !check_ownership_valid(&g_ownership_ctx, var->name, expr->line)) {
+        !check_ownership_valid(&analyzer->memory->ownership, var->name, expr->line)) {
         // Error reported by check_ownership_valid
         expr->data_type = TYPE_ERROR;
         return;
@@ -911,7 +899,7 @@ static bool check_method_argument_ownership(SemanticAnalyzer* analyzer, Expr** a
     }
     for (int i = 0; i < count; i++) {
         const char* name = temporary_borrow_name(args[i]);
-        if (name) release_borrow(&g_ownership_ctx, name);
+        if (name) release_borrow(&analyzer->memory->ownership, name);
     }
     return ok;
 }
@@ -967,14 +955,14 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             expr->data_type = TYPE_ERROR;
             return;
         }
-        if (ownership_borrow_target(&g_ownership_ctx, name) != NULL) {
+        if (ownership_borrow_target(&analyzer->memory->ownership, name) != NULL) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Cannot drop borrowed reference '%s'", name);
             report_semantic_error(arg->line, arg->column, msg);
             expr->data_type = TYPE_ERROR;
             return;
         }
-        if (ownership_is_borrowed(&g_ownership_ctx, name)) {
+        if (ownership_is_borrowed(&analyzer->memory->ownership, name)) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Cannot drop '%s' while borrowed", name);
             report_semantic_error(arg->line, arg->column, msg);
@@ -997,7 +985,7 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             expr->data_type = TYPE_ERROR;
             return;
         }
-        mark_moved(&g_ownership_ctx, name, expr->line);
+        mark_moved(&analyzer->memory->ownership, name, expr->line);
         expr->data_type = TYPE_VOID;
         expr->class_name = NULL;
         return;
@@ -1154,7 +1142,7 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     }
     for (int i = 0; i < call->arg_count; i++) {
         const char* name = temporary_borrow_name(call->arguments[i]);
-        if (name) release_borrow(&g_ownership_ctx, name);
+        if (name) release_borrow(&analyzer->memory->ownership, name);
     }
 
     if (has_error) {
@@ -1734,7 +1722,7 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     if (member->object->data_type == TYPE_STRBUF) {
         for (int i = 0; member->is_method_call && i < member->arg_count; i++)
             analyze_expr(analyzer, member->arguments[i]);
-        sema_check_strbuf_method(analyzer, &g_ownership_ctx, expr);
+        sema_check_strbuf_method(analyzer, &analyzer->memory->ownership, expr);
         return;
     }
 
@@ -2214,7 +2202,7 @@ static void analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     analyzer->loop_depth = 0;
     /* The body works on the closure's own copies: moving one out does not move
      * the binding it was captured from. */
-    own_state_snapshot(&g_ownership_ctx, &outer_moves);
+    own_state_snapshot(&analyzer->memory->ownership, &outer_moves);
 
     enter_scope(analyzer->symbols, &analyzer->scope_depth);
     for (int i = 0; i < lambda->param_count; i++) {
@@ -2239,7 +2227,7 @@ static void analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     }
     exit_scope(analyzer->symbols, &analyzer->scope_depth);
 
-    own_state_restore(&g_ownership_ctx, &outer_moves);
+    own_state_restore(&analyzer->memory->ownership, &outer_moves);
     own_state_free(&outer_moves);
     analyzer->current_function_return_type = prev_return_type;
     analyzer->current_return_type_info = prev_return_info;
@@ -2500,14 +2488,14 @@ static void analyze_await_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     }
 }
 
-static Symbol* slice_backing_sym(SymbolTable* symbols, Expr* expr) {
+static Symbol* slice_backing_sym(SemanticAnalyzer* analyzer, Expr* expr) {
     while (expr) {
         if (expr->type == EXPR_VARIABLE && expr->as.variable.name) {
-            Symbol* target = (Symbol*)ownership_borrow_target_sym(&g_ownership_ctx,
+            Symbol* target = (Symbol*)ownership_borrow_target_sym(&analyzer->memory->ownership,
                                                                   expr->as.variable.name);
             if (target) return target;
             if (expr->data_type == TYPE_SLICE) return NULL;
-            return lookup_symbol(symbols, expr->as.variable.name);
+            return lookup_symbol(analyzer->symbols, expr->as.variable.name);
         }
         if (expr->type == EXPR_INDEX && expr->as.index.array) {
             expr = expr->as.index.array;
@@ -2518,10 +2506,10 @@ static Symbol* slice_backing_sym(SymbolTable* symbols, Expr* expr) {
     return NULL;
 }
 
-static const char* slice_backing_var_name(Expr* expr) {
+static const char* slice_backing_var_name(SemanticAnalyzer* analyzer, Expr* expr) {
     while (expr) {
         if (expr->type == EXPR_VARIABLE && expr->as.variable.name) {
-            const char* target = ownership_borrow_target(&g_ownership_ctx,
+            const char* target = ownership_borrow_target(&analyzer->memory->ownership,
                                                          expr->as.variable.name);
             return target ? target : (expr->data_type == TYPE_SLICE ? NULL : expr->as.variable.name);
         }
@@ -2594,7 +2582,7 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
         // If this is a move expression, mark the source variable as moved
         if (is_move_expr(decl->initializer)) {
-            mark_moved(&g_ownership_ctx, decl->initializer->as.variable.name, stmt->line);
+            mark_moved(&analyzer->memory->ownership, decl->initializer->as.variable.name, stmt->line);
         }
 
         /* A capturing lambda with mutable captures may be bound to a let/mut:
@@ -2699,22 +2687,22 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 decl->initializer->as.unary.operand &&
                 decl->initializer->as.unary.operand->type == EXPR_VARIABLE &&
                 decl->initializer->as.unary.operand->as.variable.name) {
-                ownership_bind_loan(&g_ownership_ctx, decl->name,
+                ownership_bind_loan(&analyzer->memory->ownership, decl->name,
                     decl->initializer->as.unary.operand->as.variable.name,
                     decl->initializer->as.unary.is_mut);
             } else if (decl->initializer->data_type == TYPE_SLICE) {
-                Symbol* owner_sym = slice_backing_sym(analyzer->symbols, decl->initializer);
+                Symbol* owner_sym = slice_backing_sym(analyzer, decl->initializer);
                 const char* owner = owner_sym && owner_sym->name
                     ? owner_sym->name
-                    : slice_backing_var_name(decl->initializer);
+                    : slice_backing_var_name(analyzer, decl->initializer);
                 if (owner_sym) {
-                    if (add_borrow_sym(&g_ownership_ctx, owner_sym, stmt->line)) {
-                        ownership_bind_loan_sym(&g_ownership_ctx, decl->name,
+                    if (add_borrow_sym(&analyzer->memory->ownership, owner_sym, stmt->line)) {
+                        ownership_bind_loan_sym(&analyzer->memory->ownership, decl->name,
                                                 owner, owner_sym, false);
                     }
                 } else if (owner) {
-                    if (add_borrow(&g_ownership_ctx, owner, stmt->line)) {
-                        ownership_bind_loan(&g_ownership_ctx, decl->name, owner, false);
+                    if (add_borrow(&analyzer->memory->ownership, owner, stmt->line)) {
+                        ownership_bind_loan(&analyzer->memory->ownership, decl->name, owner, false);
                     }
                 }
             }
@@ -2736,21 +2724,21 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
              *     (linear-consume tracking) and the drop planner (parent
              *     dependency edge).                                         */
             if (linear_view_decl_is_string(decl)) {
-                drop_planner_register(&g_drop_ctx, decl->name,
+                drop_planner_register(&analyzer->memory->drops, decl->name,
                                        /*stack_offset*/ 0, DROP_DTOR,
                                        /*dtor_name*/ "string_release",
                                        /*is_param*/ false);
             } else if (linear_view_decl_is_view(decl)) {
                 const char* parent =
                     linear_view_infer_parent(analyzer, decl->initializer);
-                register_linear_view(&g_ownership_ctx, decl->name,
+                register_linear_view(&analyzer->memory->ownership, decl->name,
                                      parent, stmt->line);
-                drop_planner_register_linear_view(&g_drop_ctx, decl->name,
+                drop_planner_register_linear_view(&analyzer->memory->drops, decl->name,
                                                   parent, stmt->line);
                 /* Also copy into the function-level log so escape promotion
                  * can still see this view after the declaring scope exits
                  * and the Symbol (with its ownership_data) is freed. */
-                linear_view_log_add(&g_linear_view_log, decl->name,
+                linear_view_log_add(&analyzer->memory->views, decl->name,
                                     parent, stmt->line);
             }
 
@@ -2839,7 +2827,7 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     // If this is a move expression, mark the source variable as moved
     if (is_move_expr(assign->value)) {
-        mark_moved(&g_ownership_ctx, assign->value->as.variable.name, stmt->line);
+        mark_moved(&analyzer->memory->ownership, assign->value->as.variable.name, stmt->line);
     }
 
     check_assigned_type(analyzer, assign->target, assign->value);
@@ -2957,7 +2945,7 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 report_semantic_error(stmt->line, stmt->column, msg);
                 return;
             }
-            if (ownership_is_borrowed(&g_ownership_ctx, assign->target->as.variable.name)) {
+            if (ownership_is_borrowed(&analyzer->memory->ownership, assign->target->as.variable.name)) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "Cannot assign to '%s' while borrowed",
@@ -2967,24 +2955,24 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             }
             symbol->is_initialized = true;
             /* Reinitialization restores ownership after a prior move. */
-            mark_unmoved(&g_ownership_ctx, assign->target->as.variable.name);
+            mark_unmoved(&analyzer->memory->ownership, assign->target->as.variable.name);
 
             if (symbol->type == TYPE_SLICE) {
-                ownership_unbind_loan(&g_ownership_ctx, assign->target->as.variable.name);
+                ownership_unbind_loan(&analyzer->memory->ownership, assign->target->as.variable.name);
                 if (assign->value && assign->value->data_type == TYPE_SLICE) {
-                    Symbol* owner_sym = slice_backing_sym(analyzer->symbols, assign->value);
+                    Symbol* owner_sym = slice_backing_sym(analyzer, assign->value);
                     const char* owner = owner_sym && owner_sym->name
                         ? owner_sym->name
-                        : slice_backing_var_name(assign->value);
+                        : slice_backing_var_name(analyzer, assign->value);
                     if (owner_sym) {
-                        if (add_borrow_sym(&g_ownership_ctx, owner_sym, stmt->line)) {
-                            ownership_bind_loan_sym(&g_ownership_ctx,
+                        if (add_borrow_sym(&analyzer->memory->ownership, owner_sym, stmt->line)) {
+                            ownership_bind_loan_sym(&analyzer->memory->ownership,
                                                     assign->target->as.variable.name,
                                                     owner, owner_sym, false);
                         }
                     } else if (owner) {
-                        if (add_borrow(&g_ownership_ctx, owner, stmt->line)) {
-                            ownership_bind_loan(&g_ownership_ctx,
+                        if (add_borrow(&analyzer->memory->ownership, owner, stmt->line)) {
+                            ownership_bind_loan(&analyzer->memory->ownership,
                                                 assign->target->as.variable.name,
                                                 owner, false);
                         }
@@ -3330,7 +3318,7 @@ static bool stmt_has_move(Stmt* s) {
 static void analyze_loop_body_fixpoint(SemanticAnalyzer* analyzer, Stmt* body) {
     if (!body) return;
 
-    bool prev_suppress = g_ownership_ctx.suppress_diagnostics;
+    bool prev_suppress = analyzer->memory->ownership.suppress_diagnostics;
 
     if (!stmt_has_move(body)) {
         analyze_stmt(analyzer, body);
@@ -3338,15 +3326,15 @@ static void analyze_loop_body_fixpoint(SemanticAnalyzer* analyzer, Stmt* body) {
     }
 
     OwnStateSnapshot entry;
-    own_state_snapshot(&g_ownership_ctx, &entry);
+    own_state_snapshot(&analyzer->memory->ownership, &entry);
 
     /* Priming pass — silent; widen the loop head with body-carried moves. */
-    g_ownership_ctx.suppress_diagnostics = true;
+    analyzer->memory->ownership.suppress_diagnostics = true;
     analyze_stmt(analyzer, body);
-    g_ownership_ctx.suppress_diagnostics = prev_suppress;
+    analyzer->memory->ownership.suppress_diagnostics = prev_suppress;
 
     OwnStateSnapshot after_prime;
-    own_state_snapshot(&g_ownership_ctx, &after_prime);
+    own_state_snapshot(&analyzer->memory->ownership, &after_prime);
 
     OwnStateSnapshot head;
     own_state_copy(&head, &entry);
@@ -3354,17 +3342,17 @@ static void analyze_loop_body_fixpoint(SemanticAnalyzer* analyzer, Stmt* body) {
     own_state_free(&after_prime);
 
     /* Final pass — diagnostics enabled, from the widened head state. */
-    own_state_restore(&g_ownership_ctx, &head);
+    own_state_restore(&analyzer->memory->ownership, &head);
     analyze_stmt(analyzer, body);
 
     OwnStateSnapshot after_final;
-    own_state_snapshot(&g_ownership_ctx, &after_final);
+    own_state_snapshot(&analyzer->memory->ownership, &after_final);
 
     /* Exit state: union(entry, post-body) — the body may not run at all. */
     OwnStateSnapshot exit_s;
     own_state_copy(&exit_s, &entry);
     own_state_merge_union(&exit_s, &after_final);
-    own_state_restore(&g_ownership_ctx, &exit_s);
+    own_state_restore(&analyzer->memory->ownership, &exit_s);
 
     own_state_free(&after_final);
     own_state_free(&exit_s);
@@ -3393,7 +3381,7 @@ static void analyze_if_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
      * pre-branch snapshot, then merge so a move/init on one path does not
      * incorrectly apply to the other. */
     OwnStateSnapshot pre;
-    own_state_snapshot(&g_ownership_ctx, &pre);
+    own_state_snapshot(&analyzer->memory->ownership, &pre);
     InitFlagSnap init_pre;
     init_flags_capture(analyzer->symbols, &init_pre);
 
@@ -3401,17 +3389,17 @@ static void analyze_if_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     if (if_stmt->then_branch) {
         analyze_stmt(analyzer, if_stmt->then_branch);
     }
-    own_state_snapshot(&g_ownership_ctx, &then_s);
+    own_state_snapshot(&analyzer->memory->ownership, &then_s);
     InitFlagSnap init_then;
     init_flags_capture(analyzer->symbols, &init_then);
 
-    own_state_restore(&g_ownership_ctx, &pre);
+    own_state_restore(&analyzer->memory->ownership, &pre);
     init_flags_restore(&init_pre);
     OwnStateSnapshot else_s;
     if (if_stmt->else_branch) {
         analyze_stmt(analyzer, if_stmt->else_branch);
     }
-    own_state_snapshot(&g_ownership_ctx, &else_s);
+    own_state_snapshot(&analyzer->memory->ownership, &else_s);
     InitFlagSnap init_else;
     init_flags_capture(analyzer->symbols, &init_else);
 
@@ -3420,13 +3408,13 @@ static void analyze_if_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     /* Move merge (union / possibly-moved). Diverging branches excluded. */
     if (then_div && else_div) {
-        own_state_restore(&g_ownership_ctx, &pre);
+        own_state_restore(&analyzer->memory->ownership, &pre);
         init_flags_restore(&init_pre);
     } else if (then_div) {
-        own_state_restore(&g_ownership_ctx, &else_s);
+        own_state_restore(&analyzer->memory->ownership, &else_s);
         init_flags_restore(&init_else);
     } else if (else_div) {
-        own_state_restore(&g_ownership_ctx, &then_s);
+        own_state_restore(&analyzer->memory->ownership, &then_s);
         init_flags_restore(&init_then);
     } else {
         OwnStateSnapshot merged;
@@ -3436,7 +3424,7 @@ static void analyze_if_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         } else {
             own_state_merge_union(&merged, &pre);
         }
-        own_state_restore(&g_ownership_ctx, &merged);
+        own_state_restore(&analyzer->memory->ownership, &merged);
         own_state_free(&merged);
         /* Init merge (intersection / definitely-initialized). */
         init_flags_merge(&init_pre, &init_then, &init_else,
@@ -3622,7 +3610,7 @@ static void analyze_match_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
      * pre-match snapshot; after the match a variable is treated as moved if
      * any reachable arm (or fall-through) may have moved it. */
     OwnStateSnapshot pre;
-    own_state_snapshot(&g_ownership_ctx, &pre);
+    own_state_snapshot(&analyzer->memory->ownership, &pre);
 
     OwnStateSnapshot acc;       /* accumulated union of reachable arms */
     own_state_copy(&acc, &pre);
@@ -3642,19 +3630,19 @@ static void analyze_match_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                               "Match pattern belongs to a different enum type");
         }
 
-        own_state_restore(&g_ownership_ctx, &pre);
+        own_state_restore(&analyzer->memory->ownership, &pre);
         if (ms->arms[i].body)
             analyze_stmt(analyzer, ms->arms[i].body);
 
         if (!branch_diverges(ms->arms[i].body)) {
             OwnStateSnapshot arm_s;
-            own_state_snapshot(&g_ownership_ctx, &arm_s);
+            own_state_snapshot(&analyzer->memory->ownership, &arm_s);
             own_state_merge_union(&acc, &arm_s);
             own_state_free(&arm_s);
         }
     }
 
-    own_state_restore(&g_ownership_ctx, &acc);
+    own_state_restore(&analyzer->memory->ownership, &acc);
     own_state_free(&acc);
     own_state_free(&pre);
 
@@ -3808,15 +3796,15 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     analyzer->in_async_function = func->is_async;
 
     /* ── Memory model: enter function scope ── */
-    escape_analyzer_reset(&g_escape_ctx);
-    drop_planner_enter_scope(&g_drop_ctx);
-    linear_view_log_reset(&g_linear_view_log);
-    ownership_reset_function(&g_ownership_ctx);
+    escape_analyzer_reset(&analyzer->memory->escape);
+    drop_planner_enter_scope(&analyzer->memory->drops);
+    linear_view_log_reset(&analyzer->memory->views);
+    ownership_reset_function(&analyzer->memory->ownership);
 
     /* Register parameters for escape analysis and drop planning */
     for (int i = 0; i < func->param_count; i++) {
         if (!func->parameters[i].name) continue;
-        escape_register_var(&g_escape_ctx, func->parameters[i].name, true);
+        escape_register_var(&analyzer->memory->escape, func->parameters[i].name, true);
 
         /* Only OWNED class/string/strbuf parameters get callee ARC drop tracking. */
         DropKind dk = DROP_NONE;
@@ -3826,7 +3814,7 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
              func->parameters[i].type == TYPE_STRBUF)) {
             dk = DROP_ARC;
         }
-        drop_planner_register(&g_drop_ctx, func->parameters[i].name,
+        drop_planner_register(&analyzer->memory->drops, func->parameters[i].name,
                                0, dk, NULL, true);
     }
 
@@ -3848,10 +3836,10 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 
     /* ── Memory model: run escape analysis on function body ── */
-    escape_analyze_function(&g_escape_ctx, stmt);
+    escape_analyze_function(&analyzer->memory->escape, stmt);
 
-    for (int i = 0; i < g_escape_ctx.count; i++) {
-        EscapeInfo* info = &g_escape_ctx.entries[i];
+    for (int i = 0; i < analyzer->memory->escape.count; i++) {
+        EscapeInfo* info = &analyzer->memory->escape.entries[i];
         if (info->flags & ESCAPE_CLOSURE) {
             Symbol* sym = lookup_symbol(analyzer->symbols, info->var_name);
             if (sym) {
@@ -3866,18 +3854,18 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
      * exit), then run the parent ↔ view fixpoint.  Any view that escapes
      * farther than its parent is reported here, at the function-declaration
      * line — the last sema hook before MIR lowering kicks in. */
-    linear_view_promote_from_log(&g_escape_ctx, &g_linear_view_log);
-    escape_propagate_view_links(&g_escape_ctx, stmt->line);
+    linear_view_promote_from_log(&analyzer->memory->escape, &analyzer->memory->views);
+    escape_propagate_view_links(&analyzer->memory->escape, stmt->line);
 
     /* Enforce parent-survives-view at the function boundary too: any owning
      * String declared in the function body that is about to be dropped must
      * not have a live outer-scope view.  (Block-scope exits already run
      * this check from `analyze_block_stmt`.) */
-    drop_planner_check_string_drop_invariants(&g_drop_ctx, stmt->line);
+    drop_planner_check_string_drop_invariants(&analyzer->memory->drops, stmt->line);
 
     /* ── Memory model: exit function scope (drop planner) ── */
-    validate_scope_end(&g_ownership_ctx, analyzer->scope_depth);
-    drop_planner_exit_scope(&g_drop_ctx);
+    validate_scope_end(&analyzer->memory->ownership, analyzer->scope_depth);
+    drop_planner_exit_scope(&analyzer->memory->drops);
     
     // Restore context
     analyzer->current_function_return_type = prev_return_type;
@@ -3910,7 +3898,7 @@ static void analyze_return_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
         /* ── Memory model safety: prevent returning references to local stack-allocated variables ── */
         if (ret->value->data_type == TYPE_SLICE) {
-            const char* owner = slice_backing_var_name(ret->value);
+            const char* owner = slice_backing_var_name(analyzer, ret->value);
             if (owner) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
@@ -3941,7 +3929,7 @@ static void analyze_return_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 bool is_stack = false;
                 if (sym->type == TYPE_STRUCT || type_is_primitive(sym->type)) {
                     is_stack = true;
-                } else if (escape_can_stack_alloc(&g_escape_ctx, var_name)) {
+                } else if (escape_can_stack_alloc(&analyzer->memory->escape, var_name)) {
                     is_stack = true;
                 }
 
@@ -3983,7 +3971,7 @@ static void analyze_block_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     bool is_alloc_scope = block->is_alloc_scope;
 
     enter_scope(analyzer->symbols, &analyzer->scope_depth);
-    drop_planner_enter_scope(&g_drop_ctx);
+    drop_planner_enter_scope(&analyzer->memory->drops);
     if (is_alloc_scope) {
         analyzer->alloc_scope_depth++;
     }
@@ -3995,7 +3983,7 @@ static void analyze_block_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 
     /* Validate ownership at scope exit and plan drops */
-    validate_scope_end(&g_ownership_ctx, analyzer->scope_depth);
+    validate_scope_end(&analyzer->memory->ownership, analyzer->scope_depth);
     if (is_alloc_scope) {
         analyzer->alloc_scope_depth--;
     }
@@ -4004,9 +3992,9 @@ static void analyze_block_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
      * planner discards the entries of this scope.  Any owning String about
      * to be dropped that still has a live StringView in an outer scope is
      * reported here, with the diagnostic pinned at the closing brace. */
-    drop_planner_check_string_drop_invariants(&g_drop_ctx, stmt->line);
+    drop_planner_check_string_drop_invariants(&analyzer->memory->drops, stmt->line);
 
-    drop_planner_exit_scope(&g_drop_ctx);
+    drop_planner_exit_scope(&analyzer->memory->drops);
     exit_scope(analyzer->symbols, &analyzer->scope_depth);
 }
 
@@ -4110,7 +4098,7 @@ static void analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         const TypeInfo* prev_return_info = analyzer->current_return_type_info;
         analyzer->current_return_type_info = method->return_type_info;
 
-        ownership_reset_function(&g_ownership_ctx);
+        ownership_reset_function(&analyzer->memory->ownership);
 
         // Enter scope for method parameters
         enter_scope(analyzer->symbols, &analyzer->scope_depth);

@@ -22,6 +22,7 @@ typedef struct {
     bool in_lvalue;  // True while analysing an assignment target
     bool mir_backend; /* False when compiling for the legacy AST backend */
     bool in_index_base; /* True while analysing the array of an index expression */
+    struct SemaMemory* memory; /* Private to semantic analysis (sema_internal.h) */
 } SemanticAnalyzer;
 
 void init_semantic_analyzer(SemanticAnalyzer* analyzer);
