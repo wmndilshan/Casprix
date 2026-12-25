@@ -12,7 +12,7 @@ Source (.cpx)
   ├─► Lexer            src/compiler/frontend/lexer.c
   ├─► Parser           src/compiler/frontend/parser.c
   ├─► AST              src/compiler/frontend/ast.c
-  ├─► Semantic & Types src/compiler/sema/semantic.c, symtable.c
+  ├─► Semantic & Types src/compiler/sema/ (entry: semantic.c)
   ├─► Ownership/Borrow src/compiler/sema/ownership_check.c, escape_analysis.c,
   │                    drop_planner.c, linear_view.c
   ├─► Data Layout      src/compiler/layout/data_layout.c
@@ -56,8 +56,18 @@ src/
     tools.c / module.c / process.c
   compiler/
     frontend/                 lexer.c, parser.c, ast.c
-    sema/                     semantic.c, sema_strbuf.c, symtable.c, ownership_check.c,
-                              escape_analysis.c, drop_planner.c, linear_view.c
+    sema/
+      semantic.c              Analyzer state and the pass over a whole program
+      sema_internal.h         Functions shared by the sema_*.c files, nobody else
+      sema_decls.c            Functions, structs, enums, unions, traits, class bodies
+      sema_classes.c          Class registration, parents and overrides
+      sema_stmts.c / sema_exprs.c
+      sema_calls.c            Calls, object creation, argument ownership
+      sema_members.c          Member access, access control, this and super
+      sema_lambda.c / sema_closures.c / sema_strbuf.c
+      sema_types.c            Types of expressions, function values, elements
+      sema_flow.c             Definite initialization, divergence and moves
+      symtable.c, ownership_check.c, escape_analysis.c, drop_planner.c, linear_view.c
     layout/                   data_layout.c
     middle/                   closure.c, monomorphize.c, trait.c, async.c
     ir/

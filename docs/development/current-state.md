@@ -1,6 +1,6 @@
 # Casprix Development Current State & Handover
 
-- **Last updated**: 2026-12-25
+- **Last updated**: 2026-12-26
 - **Active branch**: `feat/compiler-correctness-phase-t` (local only, not pushed)
 - **Started from**: `main` at `dd2c315`, tree `6111e76a`, identical to the final
   Phase S tree. Phase S history is in `git log` below that commit.
@@ -15,7 +15,13 @@
 | `3595095` | Legacy backend refuses closures that leave the frame holding them |
 | `42f5324` | Temporaries used as assignment targets and slice bases are released |
 | `2bee4cb` | Module variables on direct x86-64; enum values are not objects |
-| next | Virtual dispatch, `super` and inheritance on the MIR backends |
+| `67824c8` | Virtual dispatch, `super` and inheritance on the MIR backends |
+| `2433fcc` | Ownership state belongs to its analyzer (language server with several files) |
+| `a7425b8` | `super` calls are checked like other method calls |
+| `6150ca3` | Slices cannot leave through a lambda or a module variable |
+| `4ec31fb` to `dc56e5b` | `semantic.c` split into eight modules, output unchanged for 816 programs |
+| `8f57fca` | Parser no longer hangs or crashes on two syntax errors |
+| `84a9231` | Fuzzers: inheritance, module variables, temporaries, invalid programs |
 
 ## Status
 
@@ -28,8 +34,10 @@
 | Module variables on direct x86-64 | VERIFIED, floats rejected | `compiler_module_variables.*` |
 | Virtual dispatch, `super`, inherited fields | VERIFIED on Windows | `compiler_inheritance.*` |
 | Returning slices | REJECTED by design | `memory-management.md`, Part 6 |
-| `semantic.c` restructuring | IN PROGRESS | `sema_classes.c` is out |
-| Fuzzers: inheritance, module variables | OPEN | |
+| `semantic.c` restructuring | DONE | `compiler-overview.md` lists the modules |
+| Fuzzers: inheritance, module variables, temporaries | VERIFIED on Windows | `ctest -L fuzz` |
+| Whole suite on Windows | PASSED at `84a9231` | 173 of 173; 6 tests are disabled |
+| Linux and sanitizers after `42f5324` | OPEN | |
 | Sanitizers | `42f5324` only | 159 of 164; the other 5 were leak reports in legacy-backend binaries, which the harness no longer checks |
 
 ## Decisions
@@ -51,11 +59,9 @@ threads.
 
 ## Next Action
 
-1. Split `semantic.c` into modules with a private `sema_internal.h`, one commit
-   per module.
-2. Extend both fuzzers with inheritance, module variables and temporaries.
-3. Full suites: Windows, Linux, Linux with sanitizers. Then the exact commit in
-   a separate clone.
+1. Full suites on Linux, plain and with sanitizers, from a clone of the exact
+   commit.
+2. Phase U, reference counting: `docs/research/arc-optimization-roadmap.md`.
 
 ## Reproduction Commands
 

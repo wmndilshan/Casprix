@@ -673,7 +673,7 @@ CVM_ARC_STATS live_objects=0 live_bytes=0 allocations=5 releases=5 collections=2
 are non-owning interior pointers into backing storage; emitting ARC retain
 or release directly on a slice pointer is invalid.
 
-Compile-time lifetime enforcement (`src/compiler/sema/semantic.c`,
+Compile-time lifetime enforcement (`src/compiler/sema/sema_{stmts,lambda}.c`,
 `src/compiler/sema/ownership_check.c`):
 
 - Binding `let s = a[lo..hi]` records a shared borrow (`add_borrow` +
@@ -685,7 +685,8 @@ Compile-time lifetime enforcement (`src/compiler/sema/semantic.c`,
 - Returning a slice borrowing a local array is rejected
   (`"Cannot return slice borrowing local variable '...'"`).
 - Storing a borrowed slice into a class field is rejected
-  (`"Cannot store borrowed slice into class field"`).
+  (`"Cannot store borrowed slice into class field"`), and so is storing one in a
+  module variable from inside a function.
 - At the MIR verification level, `mir_backend_caps.c:direct_ptr_class`
   classifies `MIR_GET_ELEM_PTR` derived from `MIR_ALLOC_ARRAY` as `3`
   (non-escaping interior pointer).
@@ -961,9 +962,12 @@ that runs during construction is dispatched on the final class.
   fixed programs on CVM, direct, direct spill-all and `--native` at `-O0` and
   `-O2`. Each checks the result and that nothing is left unreclaimed.
 - `tests/compiler/managed_graph_oracle.py --fuzz-runtime`: random graphs of all
-  managed kinds, replayed on the runtime and compared with a reachability model.
+  managed kinds, with subclass objects, module variables and temporaries,
+  replayed on the runtime and compared with a reachability model.
 - `tests/compiler/managed_program_fuzz.py`: random whole programs compared with a
-  Python model of their result.
+  Python model of their result: closures, inheritance, dispatch, `super`, module
+  variables and temporaries. With `--invalid`, a copy of each program with one
+  mistake must be rejected with the right message.
 
 ---
 

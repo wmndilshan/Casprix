@@ -6,8 +6,8 @@ Practical guide for extending and verifying the Casprix compiler and runtime.
 
 | Task | Primary files | Also update |
 | --- | --- | --- |
-| New syntax / AST node | `src/compiler/frontend/{lexer,parser,ast}.c` | `semantic.c`, `mir_lower.c`, `asmgen.c` (if legacy supported) |
-| New semantic / type check | `src/compiler/sema/semantic.c`, `symtable.c` | `tests/compiler/` fixture |
+| New syntax / AST node | `src/compiler/frontend/{lexer,parser,ast}.c` | `sema_{exprs,stmts}.c`, `mir_lower.c`, `asmgen.c` (if legacy supported) |
+| New semantic / type check | `src/compiler/sema/sema_*.c`, `symtable.c` | `tests/compiler/` fixture |
 | Ownership or borrow rule | `src/compiler/sema/ownership_check.c`, `mir_borrow.c` | `tests/compiler/` ownership tests |
 | Escape / capture rule | `src/compiler/sema/escape_analysis.c` | `mir_backend_caps.c` if affecting direct native |
 | New MIR opcode | `src/compiler/ir/mir.h`, `mir.c`, `mir_builder.c`, `mir_printer.c` | `mir_backend_caps.c`, `cvm_engine.c`, `mir_c_backend.c`, `mir_x86_64_direct.c` |
@@ -23,7 +23,7 @@ Practical guide for extending and verifying the Casprix compiler and runtime.
 | Class metadata & native adapters | `runtime/memory/native_class.h`, `runtime/memory/native_class.c` | `src/driver/pipeline.c` (only if adding a new `.c` file) |
 | Managed ARC strings | `runtime/memory/native_string.h`, `runtime/memory/native_string.c` | `tests/runtime/test_native_string.c`, `tests/compiler/check_managed_strings.cmake` |
 | Scalable packed ARC arrays & bounds | `runtime/memory/native_array.h`, `runtime/memory/native_array.c` | `tests/runtime/test_native_array.c`, `test_array_layout_oracle.c`, `tests/compiler/check_managed_arrays.cmake` |
-| Borrowed slice provenance & bounds | `src/compiler/sema/{semantic,ownership_check}.c`, `mir_lower.c`, `mir_backend_caps.c` | `tests/compiler/check_slice_lifetime.cmake` |
+| Borrowed slice provenance & bounds | `src/compiler/sema/{sema_stmts,sema_lambda,ownership_check}.c`, `mir_lower.c`, `mir_backend_caps.c` | `tests/compiler/check_slice_lifetime.cmake` |
 | Runtime archive packaging & discovery | `src/driver/pipeline.c`, `CMakeLists.txt` | `tests/compiler/check_runtime_packaging.cmake` |
 | Allocation-kind classification (`MirAllocKind`) | `src/compiler/ir/mir.h`, `mir_builder.c`, `mir_backend_caps.c` | `tests/compiler/check_managed_arrays.cmake` |
 | Inline runtime source list (no prebuilt `.a`) | `src/driver/pipeline.c` (`k_inline_runtime_sources`) | `CMakeLists.txt`, `Makefile` |
@@ -53,8 +53,12 @@ ctest --test-dir build/dev --output-on-failure -R "arc_gc|native_class|native_st
 # Every managed type on every backend, plus the graph and program fuzzers
 ctest --test-dir build/dev -j 6 --output-on-failure -L managed
 
-# More random programs than CTest runs; failing sources stay in the output directory
-py tests/compiler/managed_program_fuzz.py build/dev/casprix.exe --seed 1000 --programs 200 --modes cvm
+# Only the fuzzers. -DCASPRIX_FUZZ_TIER=smoke (seconds), regular (minutes, the
+# default) or extended (hours) sets how much they do.
+ctest --test-dir build/dev -j 4 --output-on-failure -L fuzz
+
+# Any number of random programs; failing sources stay in the output directory
+py tests/compiler/managed_program_fuzz.py build/dev/casprix.exe --seed 1000 --programs 200 --modes cvm --invalid
 
 # CVM capabilities, integer semantics, JIT tier-up, and frontend lifecycle
 ctest --test-dir build/dev --output-on-failure -R "CVM_|JIT_|compiler_frontend_lifecycle|MIR_VERIFY_corpus"
