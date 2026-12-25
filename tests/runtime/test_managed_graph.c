@@ -270,6 +270,7 @@ static int run_multi_component_cycle(void) {
  *   n ID KIND SLOTS   allocate (the reference is owned by one root)
  *   + ID / - ID       add / remove a root
  *   e SRC SLOT DST    store DST (or -1 for null) into a managed slot
+ *   g SLOT DST        store DST (or -1 for null) into a module variable
  *   c                 collect, then print the ids that are still alive
  *   t                 end of trial: print what is left and start afresh
  *
@@ -278,18 +279,51 @@ static int run_multi_component_cycle(void) {
  * does, and prints only how many objects are alive.
  */
 
-enum { REPLAY_MAX_OBJECTS = 256, REPLAY_MAX_SLOTS = 16 };
+enum { REPLAY_MAX_OBJECTS = 256, REPLAY_MAX_SLOTS = 16, REPLAY_GLOBALS = 4 };
 
 typedef struct {
-    char    kind;       /* n class, a array, f closure, s string, b strbuf */
+    char    kind;       /* n class, d subclass, a array, f closure, s string, b strbuf */
     int     slots;
     void*   object;
     ArcWeak weak;
 } ReplayObject;
 
+/* A subclass object: one inherited managed field, an inherited integer that is
+ * not a valid pointer, then the subclass's own managed fields. Its description
+ * is static, as in compiled programs, and slot 0 of its method table is an
+ * override that knows the exact class. */
+static const uint64_t REPLAY_SCALAR = 0x5ca1ab1e5ca1ab1fULL;
+typedef int (*ReplayMethod)(const void* self);
+
+static int replay_base_method(const void* self) { (void)self; return -1; }
+static int replay_derived_method(const void* self) {
+    const CasprixNativeClassInfo* type = *(CasprixNativeClassInfo* const*)self;
+    return *(const uint64_t*)((const char*)self + 16) == REPLAY_SCALAR ? type->n_managed : -2;
+}
+
 static int replay_slot_offset(char kind, int slot) {
     /* Classes hold fields from 8; arrays and closures hold managed values from 16. */
+    if (kind == 'd') return slot == 0 ? 8 : 16 + 8 * slot;
     return (kind == 'n' ? 8 : 16) + 8 * slot;
+}
+
+static void* replay_new_derived(int slots) {
+    static int offsets[REPLAY_MAX_SLOTS];
+    static CasprixNativeClassInfo types[REPLAY_MAX_SLOTS + 1];
+    static void (*const methods[2])(void) = {
+        (void (*)(void))replay_derived_method, (void (*)(void))replay_base_method
+    };
+    CasprixNativeClassInfo* type = &types[slots];
+    char* object;
+    for (int i = 0; i < REPLAY_MAX_SLOTS; i++) offsets[i] = replay_slot_offset('d', i);
+    type->methods = methods;
+    type->name = "ReplayDerived";
+    type->size = 24 + 8 * (slots - 1);
+    type->n_managed = slots;
+    type->offsets = offsets;
+    object = (char*)casprix_native_class_new(type);
+    if (object) *(uint64_t*)(object + 16) = REPLAY_SCALAR;
+    return object;
 }
 
 static void* replay_alloc(char kind, int slots) {
@@ -297,6 +331,7 @@ static void* replay_alloc(char kind, int slots) {
     for (int i = 0; i < slots; i++) offsets[i] = replay_slot_offset(kind, i);
     switch (kind) {
         case 'n': return casprix_native_obj_alloc(8 + 8 * slots, slots, offsets, "ReplayNode");
+        case 'd': return slots > 0 ? replay_new_derived(slots) : NULL;
         case 'f': return casprix_native_obj_alloc(16 + 8 * slots, slots, offsets, "$closure");
         case 'a': return casprix_native_array_alloc(slots, 8, 1);
         case 's': return casprix_native_str_from_cstr("replayed");
@@ -305,8 +340,12 @@ static void* replay_alloc(char kind, int slots) {
     }
 }
 
-/* A live leaf must still have its contents. */
+/* A live leaf must still have its contents, a subclass object its methods. */
 static int replay_content_ok(const ReplayObject* o) {
+    if (o->kind == 'd') {
+        const CasprixNativeClassInfo* type = *(CasprixNativeClassInfo* const*)o->object;
+        return ((ReplayMethod)type->methods[0])(o->object) == o->slots;
+    }
     if (o->kind == 's') return strcmp((const char*)o->object, "replayed") == 0;
     if (o->kind == 'b')
         return casprix_native_strbuf_len((const CasprixStrBuf*)o->object) == 8;
@@ -315,6 +354,7 @@ static int replay_content_ok(const ReplayObject* o) {
 
 static int run_replay(int observed) {
     static ReplayObject objects[REPLAY_MAX_OBJECTS];
+    void* globals[REPLAY_GLOBALS] = { NULL };
     int count = 0;
     int trial = 0;
     int baseline = casprix_native_live_objects();
@@ -346,6 +386,11 @@ static int run_replay(int observed) {
                 return 2;
             store_managed(objects[id].object, replay_slot_offset(objects[id].kind, slot),
                           dst < 0 ? NULL : objects[dst].object);
+        } else if (op[0] == 'g') {
+            if (scanf("%d %d", &slot, &dst) != 2 || slot < 0 || slot >= REPLAY_GLOBALS ||
+                dst >= count)
+                return 2;
+            store_managed(globals, 8 * slot, dst < 0 ? NULL : objects[dst].object);
         } else if (op[0] == 'c') {
             casprix_native_collect_cycles();
             printf("c %d", trial);
