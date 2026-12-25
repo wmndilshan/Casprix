@@ -78,4 +78,15 @@ void sema_init_flags_free(InitFlagSnap* snap);
 bool sema_branch_diverges(Stmt* s);
 bool sema_stmt_has_move(Stmt* s);
 
+/* sema_calls.c */
+void sema_analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr);
+void sema_analyze_method_call(SemanticAnalyzer* analyzer, Expr* expr, ClassSymbol* cls,
+                              const MethodSymbol* method, Expr** arguments, int arg_count);
+void sema_analyze_new_expr(SemanticAnalyzer* analyzer, Expr* expr);
+
+/* semantic.c */
+bool sema_can_access_member(SemanticAnalyzer* analyzer, ClassSymbol* target_class,
+                            AccessModifier access, int line, int col, const char* member_name);
+void sema_analyze_expr(SemanticAnalyzer* analyzer, Expr* expr);
+
 #endif
