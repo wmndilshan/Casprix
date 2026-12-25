@@ -7,7 +7,7 @@ managed_case(global_scalars
 let m: int = N + 2
 func rd() -> int { return N * 10 + m }
 func main() -> int { return rd() }"
-57 NO_DIRECT LEGACY)
+57 LEGACY)
 
 managed_case(global_written_by_functions
 "mut c: int = 1
@@ -19,7 +19,7 @@ func main() -> int {
   c = c * 2
   return get()
 }"
-20 NO_DIRECT LEGACY)
+20 LEGACY)
 
 managed_case(global_shadowed_by_parameter
 "mut x: int = 7
@@ -27,14 +27,14 @@ func f(x: int) -> int { return x + 1 }
 func g() -> int { let x: int = 3; return x }
 func h() -> int { return x }
 func main() -> int { let a: int = f(10); let b: int = g(); return a * 10 + b + h() }"
-120 NO_DIRECT LEGACY)
+120 LEGACY)
 
 managed_case(global_without_main
 "mut x: int = 7
 func h() -> int { x = x + 1; return x }
 for i in 0..3 { let y: int = h(); x = x + y }
 if (x != 70) { let z: int = 1 / 0 }"
-0 NO_DIRECT LEGACY)
+0 LEGACY)
 
 managed_case(global_managed_replacement
 "mut s: string = \"ab\"
@@ -52,7 +52,7 @@ func main() -> int {
   let r: Box = getb()
   if s == \"abx\" { grow() } if t != \"abcd\" { return 1 } if s != \"abxx\" { return 2 } return b.v + q.v + r.v
 }"
-34 NO_DIRECT LEGACY)
+34 LEGACY)
 
 managed_case(global_moved_and_dropped
 "class Box { mut v: int; func Box(v: int) { this.v = v } }
@@ -64,7 +64,7 @@ func main() -> int {
   b = new Box(6)
   return d.v * 10 + b.v
 }"
-46 NO_DIRECT LEGACY)
+46 LEGACY)
 
 managed_case(managed_arguments_share_ownership
 "class Box { mut v: int; func Box(v: int) { this.v = v } }
@@ -79,7 +79,7 @@ func main() -> int {
   b = b
   return q.v * 100 + n * 10 + m - 400 + b.v
 }"
-58 NO_DIRECT LEGACY)
+58 LEGACY)
 
 managed_case(global_initialization_order
 "class Box { mut v: int; mut nx: Box }
@@ -91,7 +91,7 @@ while (total < 10) { let t: Box = new Box(); t.v = total; total = total + t.v; b
 { let inner: int = 5; total = total + inner }
 func peek() -> int { return a.v + b.nx.v + total }
 func main() -> int { return peek() }"
-32 NO_DIRECT LEGACY)
+32 LEGACY)
 
 managed_case(shadowing_in_nested_scopes
 "mut x: int = 7
@@ -108,7 +108,7 @@ func f() -> int {
   return r + x
 }
 func main() -> int { return f() + seen + x + k }"
-208 NO_DIRECT LEGACY)
+208 LEGACY)
 
 managed_case(global_float
 "let f: f64 = 2.5
@@ -124,14 +124,14 @@ let g: lambda(int) -> int = |x: int| => x + z
 func main() -> int {
  z = 50
  return g(4) }"
-54 NO_DIRECT LEGACY)
+54 LEGACY)
 
 managed_case(global_closure
 "mut k: int = 3
 let add: lambda(int) -> int = |x: int| => x + k
 func use(n: int) -> int { return add(n) }
 func main() -> int { return use(4) }"
-7 NO_DIRECT LEGACY)
+7 LEGACY)
 
 # Legacy arithmetic once used integer instructions on floating-point values.
 managed_case(float_arithmetic
@@ -156,3 +156,88 @@ func main() -> int {
   return 5
 }"
 5 NO_DIRECT LEGACY)
+
+managed_case(module_variables_bool_and_enum
+"enum Col { Red, Blue }
+mut b: bool = false
+mut c: Col = Col.Blue
+mut n1: int = 0 - 5
+mut n2: int = 9
+func flip() { b = !b
+ n1 = n1 * 2 }
+func main() -> int {
+ flip()
+ flip()
+ flip()
+ mut r: int = 0
+ if (b) { r = r + 1 }
+ if (c == Col.Blue) { r = r + 2 }
+ if (n1 == 0 - 40) { r = r + 4 }
+ if (n2 == 9) { r = r + 8 }
+ return r
+}"
+15 LEGACY)
+
+managed_case(module_variables_managed_cycle
+"class Node { v: int
+ next: Node
+ func Node(v: int) { this.v = v } }
+mut head: Node = new Node(1)
+func link(n: Node) { head.next = n }
+func keep(n: Node) { head = n }
+func main() -> int {
+ let t: Node = new Node(20)
+ t.next = head
+ link(t)
+ keep(t)
+ head.next.v = 22
+ return head.v + head.next.v
+}"
+42 LEGACY)
+
+managed_case(module_variables_closure_and_string
+"class Acc { t: int
+ func Acc(t: int) { this.t = t }
+ func add(n: int) -> int { this.t = this.t + n
+ return this.t } }
+mut acc: Acc = new Acc(1)
+mut f: lambda(int) -> int = |x: int| => x + 1
+mut s: string = \"ab\"
+func use(n: int) -> int { let g: lambda(int) -> int = f
+ return g(n) }
+func main() -> int {
+ let k: Acc = acc
+ f = |x: int| => x + k.t
+ acc = new Acc(100)
+ s = s + \"c\"
+ if (s != \"abc\") { return 1 }
+ return use(5) + k.add(1) + acc.add(2)
+}"
+110)
+
+managed_case(module_variables_arrays
+"class Box { v: int
+ func Box(v: int) { this.v = v } }
+mut nums: Array<int> = [1, 2, 3, 4]
+mut boxes: Array<Box> = [new Box(5), new Box(6)]
+func bump(i: int) -> int { nums[i] = nums[i] + 10
+ return nums[i] }
+func swap() { boxes[0] = new Box(boxes[1].v + 1) }
+func main() -> int {
+ let a: int = bump(2)
+ swap()
+ nums = [a, 4, boxes[0].v]
+ let s: [int] = nums[1..3]
+ mut t: int = 0
+ for b in boxes { t = t + b.v }
+ return nums[0] + s[0] + s[1] + t
+}"
+37)
+
+managed_case(module_variables_recursion
+"mut g: int = 1
+func rec(n: int) -> int { if (n == 0) { return g } g = g + n
+ let r: int = rec(n - 1)
+ return r + g }
+func main() -> int { return rec(4) % 200 }"
+55 LEGACY)

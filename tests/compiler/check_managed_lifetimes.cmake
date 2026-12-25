@@ -422,7 +422,7 @@ func main() -> int {
     a = new Box()
     return b.v * 10 + f(N)
 }"
-66 NO_DIRECT)
+66)
 
 managed_case(globals_dropped_moved_cyclic
 "class Box {
@@ -445,7 +445,7 @@ func main() -> int {
     if s == \"xy\" { return f(4) }
     return 0
 }"
-7 NO_DIRECT)
+7)
 
 # A loop or catch variable once shared the scope number of an unrelated block.
 managed_case(loop_variable_scope

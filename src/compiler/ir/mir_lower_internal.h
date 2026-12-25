@@ -34,6 +34,9 @@ MirValueId mir_lower_strbuf_method(MirLowerCtx* ctx, Expr* expr);
 
 void mir_lower_error(MirLowerCtx* ctx, const char* format, ...);
 MirType* mir_lower_type(MirLowerCtx* ctx, DataType dt);
+/* Use this wherever the declared type name is known. */
+MirType* mir_lower_named_type(MirLowerCtx* ctx, DataType dt, const char* class_name);
+bool mir_lower_is_enum(MirLowerCtx* ctx, const char* type_name);
 
 /* True for element types stored inline (packed) in heap arrays. */
 bool mir_lower_scalar_elem_type(DataType dt);

@@ -1,6 +1,6 @@
 # Temporaries as places and receivers: writing to, reading from, slicing or
 # calling a value that no variable owns must evaluate it once and release it
-# once. Programs with a module variable need NO_DIRECT.
+# once.
 include("${CMAKE_CURRENT_LIST_DIR}/managed_harness.cmake")
 
 managed_case(write_element_of_temporary
@@ -23,7 +23,7 @@ func swap() -> int { g = new Box(9)
  return 0 }
 func main() -> int { arr()[0] = 7
  return calls }"
-1 NO_DIRECT LEGACY)
+1 LEGACY)
 
 managed_case(write_managed_element_of_temporary
 "class Box { mut v: int; mut n: Box
@@ -46,7 +46,7 @@ func swap() -> int { g = new Box(9)
 func main() -> int { objs()[1] = new Box(5)
  objs()[0] = g
  return g.v }"
-3 NO_DIRECT LEGACY)
+3 LEGACY)
 
 managed_case(write_field_of_temporary
 "class Box { mut v: int; mut n: Box
@@ -72,7 +72,7 @@ func main() -> int { mk(1).v = 7
  chain(1).n.n = g
  chain(1).next().n = new Box(2)
  return g.v + calls }"
-6 NO_DIRECT LEGACY)
+6 LEGACY)
 
 managed_case(compound_assignment_evaluates_once
 "class Box { mut v: int; mut n: Box
@@ -97,7 +97,7 @@ func main() -> int { arr()[1] += 5
  mut a: Array<int> = [1, 2, 3]
  a[mk(1).v] += 10
  return calls * 10 + a[1] - 12 }"
-30 NO_DIRECT)
+30)
 
 managed_case(read_through_temporary
 "class Box { mut v: int; mut n: Box
@@ -118,7 +118,7 @@ func objs() -> Array<Box> { let r: Array<Box> = [new Box(1), new Box(2)]
 func swap() -> int { g = new Box(9)
  return 0 }
 func main() -> int { return mk(4).get() + chain(1).next().get() + chain(5).n.v + objs()[1].v + objs()[0].get() + arr()[2] + new Box(6).get() }"
-24 NO_DIRECT LEGACY)
+24 LEGACY)
 
 managed_case(place_evaluation_replaces_value
 "class Box { mut v: int; mut n: Box
@@ -143,7 +143,7 @@ func main() -> int { let b: Box = new Box(0)
  xs[swap()] = g
  let q: Box = xs[0]
  return q.v }"
-3 NO_DIRECT LEGACY)
+3 LEGACY)
 
 managed_case(owner_evaluation_replaces_value
 "class Box { mut v: int; mut n: Box
@@ -168,7 +168,7 @@ func pick(b: Box) -> Box { swap()
 func main() -> int { pick(g).n = g
  mk(swap()).n = g.n
  return g.v }"
-9 NO_DIRECT LEGACY)
+9 LEGACY)
 
 managed_case(temporary_strbuf
 "func sb(s: string) -> strbuf { return strbuf_from(s) }

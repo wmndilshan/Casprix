@@ -105,6 +105,11 @@ bool mir_direct_align_up_size(size_t value, size_t align, size_t* out) {
     return true;
 }
 
+bool mir_x86_64_direct_is_entry(const char* function_name) {
+    return function_name && (strcmp(function_name, "main") == 0 ||
+                             strcmp(function_name, "__casprix_entry") == 0);
+}
+
 static bool object_scalar(MirType* type) {
     return type && (type->kind == MIR_TYPE_BOOL || mir_type_is_integer(type));
 }

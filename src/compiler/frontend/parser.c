@@ -1831,6 +1831,7 @@ static Stmt* for_statement(Parser* parser) {
         stmt->column = col;
         stmt->as.for_in_stmt.var_name  = var_name;
         stmt->as.for_in_stmt.var_type  = TYPE_ERROR; // inferred by semantic
+        stmt->as.for_in_stmt.var_class_name = NULL;
         stmt->as.for_in_stmt.iterable  = iterable;
         stmt->as.for_in_stmt.body      = body;
         return stmt;

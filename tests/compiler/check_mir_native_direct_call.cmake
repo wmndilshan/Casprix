@@ -587,21 +587,30 @@ func take(p: f64) -> i64 { return 1i64 }
 func main() -> i64 { return 1i64 }
 ]=])
 
+# The integer fixture keeps a counter in a module variable and prints every
+# result, so the whole program has to agree with the generated C.
 set(orig "${SOURCE_ROOT}/tests/compiler/fixture_native_integer_semantics.cpx")
-set(orig_base "${OUTPUT_DIR}/original_integer_direct")
-file(WRITE "${orig_base}.asm" "sentinel-must-remain")
-execute_process(COMMAND "${CASPRIX_EXE}" --keep-asm --mir-native-direct -O0
-                        -o "${orig_base}" "${orig}"
-    WORKING_DIRECTORY "${SOURCE_ROOT}"
-    RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
-if(rc EQUAL 0)
-    message(FATAL_ERROR "original integer fixture was accepted by direct native")
-endif()
-file(READ "${orig_base}.asm" kept)
-if(NOT kept STREQUAL "sentinel-must-remain")
-    message(FATAL_ERROR "original integer rejection replaced the assembly artifact")
-endif()
-string(SUBSTRING "${errv}\n${outv}" 0 400 orig_preview)
-message(STATUS "original integer direct rejection: ${orig_preview}")
+set(orig_expected "")
+foreach(mode --native --mir-native-direct)
+    foreach(opt 0 2)
+        set(orig_base "${OUTPUT_DIR}/original_integer${mode}_${opt}")
+        execute_process(COMMAND "${CASPRIX_EXE}" ${mode} --opt-level=${opt} -o "${orig_base}" "${orig}"
+            WORKING_DIRECTORY "${SOURCE_ROOT}"
+            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
+        if(NOT rc EQUAL 0)
+            message(FATAL_ERROR "integer fixture ${mode} -O${opt} did not compile\n${errv}\n${outv}")
+        endif()
+        execute_process(COMMAND "${orig_base}${EXE_SUFFIX}"
+            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+        if(NOT rc EQUAL 0 OR outv STREQUAL "")
+            message(FATAL_ERROR "integer fixture ${mode} -O${opt} exited with ${rc}\n${errv}")
+        endif()
+        if(orig_expected STREQUAL "")
+            set(orig_expected "${outv}")
+        elseif(NOT outv STREQUAL orig_expected)
+            message(FATAL_ERROR "integer fixture ${mode} -O${opt} printed\n${outv}\nexpected\n${orig_expected}")
+        endif()
+    endforeach()
+endforeach()
 
 message(STATUS "direct call differential valid_cells=${VALID_CELLS} fail_cells=${FAIL_CELLS}")

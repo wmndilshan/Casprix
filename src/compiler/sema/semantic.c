@@ -3582,6 +3582,8 @@ static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     const TypeInfo* element = array_element_info(analyzer, fi->iterable);
     DataType iter_ty = element ? element->base : range_element_type(fi->iterable);
     fi->var_type = iter_ty;
+    free(fi->var_class_name); /* a loop body can be analyzed more than once */
+    fi->var_class_name = element && element->type_name ? strdup(element->type_name) : NULL;
 
     /* Declare loop variable in a new scope */
     enter_scope(analyzer->symbols, &analyzer->scope_depth);

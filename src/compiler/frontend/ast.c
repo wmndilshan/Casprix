@@ -887,6 +887,7 @@ void free_stmt(Stmt* stmt) {
 
         case STMT_FOR_IN:
             if (stmt->as.for_in_stmt.var_name) free(stmt->as.for_in_stmt.var_name);
+            free(stmt->as.for_in_stmt.var_class_name);
             free_expr(stmt->as.for_in_stmt.iterable);
             free_stmt(stmt->as.for_in_stmt.body);
             break;

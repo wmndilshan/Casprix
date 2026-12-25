@@ -43,7 +43,7 @@ void mir_lower_fill_params(MirLowerCtx* ctx, const Parameter* params, int count,
         out[slot].name = p->name;
         out[slot].value_id = MIR_VALUE_NONE;
         if (p->type != TYPE_SLICE) {
-            out[slot++].type = mir_lower_type(ctx, p->type);
+            out[slot++].type = mir_lower_named_type(ctx, p->type, p->class_name);
             continue;
         }
         {

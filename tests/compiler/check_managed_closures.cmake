@@ -411,4 +411,4 @@ func main() -> int {
     let p: lambda(int) -> int = pick()
     return c.bump(6) + g(f(1)) + twice(|x: int| => x * 3 + base) + p(1)
 }"
-45 NO_DIRECT LEGACY)
+45 LEGACY)

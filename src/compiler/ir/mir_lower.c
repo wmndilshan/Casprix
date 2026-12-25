@@ -161,6 +161,13 @@ MirType* mir_lower_type(MirLowerCtx* ctx, DataType dt) {
     }
 }
 
+/* Enum values share TYPE_CLASS with objects but are plain 64-bit tags. */
+MirType* mir_lower_named_type(MirLowerCtx* ctx, DataType dt, const char* class_name) {
+    if (dt == TYPE_CLASS && mir_lower_is_enum(ctx, class_name))
+        return mir_type_i64(ctx->module);
+    return mir_lower_type(ctx, dt);
+}
+
 static MirType* lower_type_info(MirLowerCtx* ctx, TypeInfo* info) {
     if (!info) {
         return NULL;
@@ -180,7 +187,7 @@ static MirType* lower_type_info(MirLowerCtx* ctx, TypeInfo* info) {
         return mir_type_array(ctx->module, elem, info->static_size);
     }
 
-    return mir_lower_type(ctx, info->base);
+    return mir_lower_named_type(ctx, info->base, info->type_name);
 }
 
 static MirType* lower_expr_type(MirLowerCtx* ctx, Expr* expr) {
@@ -195,7 +202,7 @@ static MirType* lower_expr_type(MirLowerCtx* ctx, Expr* expr) {
         return info_type;
     }
 
-    return mir_lower_type(ctx, expr->data_type);
+    return mir_lower_named_type(ctx, expr->data_type, expr->class_name);
 }
 
 static bool symbol_is_global_variable(Symbol* symbol) {
@@ -216,7 +223,8 @@ static MirType* lower_symbol_storage_type(MirLowerCtx* ctx, Symbol* symbol) {
         return ctx->module->globals[global_idx].type;
     }
 
-    return mir_lower_type(ctx, symbol->type);
+    return mir_lower_named_type(ctx, symbol->type,
+                                symbol->class_info ? symbol->class_info->name : NULL);
 }
 
 static MirType* lower_declaration_storage_type(MirLowerCtx* ctx,
@@ -240,7 +248,9 @@ static MirType* lower_declaration_storage_type(MirLowerCtx* ctx,
     }
 
     if (!var_type) {
-        var_type = mir_lower_type(ctx, decl->type);
+        const char* class_name = decl->class_name ? decl->class_name
+            : decl->initializer ? decl->initializer->class_name : NULL;
+        var_type = mir_lower_named_type(ctx, decl->type, class_name);
     }
 
     return var_type;
@@ -765,7 +775,7 @@ static MirValueId lower_member_access(MirLowerCtx* ctx, Expr* expr) {
         args.args[0] = self;
         snprintf(mangled, sizeof(mangled), "%s_%s", class_name, ma->member_name);
         result = mir_build_call(&ctx->builder, mangled, args.args, args.count,
-                                mir_lower_type(ctx, expr->data_type));
+                                mir_lower_named_type(ctx, expr->data_type, expr->class_name));
         mir_lower_release_temps(ctx, &args);
         if (held) mir_build_arc_release(&ctx->builder, self);
         return result;
@@ -773,7 +783,7 @@ static MirValueId lower_member_access(MirLowerCtx* ctx, Expr* expr) {
         /* Field access in expression position yields the field value. */
         MirValueId object = mir_lower_expr(ctx, ma->object);
         MirValueId field_ptr = lower_field_ptr(ctx, ma->object, object, ma->member_name);
-        MirType* field_type = mir_lower_type(ctx, expr->data_type);
+        MirType* field_type = mir_lower_named_type(ctx, expr->data_type, expr->class_name);
         MirValueId value = mir_build_load(&ctx->builder, field_ptr, field_type);
         if (mir_lower_expr_transfers_fresh_arc(ctx, ma->object)) {
             if (mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name))
@@ -861,12 +871,14 @@ static bool expr_heap_array_elem_type(MirLowerCtx* ctx, Expr* expr, DataType* ou
 }
 
 static MirType* heap_array_data_ptr_type(MirLowerCtx* ctx, Expr* arr_expr,
-                                         DataType fallback_dt) {
+                                         DataType fallback_dt, const char* class_name) {
     DataType elem_dt = fallback_dt;
     if (expr_heap_array_elem_type(ctx, arr_expr, &elem_dt) &&
         mir_lower_scalar_elem_type(elem_dt)) {
         return mir_type_ptr(ctx->module, mir_lower_type(ctx, elem_dt));
     }
+    if (elem_dt == TYPE_CLASS && mir_lower_is_enum(ctx, class_name))
+        return mir_type_ptr(ctx->module, mir_type_i64(ctx->module));
     /* Say that managed elements are pointers. The array may come from anywhere,
      * so a backend cannot find the stride by looking for its allocation. */
     if (mir_lower_type_is_arc_class(ctx, elem_dt, NULL))
@@ -1013,7 +1025,7 @@ typedef struct {
 } MirElement;
 
 static MirElement lower_element_place(MirLowerCtx* ctx, Expr* array, MirValueId index,
-                                      DataType elem_dt) {
+                                      DataType elem_dt, const char* class_name) {
     MirElement place = { MIR_VALUE_NONE, MIR_VALUE_NONE, NULL };
     MirValueId base;
     if (array->data_type == TYPE_SLICE) {
@@ -1032,7 +1044,7 @@ static MirElement lower_element_place(MirLowerCtx* ctx, Expr* array, MirValueId 
             place.array = array;
             emit_array_bounds_check(ctx, base, index);
             base = mir_build_get_field_ptr_typed(&ctx->builder, base, 2,
-                heap_array_data_ptr_type(ctx, array, elem_dt));
+                heap_array_data_ptr_type(ctx, array, elem_dt, class_name));
         }
     }
     place.ptr = mir_build_get_elem_ptr(&ctx->builder, base, index);
@@ -1096,7 +1108,7 @@ MirSlice mir_lower_slice_expr(MirLowerCtx* ctx, Expr* expr) {
         slice.length = emit_slice_range_check_fn(ctx, "casprix_native_slice_range_check",
                                                  ptr_ty, slice.object, start, end, inclusive);
         slice.data = mir_build_get_field_ptr_typed(&ctx->builder, slice.object, 2,
-            heap_array_data_ptr_type(ctx, idx->array, TYPE_INT));
+            heap_array_data_ptr_type(ctx, idx->array, TYPE_INT, expr->class_name));
     } else if (parent_len != MIR_VALUE_NONE) {
         slice.length = emit_slice_range_check_fn(ctx, "casprix_native_slice_subrange_check",
                                                  i64_ty, parent_len, start, end, inclusive);
@@ -1115,9 +1127,10 @@ static MirValueId lower_index(MirLowerCtx* ctx, Expr* expr) {
     }
     /* The index first: a call in it may replace the array being read. */
     MirValueId index = mir_lower_expr(ctx, idx->index);
-    MirElement place = lower_element_place(ctx, idx->array, index, expr->data_type);
+    MirElement place = lower_element_place(ctx, idx->array, index, expr->data_type,
+                                           expr->class_name);
     MirValueId elem = mir_build_load(&ctx->builder, place.ptr,
-                                     mir_lower_type(ctx, expr->data_type));
+                                     mir_lower_named_type(ctx, expr->data_type, expr->class_name));
     if (place.array && mir_lower_expr_transfers_fresh_arc(ctx, place.array)) {
         /* The array is a temporary. Keep a managed element alive past it. */
         if (mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name))
@@ -1153,7 +1166,9 @@ static MirValueId lower_array_literal(MirLowerCtx* ctx, Expr* expr) {
     int32_t elem_size = is_managed ? 8 : heap_array_elem_size(elem_dt);
     MirType* elem_mir_ty = (!is_managed && mir_lower_scalar_elem_type(elem_dt))
         ? mir_lower_type(ctx, elem_dt)
-        : mir_type_i8(ctx->module);
+        : (!is_managed && elem_dt == TYPE_CLASS && count > 0)
+            ? mir_type_i64(ctx->module) /* enum values */
+            : mir_type_i8(ctx->module);
     MirType* data_ptr_ty = mir_type_ptr(ctx->module, elem_mir_ty);
     /* Offset 0: runtime metadata pointer.
      * Offset 8 (field 1): int64 element count.
@@ -1324,7 +1339,7 @@ MirValueId mir_lower_expr(MirLowerCtx* ctx, Expr* expr) {
                 mir_lower_call_args(ctx, sa->arguments, sa->arg_count, &sig, 0, &args);
                 snprintf(mangled, sizeof(mangled), "%s_%s", sa->class_name, sa->member_name);
                 return mir_build_call(&ctx->builder, mangled, args.args, args.count,
-                                     mir_lower_type(ctx, expr->data_type));
+                                     mir_lower_named_type(ctx, expr->data_type, expr->class_name));
             }
             return mir_build_const_int(&ctx->builder, 0, mir_type_i64(ctx->module));
         }
@@ -1610,7 +1625,7 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
             mir_lower_store_arc_owned(ctx, field_ptr, value, value_owned);
         } else {
             mir_build_store(&ctx->builder, field_ptr,
-                            coerce_int_width(ctx, value, mir_lower_type(ctx, field_dt)));
+                            coerce_int_width(ctx, value, mir_lower_named_type(ctx, field_dt, field_class)));
         }
         /* An owner that is a temporary dies with the statement. */
         mir_lower_release_if_fresh(ctx, owner, object);
@@ -1623,7 +1638,7 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
         MirValueId idx = mir_lower_expr(ctx, assign->target->as.index.index);
         DataType elem_dt = assign->target->data_type;
         const char* elem_class = assign->target->class_name;
-        MirElement place = lower_element_place(ctx, arr_expr, idx, elem_dt);
+        MirElement place = lower_element_place(ctx, arr_expr, idx, elem_dt, elem_class);
         MirValueId elem_ptr = place.ptr;
         if (mir_lower_type_is_arc_class(ctx, elem_dt, elem_class)) {
             mir_lower_store_arc_owned(ctx, elem_ptr, value, value_owned);
@@ -1634,7 +1649,8 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
                 mir_lower_scalar_elem_type(resolved_dt)) {
                 value = coerce_int_width(ctx, value, mir_lower_type(ctx, resolved_dt));
             } else {
-                value = coerce_int_width(ctx, value, mir_lower_type(ctx, elem_dt));
+                value = coerce_int_width(ctx, value,
+                                         mir_lower_named_type(ctx, elem_dt, elem_class));
             }
             mir_build_store(&ctx->builder, elem_ptr, value);
         }
@@ -1780,7 +1796,8 @@ static void own_iterated_array(MirLowerCtx* ctx, Expr* expr, MirValueId array) {
     mir_lower_own_slot(ctx, home);
 }
 
-static IterSource lower_iter_source(MirLowerCtx* ctx, Expr* iterable, DataType elem_dt) {
+static IterSource lower_iter_source(MirLowerCtx* ctx, Expr* iterable, DataType elem_dt,
+                                    const char* class_name) {
     MirType* i64_ty = mir_type_i64(ctx->module);
     IterSource src = { MIR_VALUE_NONE, MIR_VALUE_NONE };
 
@@ -1800,20 +1817,20 @@ static IterSource lower_iter_source(MirLowerCtx* ctx, Expr* iterable, DataType e
             mir_build_get_field_ptr_typed(&ctx->builder, array, 1,
                                           mir_type_ptr(ctx->module, i64_ty)), i64_ty);
         src.data = mir_build_get_field_ptr_typed(&ctx->builder, array, 2,
-            heap_array_data_ptr_type(ctx, iterable, elem_dt));
+            heap_array_data_ptr_type(ctx, iterable, elem_dt, class_name));
     }
     return src;
 }
 
 static void lower_for_in_array(MirLowerCtx* ctx, ForInStmt* f) {
     MirType* i64_ty = mir_type_i64(ctx->module);
-    MirType* elem_ty = mir_lower_type(ctx, f->var_type);
+    MirType* elem_ty = mir_lower_named_type(ctx, f->var_type, f->var_class_name);
     int outer_depth = ctx->arc_scope_depth;
     int outer_vars = ctx->var_map_count;
     MirValueId one = mir_build_const_int(&ctx->builder, 1, i64_ty);
 
     ctx->arc_scope_depth++; /* scope of the iterated array */
-    IterSource src = lower_iter_source(ctx, f->iterable, f->var_type);
+    IterSource src = lower_iter_source(ctx, f->iterable, f->var_type, f->var_class_name);
     if (src.data == MIR_VALUE_NONE || src.length == MIR_VALUE_NONE) {
         mir_lower_error(ctx, "for-in: unsupported iterable expression");
         ctx->arc_scope_depth = outer_depth;
@@ -1822,7 +1839,7 @@ static void lower_for_in_array(MirLowerCtx* ctx, ForInStmt* f) {
 
     MirValueId idx_ptr = mir_build_alloca(&ctx->builder, i64_ty);
     MirValueId var_ptr = mir_build_alloca(&ctx->builder, elem_ty);
-    bool managed = mir_lower_type_is_arc_class(ctx, f->var_type, NULL);
+    bool managed = mir_lower_type_is_arc_class(ctx, f->var_type, f->var_class_name);
     mir_build_store(&ctx->builder, idx_ptr, mir_build_const_int(&ctx->builder, 0, i64_ty));
 
     MirBlock* cond_bb = mir_function_add_block(ctx->builder.func, "foreach.cond");
@@ -2166,7 +2183,8 @@ void mir_lower_stmt(MirLowerCtx* ctx, Stmt* stmt) {
 MirFunction* mir_lower_function(MirLowerCtx* ctx, Stmt* func_stmt) {
     FunctionStmt* f = &func_stmt->as.function;
 
-    MirType* ret_type = mir_lower_type(ctx, f->return_type);
+    MirType* ret_type = mir_lower_named_type(ctx, f->return_type,
+        f->return_type_info ? f->return_type_info->type_name : NULL);
 
     int mir_param_count = mir_lower_param_slots(f->parameters, f->param_count);
     MirParam* params = NULL;
@@ -2252,7 +2270,7 @@ static void lower_class(MirLowerCtx* ctx, Stmt* stmt) {
         }
         mir_lower_fill_params(ctx, m->parameters, m->param_count, params + hidden);
 
-        MirType* ret_type = mir_lower_type(ctx, m->return_type);
+        MirType* ret_type = mir_lower_named_type(ctx, m->return_type, m->return_class_name);
         MirFunction* mir_func = mir_module_add_function(ctx->module, mangled,
                                                          ret_type, params, total_params);
 
@@ -2305,7 +2323,7 @@ static void lower_impl(MirLowerCtx* ctx, Stmt* stmt) {
 
 static void lower_extern(MirLowerCtx* ctx, Stmt* stmt) {
     ExternStmt* ext = &stmt->as.extern_stmt;
-    MirType* ret_type = mir_lower_type(ctx, ext->return_type);
+    MirType* ret_type = mir_lower_named_type(ctx, ext->return_type, ext->class_name);
 
     MirParam* params = NULL;
     if (ext->param_count > 0) {
@@ -2313,7 +2331,8 @@ static void lower_extern(MirLowerCtx* ctx, Stmt* stmt) {
                   ext->param_count * sizeof(MirParam));
         for (int i = 0; i < ext->param_count; i++) {
             params[i].name = ext->parameters[i].name;
-            params[i].type = mir_lower_type(ctx, ext->parameters[i].type);
+            params[i].type = mir_lower_named_type(ctx, ext->parameters[i].type,
+                                                  ext->parameters[i].class_name);
             params[i].value_id = MIR_VALUE_NONE;
         }
     }

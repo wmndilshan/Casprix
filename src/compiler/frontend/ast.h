@@ -598,6 +598,7 @@ typedef struct {
 typedef struct {
     char* var_name;        // loop variable name
     DataType var_type;     // variable type (often inferred)
+    char* var_class_name;  // named element type, set by semantic analysis (else NULL)
     Expr* iterable;        // the collection expression
     Stmt* body;
 } ForInStmt;

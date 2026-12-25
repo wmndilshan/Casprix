@@ -27,6 +27,10 @@
  * outside the entry block so a loop cannot reuse one slot as a fresh
  * dynamic allocation. */
 
+/* The function the C startup code calls: a user main, or the function that
+ * holds the top-level statements when the program has no main. */
+bool mir_x86_64_direct_is_entry(const char* function_name);
+
 bool mir_x86_64_direct_supported_object(MirType* type);
 bool mir_x86_64_direct_supported_pointer(MirType* type);
 
