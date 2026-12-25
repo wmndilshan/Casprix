@@ -8,6 +8,8 @@
 #include "compiler/sema/escape_analysis.h"
 #include "compiler/sema/linear_view.h"
 #include "compiler/sema/ownership_check.h"
+#include "compiler/sema/type_compat.h"
+#include "support/error.h"
 
 /* What the memory-model checks know about the function being analyzed. */
 struct SemaMemory {
@@ -18,5 +20,45 @@ struct SemaMemory {
      * local scopes are gone and recovers the view/parent pairs from here. */
     LinearViewLog    views;
 };
+
+/* Capture / restore / merge definite-initialization flags across CFG joins.
+ * A local is usable after a join only if every reaching path initialized it
+ * (or it was already initialized before the split). */
+typedef struct {
+    Symbol** syms;
+    bool*    flags;
+    uint64_t* bits;
+    uint8_t** extra;
+    int*     extra_n;
+    int      count;
+} InitFlagSnap;
+
+/* Constant-index tracking covers every element up to this bound. Larger
+ * arrays stay untracked: only a whole-object initializer marks them. */
+#define STATIC_ARRAY_TRACK_MAX 4096
+
+/* === functions === */
+
+/* sema_types.c */
+bool sema_reject_unsupported_integer_type(DataType type, int line, int column);
+bool sema_reject_unsupported_type_info(const TypeInfo* info, int line, int column);
+DataType sema_get_result_type(DataType t1, DataType t2);
+bool sema_dyn_packable_type(DataType type);
+TypeInfo* sema_function_type(const Parameter* params, int param_count, TypeInfo* return_type);
+TypeInfo* sema_symbol_function_type(const Symbol* symbol);
+void sema_apply_fn_signature_to_symbol(Symbol* symbol, const TypeInfo* fn_info);
+void sema_record_function_signature(Symbol* symbol, const FunctionStmt* func);
+const TypeInfo* sema_array_element_info(SemanticAnalyzer* analyzer, const Expr* array);
+bool sema_check_value_type(SemanticAnalyzer* analyzer, Expr* value, const TypeInfo* target);
+void sema_bind_array_element(SemanticAnalyzer* analyzer, Symbol* symbol, const Expr* value);
+void sema_apply_element_to_symbol(SemanticAnalyzer* analyzer, Symbol* symbol,
+                                  const TypeInfo* element);
+TypeInfo* sema_expression_type_info(const Expr* expr);
+void sema_declare_array_element(Symbol* symbol, const char* class_name, const TypeInfo* type);
+void sema_set_function_result_type(Expr* expr, const MethodSymbol* method);
+void sema_coerce_static_array_literal(const TypeInfo* declared, Expr* value);
+void sema_check_assigned_type(SemanticAnalyzer* analyzer, const Expr* target, Expr* value);
+bool sema_is_printable(SemanticAnalyzer* analyzer, const Expr* expr);
+DataType sema_range_element_type(const Expr* iterable);
 
 #endif

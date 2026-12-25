@@ -1,5 +1,5 @@
 #include "compiler/sema/sema_classes.h"
-#include "compiler/sema/sema_types.h"
+#include "compiler/sema/sema_internal.h"
 #include "support/error.h"
 #include <stdarg.h>
 #include <stdio.h>
