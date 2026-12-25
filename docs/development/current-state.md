@@ -1,7 +1,7 @@
 # Casprix Development Current State & Handover
 
 - **Last updated**: 2026-12-25
-- **Active branch**: `feat/complete-managed-ownership` (local commits, not pushed or merged)
+- **Active branch**: `feat/complete-managed-ownership` (not merged; `origin` has it up to `640aca8`)
 - **Verified commit**: `640aca8` (tree `fe02edc`); later commits change documentation only
 - **Pushed base**: `8e26745`
 
@@ -47,9 +47,10 @@
 | Platform | Build | Result |
 | --- | --- | --- |
 | Windows x64, MinGW GCC 12.2, Debug | Detached clone `build/export_phase_s` | 153 of 153 enabled tests pass, 1,381 s with 5 jobs |
+| WSL Ubuntu x64, GCC, Debug | Copy of the same sources | 153 of 153 enabled tests pass, 223 s with 7 jobs |
 | WSL Ubuntu x64, GCC, Debug, ASan + UBSan + LSan | Copy of the same sources | 154 of 154 enabled tests pass, 1,532 s with 5 jobs |
 
-Six tests that need the Skia GUI are disabled in both. Logs:
+Six tests that need the Skia GUI are disabled everywhere. Logs:
 `build/export_phase_s.test.log` and, inside WSL,
 `/var/tmp/casprix_san2/run2.txt`.
 
