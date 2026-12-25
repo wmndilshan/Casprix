@@ -57,7 +57,7 @@ src/
     tools.c / module.c / process.c
   compiler/
     frontend/                 lexer.c, parser.c, ast.c
-    sema/                     semantic.c, symtable.c, ownership_check.c,
+    sema/                     semantic.c, sema_strbuf.c, symtable.c, ownership_check.c,
                               escape_analysis.c, drop_planner.c, linear_view.c
     layout/                   data_layout.c
     middle/                   closure.c, monomorphize.c, trait.c, async.c
@@ -67,7 +67,10 @@ src/
       mir_builder.c           IR builder helpers
       mir_printer.c           Textual MIR dumper
       mir_lower.c             AST → MIR lowering (expr/stmt/cfg/func/class)
-      mir_lower_internal.h    Internal interface for ownership lowering
+      mir_lower_internal.h    Internal interface between the mir_lower_*.c files
+      mir_lower_abi.c         Parameter, argument and result conventions
+      mir_lower_closure.c     Function values, captures, indirect calls
+      mir_lower_strbuf.c      strbuf constructors and methods
       mir_lower_ownership.c   Owned ARC slot tracking, move/reinit, releases
       mir_pipeline.c          Pass orchestration (mem2reg, opt, inline, async)
       mir_mem2reg.c           Alloca-to-SSA promotion with phi insertion
@@ -95,6 +98,7 @@ runtime/
     memory.c / memory.h       MemoryManager, compiler arena, public mem_arc_release
     cycle_gc.c / cycle_gc.h   Iterative Bacon-Rajan cycle collector (3-subpass Phase 3, adaptive backoff)
     native_class.c / .h       Interned class metadata & casprix_native_* / casprix_managed_* adapters
+    native_strbuf.c / .h      ARC-managed growable string buffer
     native_string.c / .h      ARC-managed acyclic NUL-terminated strings (casprix_native_str_*)
     native_array.c / .h       Scalable packed ARC arrays (1/2/4/8B stride) & checked array/slice bounds
     ownership.c / .h          Debug-only runtime borrow checker (CASPERIX_DEBUG_BORROWS)
@@ -116,10 +120,10 @@ Capability validation lives in `src/compiler/ir/mir_backend_caps.c`.
 
 | Backend | Flag | Capability profile | Ordinary classes | Cycles | Unsupported / Rejected |
 | --- | --- | --- | --- | --- | --- |
-| CVM | `--execute` | `MIR_CAP_CVM` | Yes | Yes (`mem_arc_release`) | Certain unsupported opcodes trap cleanly; heap arrays & managed strings supported |
-| Direct x86-64 | `--mir-native-direct` | `MIR_CAP_MIR_X86_64_DIRECT` | Yes (`casprix_native_*`) | Yes | `MIR_DROP`, explicit `&Class` params, `strbuf`/closures, `$`/`_`-prefixed class names, frames > 4080 bytes; heap arrays (`MIR_ALLOC_ARRAY`) & managed strings (`MIR_CONST_STRING`) supported |
+| CVM | `--execute` | `MIR_CAP_CVM` | Yes | Yes (`mem_arc_release`) | Virtual dispatch; certain unsupported opcodes trap cleanly; closures, `strbuf`, heap arrays & managed strings supported |
+| Direct x86-64 | `--mir-native-direct` | `MIR_CAP_MIR_X86_64_DIRECT` | Yes (`casprix_native_*`) | Yes | Floats, virtual dispatch, `$`/`_`-prefixed class names, frames > 4080 bytes; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays (`MIR_ALLOC_ARRAY`) & managed strings (`MIR_CONST_STRING`) supported |
 | Generated C | `--emit-c` | `MIR_CAP_EMIT_C` | Yes (`casprix_native_*`) | Yes when linked to runtime | `$`/`_`-prefixed class names, non-pointer refops; heap arrays & managed strings supported |
-| MIR→C→native | `--native` | `MIR_CAP_MIR_C_NATIVE` | Yes (`casprix_native_*`) | Yes | `MIR_DROP`, `MIR_CALL_VIRTUAL`, `MIR_SUSPEND`, `$`/`_`-prefixed class names; heap arrays & managed strings supported |
+| MIR→C→native | `--native` | `MIR_CAP_MIR_C_NATIVE` | Yes (`casprix_native_*`) | Yes | `MIR_CALL_VIRTUAL`, `MIR_SUSPEND`, `$`/`_`-prefixed class names; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays & managed strings supported |
 | Legacy native | `--legacy-backend` | N/A (AST codegen) | Yes (scanner + cycle-clear attached) | Yes for ordinary class cycles | Static arrays rejected; string concat emits `nuwan_string_concat` (unresolved on minimal link) |
 
 ## 4. Platform ABI Differences

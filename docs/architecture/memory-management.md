@@ -81,22 +81,28 @@ and `src/compiler/ir/mir_x86_64_direct.c`):
 Extracted into `src/compiler/ir/mir_lower_ownership.c` (internal interface
 `src/compiler/ir/mir_lower_internal.h`):
 
-- `mir_lower_type_is_arc_class`: identifies `TYPE_CLASS` (excluding enums),
-  `TYPE_STRING`, `TYPE_STRBUF`, and `TYPE_SLICE` as ARC-managed slots.
-- `mir_lower_expr_transfers_fresh_arc`: returns `true` for `EXPR_NEW`,
-  managed-returning `EXPR_CALL`, `is_move` variables, and `TOKEN_MOVE` unary
-  expressions.
-- `mir_lower_store_arc_owned` (lines 94–102):
-  1. Loads the old slot value.
-  2. Emits `mir_build_arc_retain` if `!value_is_fresh`.
-  3. Stores the new value into the slot.
-  4. Emits `mir_build_arc_release` on the old value.
-- `lower_return` (`src/compiler/ir/mir_lower.c:1633-1666`): when returning
-  an owned local variable, stores `const.null ptr<i8>` into its slot before
-  calling `mir_lower_emit_arc_releases_from(ctx, 0, MIR_VALUE_NONE)` so the
-  transferred object is not released.
-- Production lowering emits `MIR_ARC_RETAIN` / `MIR_ARC_RELEASE`, never
-  `MIR_DROP`.
+- `mir_lower_type_is_arc_class`: identifies classes (excluding enums), arrays,
+  strings, `strbuf` and function values as ARC-managed slots. Slices are not.
+- `mir_lower_expr_transfers_fresh_arc`: true when an expression already yields
+  a +1 reference (`new`, literals, managed call results, `move x`).
+- `mir_lower_store_arc_owned`: load the old value, retain the new one unless it
+  is fresh, store, release the old value.
+- `mir_lower_hold`: retains a value that is only lent by a field, an element or
+  a variable while a call that could free it runs.
+- `lower_return`: a returned local is moved out of its slot before the scope
+  releases run, so it is not released.
+
+**Calling convention**, shared by all MIR backends:
+
+| Parameter or result | Who releases |
+| --- | --- |
+| Owned managed parameter | Callee. The caller retains first unless the value is fresh |
+| `&T` / `&mut T`, method receiver, extern argument | Nobody: the reference is lent for the call |
+| Slice | Nobody: passed as pointer and `i64` length |
+| Managed result | Caller owns it (+1) |
+
+Moves and drops store null in the slot. Scope exits release every owned slot on
+every path, and releasing null does nothing, so no path analysis is needed.
 
 ### 2.4 Runtime ARC Object Layout
 
@@ -165,7 +171,10 @@ Synchronous Bacon-Rajan style trial-deletion collector:
 
 1. `cycle_gc_add_suspect`: skips null, acyclic (`ARC_FLAG_ACYCLIC`),
    deallocating, unscanned, already-buffered, and non-positive-count objects;
-   paints eligible objects purple and appends to `cc->suspects`.
+   paints eligible objects purple and appends to `cc->suspects`. The buffer
+   owns a weak reference to every entry, because an object may die by an
+   ordinary release while it waits; its header must stay readable until
+   `forget_suspect` removes the entry.
 2. **Mark gray** (`cycle_mark_gray`): trial-decrements children directly.
 3. **Scan** (`cycle_scan_live`):
    - A gray object with `strong_count > 0` calls `cycle_scan_black`
@@ -183,7 +192,12 @@ Synchronous Bacon-Rajan style trial-deletion collector:
 5. **Collect**: white objects (or `strong_count == 0`) run `cycle_clear`
    then `arc_cycle_collect`.
 6. Both CVM and `native_class.c` configure `collection_threshold = 1` so
-   cycles are reclaimed promptly on release.
+   cycles are reclaimed promptly on release. After four fruitless collections
+   in a row the effective threshold grows, and it returns to 1 when a
+   collection frees something. Program exit runs a final collection.
+7. Destructors run by a collection can buffer new suspects. `collect_pass`
+   handles the entries present at its start, and `cycle_gc_collect` repeats it
+   until the buffer is empty.
 
 ### 2.7 Backend Adapter Matrix
 
@@ -468,8 +482,9 @@ Defined at file scope in `src/compiler/ir/mir.h`:
 - `MIR_ALLOC_CLASS = 0` — ordinary class instance (retains name check via
   `direct_class_name_ok` so `$var` negative tests stay rejected).
 - `MIR_ALLOC_ARRAY = 1` — heap dynamic array literal (`[meta* @ 0][int64_t len @ 8][8B elems @ 16...]`).
-- `MIR_ALLOC_CLOSURE = 2` — closure environment (currently fail-closed).
-- `MIR_ALLOC_VAR = 3` — heap-promoted captured variable box (currently fail-closed).
+- `MIR_ALLOC_CLOSURE = 2` — closure environment (see Part 5).
+- `MIR_ALLOC_VAR = 3` — heap-promoted captured variable box (reserved; lowering
+  never emits it, because captures are by value).
 
 `mir_backend_caps.c:direct_alloc_supported` classifies allocations using
 `alloc_kind` rather than brittle `$`/`_`-only name filtering.
@@ -761,19 +776,143 @@ while preserving strict `.casprix-sanitizers` metadata verification.
 
 ---
 
-## Part 5: Explicitly Unsupported Managed Features
+## Part 5: Borrows, Drops, `strbuf` and Closures
 
-- `MIR_DROP` on direct x86-64 and `--native`.
-- Explicit `&Class` borrowed parameters on direct x86-64 calls (method `this`
-  is supported).
-- `strbuf` (lexed/parsed only; zero lowering or runtime implementation).
-- Closures / `MIR_ALLOC_CLOSURE` and heap-boxed captured variables /
-  `MIR_ALLOC_VAR` on direct x86-64.
-- Hidden allocation names beginning with `$` or `_` for `MIR_ALLOC_CLASS`.
+The traces below are real output of `--mir-native-direct --dump-mir` at `-O0`.
+CVM and native runs of each program return the same value and end with
+`unreclaimed=0`.
+
+### 5.1 Explicit Borrows, `drop` and `strbuf`
+
+```text
+func note(l: &mut Log, sb: strbuf) {
+    l.lines = l.lines + 1
+    sb.append("x")
+}
+func main() -> int {
+    let l: Log = new Log()
+    let sb: strbuf = strbuf_from("ab")
+    note(&mut l, sb)
+    drop(l)
+    if sb.to_string() == "abx" { return 7 }
+    return 1
+}
+```
+
+```text
+%v2 = obj.alloc @Log, 16
+%v4 = const.string "ab"
+%v5 = call ptr<i8> @casprix_native_strbuf_from_cstr(%v4)
+arc.release %v4                    ; literal temporary
+%v7 = borrow.mut %v2               ; l is lent: no retain
+arc.retain %v5                     ; sb is owned by the callee
+call void @note(%v7, %v5)
+%v10 = const.null ptr<i8>          ; l's slot after the drop
+drop %v2                           ; destroys the Log now
+...
+arc.release %v5
+arc.release %v10                   ; releasing null does nothing
+ret %v15
+```
+
+`note` releases `sb` (`arc.release %v2`) before it returns and never releases
+`l`. `drop` and `arc.release` reach the same runtime call,
+`casprix_native_arc_release`.
+
+A `strbuf` is an acyclic ARC leaf holding `{ data, length, capacity }`
+(`runtime/memory/native_strbuf.h`). Its destructor frees `data`. All owners
+share one buffer; `to_string()` returns an independent copy. The compiler side is
+`src/compiler/sema/sema_strbuf.c` and `src/compiler/ir/mir_lower_strbuf.c`.
+
+### 5.2 Closures
+
+Every function value is a pointer to a closure object, including plain
+functions used as values (through an `__fnref_<name>` thunk):
+
+```text
+[metadata* @ 0][code* @ 8][capture 0 @ 16][capture 1 @ 24] ...
+```
+
+The code takes the closure object as a hidden first argument and reads the
+captures from it. Captures are copies made when the closure is created. Managed
+captures are retained then, and listed in the metadata, so the shared scanner and
+destructor handle them like class fields. Lowering is in
+`src/compiler/ir/mir_lower_closure.c`; capture analysis is in
+`src/compiler/middle/closure.c`.
+
+A closure stored in an object that it captures forms a cycle:
+
+```text
+class Node {
+    mut v: int
+    mut cb: lambda(int) -> int
+}
+func main() -> int {
+    let n: Node = new Node()
+    n.v = 4
+    n.cb = |x: int| => x + n.v
+    let f: lambda(int) -> int = n.cb
+    return f(3)
+}
+```
+
+```text
+%v6 = obj.alloc @$closure, 24 [closure]
+%v7 = const.func fn(ptr<i8>, i32) -> i32 @__lambda_0
+%v8 = gep.field %v6, 1
+store %v8, %v7
+arc.retain %v2                     ; the capture owns n
+%v10 = gep.field %v6, 2
+store %v10, %v2
+%v12 = gep.field %v2, 2
+%v13 = load ptr<i8>, %v12
+store %v12, %v6                    ; the field takes the fresh closure
+arc.release %v13                   ; old field value (null)
+...
+%v20 = gep.field %v17, 1
+%v21 = load fn(ptr<i8>, i32) -> i32, %v20
+%v22 = call.indirect %v21(%v17, %v19)
+arc.release %v17
+arc.release %v2                    ; n becomes a cycle suspect
+```
+
+```text
+CVM_ARC_STATS live_objects=0 live_bytes=0 allocations=2 releases=3 collections=5 suspects=3 collected=2 unreclaimed=0
+NATIVE_ARC_STATS unreclaimed=0 live_bytes=0 allocations=2
+```
+
+In the direct x86-64 backend a function constant is `lea rax, [rel __lambda_0]`
+and an indirect call loads its target into `rax` before the argument registers.
+
+### 5.3 How This Is Tested
+
+- `tests/compiler/check_{explicit_ownership,managed_strbuf,managed_closures,managed_lifetimes}.cmake`:
+  fixed programs on CVM, direct, direct spill-all and `--native` at `-O0` and
+  `-O2`. Each checks the result and that nothing is left unreclaimed.
+- `tests/compiler/managed_graph_oracle.py --fuzz-runtime`: random graphs of all
+  managed kinds, replayed on the runtime and compared with a reachability model.
+- `tests/compiler/managed_program_fuzz.py`: random whole programs compared with a
+  Python model of their result.
+
+---
+
+## Part 6: Explicitly Unsupported Managed Features
+
+The compiler rejects these unless the entry says otherwise:
+
+- Mutable captures, capturing a variable that is reassigned after the capture,
+  and capturing a borrow, slice, struct or static array.
+- Closures that take slice or borrowed parameters.
+- Virtual dispatch and `super` on the MIR backends. A call to a method that a
+  subclass overrides is an error there; the default legacy backend runs it.
+- Direct x86-64 frames larger than 4080 bytes, and floating point there.
+- Class names beginning with `$` or `_` on direct x86-64.
 - Owning slice views and dynamic array resizing.
-- Concurrent / multi-threaded cycle collection and global runtime stats /
-  metadata interning synchronization.
-- Resurrection inside destructors.
+- Resurrection inside destructors. **Not detected.**
+- Use of the runtime from several threads. **Not detected.** The collector,
+  statistics and metadata interning are unsynchronized.
+- Assigning through a temporary (`make()[0] = x`) **leaks the temporary**.
+- Returning capturing closures with the legacy backend is **not checked**.
 
 *(Resolved in Phase R: legacy AST backend string concatenation crash
 `0xC0000005` fixed in `728c365`; cycle collector Phase 3 suspect UAF,
@@ -783,7 +922,7 @@ provenance and checked slice range/index bounds implemented in `551297c`.)*
 
 ---
 
-## Part 6: Future Optimization Research (Documented Only — Not Implemented)
+## Part 7: Future Optimization Research (Documented Only — Not Implemented)
 
 The current phase prioritizes correctness, explicit contracts, and
 maintainability. Candidate future research phases:

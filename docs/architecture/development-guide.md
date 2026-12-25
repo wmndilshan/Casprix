@@ -12,6 +12,9 @@ Practical guide for extending and verifying the Casprix compiler and runtime.
 | Escape / capture rule | `src/compiler/sema/escape_analysis.c` | `mir_backend_caps.c` if affecting direct native |
 | New MIR opcode | `src/compiler/ir/mir.h`, `mir.c`, `mir_builder.c`, `mir_printer.c` | `mir_backend_caps.c`, `cvm_engine.c`, `mir_c_backend.c`, `mir_x86_64_direct.c` |
 | MIR ownership / ARC lowering | `src/compiler/ir/mir_lower_ownership.c`, `mir_lower_internal.h` | `mir_lower.c` call sites, `tests/compiler/check_mir_native_direct_own.cmake` |
+| Argument / result convention | `src/compiler/ir/mir_lower_abi.c` | `tests/compiler/check_{managed_lifetimes,explicit_ownership}.cmake` |
+| Closures and captures | `src/compiler/middle/closure.c`, `src/compiler/ir/mir_lower_closure.c` | `tests/compiler/check_managed_closures.cmake` |
+| `strbuf` | `src/compiler/sema/sema_strbuf.c`, `src/compiler/ir/mir_lower_strbuf.c`, `runtime/memory/native_strbuf.c` | `tests/compiler/check_managed_strbuf.cmake` |
 | MIR optimization pass | `src/compiler/ir/mir_opt.c`, `mir_mem2reg.c`, `mir_inline.c` | `mir_pipeline.c`, `MIR_VERIFY_corpus` |
 | Direct x86-64 ABI / frame / layout | `src/compiler/ir/mir_x86_64_direct_frame.c`, `mir_x86_64_direct_internal.h` | `mir_backend_caps.c`, `test_mir_x86_64_direct_{abi,mem}.c` |
 | Direct x86-64 instruction lowering | `src/compiler/ir/mir_x86_64_direct.c` | `mir_backend_caps.c`, `mir_regalloc.c` if register clobbers change |
@@ -47,8 +50,11 @@ Run focused CTest subsets:
 # Runtime ARC, cycle collector, and independent graph oracle
 ctest --test-dir build/dev --output-on-failure -R "arc_gc|native_class|native_string|native_array|managed_graph|arc_robust"
 
-# Managed arrays, managed strings, slices, CVM cycle reclaim, and managed class cross-backend matrix
-ctest --test-dir build/dev --output-on-failure -R "managed_arrays|managed_strings|slice_lifetime|cvm_cycle_reclaim|mir_native_direct_own"
+# Every managed type on every backend, plus the graph and program fuzzers
+ctest --test-dir build/dev -j 6 --output-on-failure -L managed
+
+# More random programs than CTest runs; failing sources stay in the output directory
+py tests/compiler/managed_program_fuzz.py build/dev/casprix.exe --seed 1000 --programs 200 --modes cvm
 
 # CVM capabilities, integer semantics, JIT tier-up, and frontend lifecycle
 ctest --test-dir build/dev --output-on-failure -R "CVM_|JIT_|compiler_frontend_lifecycle|MIR_VERIFY_corpus"
@@ -60,6 +66,7 @@ ctest --test-dir build/dev --output-on-failure -R "compiler_mir_x86_64_direct_in
 Useful environment variables:
 
 - `CASPRIX_CVM_ARC_STATS=1`: prints `CVM_ARC_STATS live_objects=...` on VM teardown.
+- `CASPRIX_NATIVE_ARC_STATS=1`: native programs print `NATIVE_ARC_STATS unreclaimed=...` at exit.
 - `CASPRIX_DIRECT_SPILL_ALL=1`: forces direct x86-64 spill-all reference mode.
 - `CASPRIX_RUNTIME_LIB=<path>`: explicitly selects `libcasprix_runtime.a` for native linking.
 
