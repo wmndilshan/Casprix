@@ -3624,9 +3624,8 @@ static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     fi->var_type = iter_ty;
 
     /* Declare loop variable in a new scope */
-    int scope = 0;
-    enter_scope(analyzer->symbols, &scope);
-    add_symbol(analyzer->symbols, fi->var_name, SYMBOL_VARIABLE, iter_ty, scope);
+    enter_scope(analyzer->symbols, &analyzer->scope_depth);
+    add_symbol(analyzer->symbols, fi->var_name, SYMBOL_VARIABLE, iter_ty, analyzer->scope_depth);
     {
         Symbol* loop_var = lookup_symbol(analyzer->symbols, fi->var_name);
         if (loop_var) {
@@ -3643,7 +3642,7 @@ static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     init_flags_restore(&loop_entry);
     init_flags_free(&loop_entry);
 
-    exit_scope(analyzer->symbols, &scope);
+    exit_scope(analyzer->symbols, &analyzer->scope_depth);
 }
 
 /* ─── match expression ─── */
@@ -3741,16 +3740,15 @@ static void analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     if (t->try_body) analyze_stmt(analyzer, t->try_body);
 
     for (int i = 0; i < t->catch_count; i++) {
-        int scope = 0;
-        enter_scope(analyzer->symbols, &scope);
+        enter_scope(analyzer->symbols, &analyzer->scope_depth);
         /* Bind exception variable if named  */
         if (t->catches[i].exception_var) {
             add_symbol(analyzer->symbols,
                        t->catches[i].exception_var,
-                       SYMBOL_VARIABLE, TYPE_I64, scope);
+                       SYMBOL_VARIABLE, TYPE_I64, analyzer->scope_depth);
         }
         if (t->catches[i].body) analyze_stmt(analyzer, t->catches[i].body);
-        exit_scope(analyzer->symbols, &scope);
+        exit_scope(analyzer->symbols, &analyzer->scope_depth);
     }
 
     if (t->finally_body) analyze_stmt(analyzer, t->finally_body);

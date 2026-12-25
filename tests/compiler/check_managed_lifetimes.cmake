@@ -447,6 +447,32 @@ func main() -> int {
 }"
 7 NO_DIRECT)
 
+# A loop or catch variable once shared the scope number of an unrelated block.
+managed_case(loop_variable_scope
+"class Box { mut v: int }
+func f(x: int, b: Box) -> int {
+    mut t: int = 0
+    if x > 0 {
+        let k: int = 7
+        for i in 0..3 {
+            let i2: int = i * 2
+            for j in 0..2 {
+                let c: Box = new Box()
+                c.v = j + k
+                t = t + c.v + i2
+            }
+        }
+        t = t + k + x
+    }
+    return t + b.v + x
+}
+func main() -> int {
+    let b: Box = new Box()
+    b.v = 1
+    return f(2, b)
+}"
+69)
+
 # The interpreter cannot call into C libraries; it must say so.
 function(check_cvm_extern)
     managed_shard_gate()
