@@ -182,3 +182,33 @@ Measured by `tests/runtime/test_array_layout_oracle.c` via `arc_get_header(arr)-
 | `i64` / `u64` / managed | 8 B | 80,016 B | 80,016 B | 1.00× |
 
 Note: bytes above exclude `ArcHeader` and CRT `malloc` allocator overhead.
+
+## `strbuf`, Closures and the Buffered-Suspect Fix (`2f3b33f`)
+
+Windows x64, MinGW GCC 12.2.0, `gcc -O2`, runtime sources of `8e26745` (before)
+and of the current tree (after) with the same driver. Each cell is the range of
+the medians of two runs with 11 samples each. The machine was not fully idle.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Closure without managed captures: create and release | 466–481 ns | 432–463 ns |
+| `strbuf`: create and release | 185–207 ns | 186–227 ns |
+| `strbuf`: append 8 bytes, growing | 22–24 ns | 24–25 ns |
+| Class and closure cycle: create and reclaim | 1,466–1,757 ns | 1,421–1,673 ns |
+| Class, closure and `strbuf` cycle: create and reclaim | 1,900–2,033 ns | 1,819–1,931 ns |
+| Retain and non-final release of a scanned object | 40–43 ns | 35–43 ns |
+
+The ranges overlap, so the fix has no measurable cost. Every run ended with no
+live objects. An ARC header takes 72 bytes; a `strbuf` adds 24 bytes and its
+character buffer, a closure 16 bytes and 8 per capture.
+
+Compile time of three small programs (Debug compiler, median of 7 runs):
+
+| Mode | Time |
+| --- | ---: |
+| `--check-only` | 46–79 ms |
+| `--execute`, including the run | 50–68 ms |
+| `--mir-native-direct --opt-level=2`, linked | 386–462 ms |
+| `--native --opt-level=2`, linked | 1,556–1,743 ms |
+
+No optimization was made in this phase, and no speedup is claimed.

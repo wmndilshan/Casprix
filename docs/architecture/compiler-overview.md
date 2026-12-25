@@ -2,8 +2,7 @@
 
 This guide describes the actual C11 codebase layout, compilation pipeline,
 backend selection, capability contracts, runtime integration, and build
-targets on branch `feat/managed-data-types` (branched from
-`feat/unified-managed-runtime` at `0469593`).
+targets.
 
 ## 1. Compilation Pipeline
 
