@@ -6,9 +6,6 @@
 #include "compiler/sema/sema_closures.h"
 #include "compiler/middle/closure.h"
 
-static void analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
-
-static void analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr);
 static void analyze_await_expr(SemanticAnalyzer* analyzer, Expr* expr);
 static void analyze_generic_inst_expr(SemanticAnalyzer* analyzer, Expr* expr);
 
@@ -63,7 +60,7 @@ void free_semantic_analyzer(SemanticAnalyzer* analyzer) {
 
 /* Binds a declared parameter in the current scope with everything calls and
  * member accesses through it need. Returns false for a duplicate name. */
-static bool declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param) {
+bool sema_declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param) {
     Symbol* symbol;
     if (!param->name) return true;
     if (!add_symbol(analyzer->symbols, param->name, SYMBOL_PARAMETER, param->type,
@@ -549,217 +546,6 @@ static void analyze_array_literal_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     expr->class_name = strdup("Array");
 }
 
-/* The first value returned by a lambda body, not looking into nested lambdas. */
-static const Expr* find_returned_value(const Stmt* stmt) {
-    const Expr* found = NULL;
-    if (!stmt) return NULL;
-    switch (stmt->type) {
-        case STMT_RETURN:
-            return stmt->as.return_stmt.value;
-        case STMT_BLOCK:
-            for (int i = 0; !found && i < stmt->as.block.stmt_count; i++)
-                found = find_returned_value(stmt->as.block.statements[i]);
-            return found;
-        case STMT_IF:
-            found = find_returned_value(stmt->as.if_stmt.then_branch);
-            return found ? found : find_returned_value(stmt->as.if_stmt.else_branch);
-        case STMT_WHILE:
-            return find_returned_value(stmt->as.while_stmt.body);
-        case STMT_FOR:
-            return find_returned_value(stmt->as.for_stmt.body);
-        case STMT_FOR_IN:
-            return find_returned_value(stmt->as.for_in_stmt.body);
-        case STMT_MATCH:
-            for (int i = 0; !found && i < stmt->as.match_stmt.arm_count; i++)
-                found = find_returned_value(stmt->as.match_stmt.arms[i].body);
-            return found;
-        default:
-            return NULL;
-    }
-}
-
-static void clear_lambda_captures(LambdaExpr* lambda) {
-    for (int i = 0; i < lambda->capture_count; i++) {
-        free(lambda->captured_vars[i]);
-        free(lambda->captured_class_names[i]);
-    }
-    free(lambda->captured_vars);
-    free(lambda->captured_class_names);
-    free(lambda->captured_types);
-    free(lambda->captured_is_mutable);
-    lambda->captured_vars = NULL;
-    lambda->captured_class_names = NULL;
-    lambda->captured_types = NULL;
-    lambda->captured_is_mutable = NULL;
-    lambda->capture_count = 0;
-    lambda->has_mutable_capture = false;
-}
-
-/* A closure may outlive the scope that made it, so it can only capture what it
- * can own: borrowed parameters, references and slices are refused. */
-static void check_capture_owned(const Expr* expr, const Symbol* symbol) {
-    char msg[256];
-    bool borrowed_param = symbol->kind == SYMBOL_PARAMETER &&
-                          symbol->param_ownership != OWNERSHIP_OWNED;
-    if (!borrowed_param && symbol->type != TYPE_SLICE && symbol->type != TYPE_REF) return;
-    snprintf(msg, sizeof(msg), "Cannot capture borrowed value '%s' in a closure",
-             symbol->name);
-    report_semantic_error(expr->line, expr->column, msg);
-}
-
-/* Module variables have one fixed address that every lambda can use, so the
- * legacy backend does not pass them as captures. */
-static void drop_module_captures(SemanticAnalyzer* analyzer, ClosureMeta* meta) {
-    int kept = 0;
-    for (int i = 0; i < meta->count; i++) {
-        CapturedVar* var = &meta->variables[i];
-        const Symbol* symbol = lookup_symbol(analyzer->symbols, var->var_name);
-        if (symbol && symbol->scope_depth == 0) {
-            free(var->var_name);
-            free(var->class_name);
-        } else {
-            meta->variables[kept++] = *var;
-        }
-    }
-    meta->count = kept;
-}
-
-static void add_receiver_capture(SemanticAnalyzer* analyzer, LambdaExpr* lambda) {
-    int n = lambda->capture_count++;
-    lambda->captured_vars = GROW_ARRAY(char*, lambda->captured_vars, n, n + 1);
-    lambda->captured_class_names = GROW_ARRAY(char*, lambda->captured_class_names, n, n + 1);
-    lambda->captured_types = GROW_ARRAY(DataType, lambda->captured_types, n, n + 1);
-    lambda->captured_is_mutable = GROW_ARRAY(bool, lambda->captured_is_mutable, n, n + 1);
-    lambda->captured_vars[n] = strdup("this");
-    lambda->captured_class_names[n] = analyzer->current_class
-        ? strdup(analyzer->current_class->name) : NULL;
-    lambda->captured_types[n] = TYPE_CLASS;
-    lambda->captured_is_mutable[n] = false;
-}
-
-/* Fill in the capture list and tell each captured binding who captured it. */
-static void record_lambda_captures(SemanticAnalyzer* analyzer, Expr* expr) {
-    LambdaExpr* lambda = &expr->as.lambda;
-    ClosureMeta* meta = analyze_closure(lambda, analyzer->symbols);
-    if (!analyzer->mir_backend) drop_module_captures(analyzer, meta);
-
-    clear_lambda_captures(lambda);
-    lambda->closure_id = meta->lambda_id;
-    lambda->captures_this = meta->captures_this;
-    lambda->capture_count = meta->count;
-    if (meta->count > 0) {
-        lambda->captured_vars = ALLOCATE(char*, meta->count);
-        lambda->captured_class_names = ALLOCATE(char*, meta->count);
-        lambda->captured_types = ALLOCATE(DataType, meta->count);
-        lambda->captured_is_mutable = ALLOCATE(bool, meta->count);
-    }
-    for (int i = 0; i < meta->count; i++) {
-        const CapturedVar* var = &meta->variables[i];
-        Symbol* symbol = lookup_symbol(analyzer->symbols, var->var_name);
-        lambda->captured_vars[i] = strdup(var->var_name);
-        lambda->captured_class_names[i] = var->class_name ? strdup(var->class_name) : NULL;
-        lambda->captured_types[i] = var->type;
-        lambda->captured_is_mutable[i] = var->is_mutable;
-        if (var->is_mutable) lambda->has_mutable_capture = true;
-
-        if (symbol && symbol->scope_depth > 0) {
-            struct Expr** grown = realloc(symbol->captured_by,
-                (size_t)(symbol->captured_by_count + 1) * sizeof(*grown));
-            if (!grown) abort();
-            symbol->captured_by = grown;
-            symbol->captured_by[symbol->captured_by_count++] = expr;
-            if (analyzer->mir_backend) check_capture_owned(expr, symbol);
-        }
-    }
-    /* The legacy backend passes captures as parameters, the receiver too. */
-    if (meta->captures_this && !analyzer->mir_backend) add_receiver_capture(analyzer, lambda);
-    free_closure_meta(meta);
-}
-
-/* A closure holds its own copy of each captured binding. When the binding is
- * assigned afterwards, the copy would silently keep the old value; MIR
- * lowering rejects lambdas marked here. */
-static void record_reassigned_captures(SemanticAnalyzer* analyzer, const Expr* target) {
-    Symbol* symbol;
-    if (target->type != EXPR_VARIABLE || !target->as.variable.name) return;
-    symbol = lookup_symbol(analyzer->symbols, target->as.variable.name);
-    for (int i = 0; symbol && i < symbol->captured_by_count; i++) {
-        LambdaExpr* lambda = &symbol->captured_by[i]->as.lambda;
-        if (!lambda->reassigned_capture) lambda->reassigned_capture = strdup(symbol->name);
-    }
-}
-
-static void analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
-    LambdaExpr* lambda = &expr->as.lambda;
-    DataType prev_return_type = analyzer->current_function_return_type;
-    const TypeInfo* prev_return_info = analyzer->current_return_type_info;
-    DataType* prev_lambda_return_type = analyzer->current_lambda_return_type;
-    bool prev_in_function = analyzer->in_function;
-    int prev_loop_depth = analyzer->loop_depth;
-    const Expr* result = NULL;
-    OwnStateSnapshot outer_moves;
-
-    record_lambda_captures(analyzer, expr);
-
-    analyzer->current_function_return_type = lambda->return_type;
-    analyzer->current_return_type_info = NULL;
-    analyzer->current_lambda_return_type = &lambda->return_type;
-    analyzer->in_function = true;
-    analyzer->loop_depth = 0;
-    /* The body works on the closure's own copies: moving one out does not move
-     * the binding it was captured from. */
-    own_state_snapshot(&analyzer->memory->ownership, &outer_moves);
-
-    enter_scope(analyzer->symbols, &analyzer->scope_depth);
-    for (int i = 0; i < lambda->param_count; i++) {
-        if (!declare_parameter(analyzer, &lambda->parameters[i])) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "Duplicate lambda parameter '%s'",
-                     lambda->parameters[i].name);
-            report_semantic_error(expr->line, expr->column, msg);
-        }
-    }
-
-    if (lambda->is_expression) {
-        sema_analyze_expr(analyzer, lambda->expr_body);
-        result = lambda->expr_body;
-        sema_check_closure_stays(analyzer, lambda->expr_body, "Returning a capturing closure");
-        if (result->data_type == TYPE_SLICE) {
-            report_semantic_error(expr->line, expr->column, "Cannot return borrowed slice");
-            result = NULL;
-        }
-        if (lambda->return_type == TYPE_ERROR && result &&
-            result->data_type != TYPE_ERROR)
-            lambda->return_type = result->data_type;
-    } else if (lambda->block_body) {
-        analyze_stmt(analyzer, lambda->block_body);
-        result = find_returned_value(lambda->block_body);
-    }
-    exit_scope(analyzer->symbols, &analyzer->scope_depth);
-
-    own_state_restore(&analyzer->memory->ownership, &outer_moves);
-    own_state_free(&outer_moves);
-    analyzer->current_function_return_type = prev_return_type;
-    analyzer->current_return_type_info = prev_return_info;
-    analyzer->current_lambda_return_type = prev_lambda_return_type;
-    analyzer->in_function = prev_in_function;
-    analyzer->loop_depth = prev_loop_depth;
-
-    /* The declared type names the result's class only when written out; the
-     * returned expression knows it, and knows nested signatures too. */
-    TypeInfo* result_type;
-    if (lambda->return_class_name)
-        result_type = create_named_type(lambda->return_type, lambda->return_class_name);
-    else if (result && result->data_type == lambda->return_type)
-        result_type = sema_expression_type_info(result);
-    else
-        result_type = create_type_info(lambda->return_type);
-
-    if (expr->type_info) free_type_info(expr->type_info);
-    expr->type_info = sema_function_type(lambda->parameters, lambda->param_count, result_type);
-    expr->data_type = TYPE_FUNC;
-}
-
 static void analyze_generic_inst_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     Symbol* symbol = lookup_symbol(analyzer->symbols, expr->as.generic_inst.base_name);
     if (symbol && symbol->kind == SYMBOL_FUNCTION) {
@@ -820,7 +606,7 @@ void sema_analyze_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             analyze_index_expr(analyzer, expr);
             break;
         case EXPR_LAMBDA:
-            analyze_lambda_expr(analyzer, expr);
+            sema_analyze_lambda_expr(analyzer, expr);
             break;
         case EXPR_GENERIC_INST:
             analyze_generic_inst_expr(analyzer, expr);
@@ -1148,7 +934,7 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         return;
     }
 
-    record_reassigned_captures(analyzer, assign->target);
+    sema_record_reassigned_captures(analyzer, assign->target);
 
     // Analyze the target expression (l-value) — skip definite-init reads.
     analyzer->in_lvalue = true;
@@ -1378,7 +1164,7 @@ static void analyze_loop_body_fixpoint(SemanticAnalyzer* analyzer, Stmt* body) {
     bool prev_suppress = analyzer->memory->ownership.suppress_diagnostics;
 
     if (!sema_stmt_has_move(body)) {
-        analyze_stmt(analyzer, body);
+        sema_analyze_stmt(analyzer, body);
         return;
     }
 
@@ -1387,7 +1173,7 @@ static void analyze_loop_body_fixpoint(SemanticAnalyzer* analyzer, Stmt* body) {
 
     /* Priming pass — silent; widen the loop head with body-carried moves. */
     analyzer->memory->ownership.suppress_diagnostics = true;
-    analyze_stmt(analyzer, body);
+    sema_analyze_stmt(analyzer, body);
     analyzer->memory->ownership.suppress_diagnostics = prev_suppress;
 
     OwnStateSnapshot after_prime;
@@ -1400,7 +1186,7 @@ static void analyze_loop_body_fixpoint(SemanticAnalyzer* analyzer, Stmt* body) {
 
     /* Final pass — diagnostics enabled, from the widened head state. */
     own_state_restore(&analyzer->memory->ownership, &head);
-    analyze_stmt(analyzer, body);
+    sema_analyze_stmt(analyzer, body);
 
     OwnStateSnapshot after_final;
     own_state_snapshot(&analyzer->memory->ownership, &after_final);
@@ -1444,7 +1230,7 @@ static void analyze_if_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     OwnStateSnapshot then_s;
     if (if_stmt->then_branch) {
-        analyze_stmt(analyzer, if_stmt->then_branch);
+        sema_analyze_stmt(analyzer, if_stmt->then_branch);
     }
     own_state_snapshot(&analyzer->memory->ownership, &then_s);
     InitFlagSnap init_then;
@@ -1454,7 +1240,7 @@ static void analyze_if_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     sema_init_flags_restore(&init_pre);
     OwnStateSnapshot else_s;
     if (if_stmt->else_branch) {
-        analyze_stmt(analyzer, if_stmt->else_branch);
+        sema_analyze_stmt(analyzer, if_stmt->else_branch);
     }
     own_state_snapshot(&analyzer->memory->ownership, &else_s);
     InitFlagSnap init_else;
@@ -1548,7 +1334,7 @@ static void analyze_for_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     // Analyze increment
     if (for_stmt->increment) {
-        analyze_stmt(analyzer, for_stmt->increment);
+        sema_analyze_stmt(analyzer, for_stmt->increment);
     }
     
     // Enter loop - increment loop_depth for break/continue validation
@@ -1676,7 +1462,7 @@ static void analyze_match_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
         own_state_restore(&analyzer->memory->ownership, &pre);
         if (ms->arms[i].body)
-            analyze_stmt(analyzer, ms->arms[i].body);
+            sema_analyze_stmt(analyzer, ms->arms[i].body);
 
         if (!sema_branch_diverges(ms->arms[i].body)) {
             OwnStateSnapshot arm_s;
@@ -1733,7 +1519,7 @@ static void analyze_throw_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 static void analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     TryStmt* t = &stmt->as.try_stmt;
 
-    if (t->try_body) analyze_stmt(analyzer, t->try_body);
+    if (t->try_body) sema_analyze_stmt(analyzer, t->try_body);
 
     for (int i = 0; i < t->catch_count; i++) {
         enter_scope(analyzer->symbols, &analyzer->scope_depth);
@@ -1743,11 +1529,11 @@ static void analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                        t->catches[i].exception_var,
                        SYMBOL_VARIABLE, TYPE_I64, analyzer->scope_depth);
         }
-        if (t->catches[i].body) analyze_stmt(analyzer, t->catches[i].body);
+        if (t->catches[i].body) sema_analyze_stmt(analyzer, t->catches[i].body);
         exit_scope(analyzer->symbols, &analyzer->scope_depth);
     }
 
-    if (t->finally_body) analyze_stmt(analyzer, t->finally_body);
+    if (t->finally_body) sema_analyze_stmt(analyzer, t->finally_body);
 }
 
 static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
@@ -1817,7 +1603,7 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     
     // Add parameters to symbol table
     for (int i = 0; i < func->param_count; i++) {
-        if (!declare_parameter(analyzer, &func->parameters[i])) {
+        if (!sema_declare_parameter(analyzer, &func->parameters[i])) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Duplicate parameter name '%s'", func->parameters[i].name);
             report_semantic_error(stmt->line, stmt->column, msg);
@@ -1860,7 +1646,7 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 
     if (func->body) {
-        analyze_stmt(analyzer, func->body);
+        sema_analyze_stmt(analyzer, func->body);
     }
 
     /* A non-void function must not have a reachable fallthrough path.  The
@@ -2019,7 +1805,7 @@ static void analyze_block_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     for (int i = 0; i < block->stmt_count; i++) {
         if (block->statements[i]) {
-            analyze_stmt(analyzer, block->statements[i]);
+            sema_analyze_stmt(analyzer, block->statements[i]);
         }
     }
 
@@ -2146,7 +1932,7 @@ static void analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
         // Add parameters to scope
         for (int j = 0; j < method->param_count; j++) {
-            if (!declare_parameter(analyzer, &method->parameters[j])) {
+            if (!sema_declare_parameter(analyzer, &method->parameters[j])) {
                 char msg[256];
                 snprintf(msg, sizeof(msg), "Duplicate parameter '%s' in method '%s'",
                         method->parameters[j].name, method->name);
@@ -2156,7 +1942,7 @@ static void analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
         // Analyze method body
         if (method->body) {
-            analyze_stmt(analyzer, method->body);
+            sema_analyze_stmt(analyzer, method->body);
         }
 
         exit_scope(analyzer->symbols, &analyzer->scope_depth);
@@ -2576,7 +2362,7 @@ static void analyze_trait_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                                analyzer->scope_depth);
                 }
             }
-            analyze_stmt(analyzer, m->default_body);
+            sema_analyze_stmt(analyzer, m->default_body);
             exit_scope(analyzer->symbols, &analyzer->scope_depth);
 
             analyzer->in_function = prev_in_function;
@@ -2684,12 +2470,12 @@ static void analyze_impl_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     /* Analyze each method body (unchanged behaviour). */
     for (int i = 0; i < impl->method_count; i++) {
         if (impl->methods[i]) {
-            analyze_stmt(analyzer, impl->methods[i]);
+            sema_analyze_stmt(analyzer, impl->methods[i]);
         }
     }
 }
 
-static void analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
+void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     if (!stmt) return;
 
     switch (stmt->type) {
@@ -2852,7 +2638,7 @@ bool analyze_program(SemanticAnalyzer* analyzer, Stmt** statements, int count) {
         if (statements[i]) {
             /* Skip externs — already fully handled in pass 1 */
             if (statements[i]->type == STMT_EXTERN) continue;
-            analyze_stmt(analyzer, statements[i]);
+            sema_analyze_stmt(analyzer, statements[i]);
         }
     }
 
