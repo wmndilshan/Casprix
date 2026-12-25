@@ -22,6 +22,7 @@
 | `4ec31fb` to `dc56e5b` | `semantic.c` split into eight modules, output unchanged for 816 programs |
 | `8f57fca` | Parser no longer hangs or crashes on two syntax errors |
 | `84a9231` | Fuzzers: inheritance, module variables, temporaries, invalid programs |
+| `740983c` | Analyzer no longer reads freed memory for an outer slice of an inner array |
 
 ## Status
 
@@ -32,13 +33,13 @@
 | Legacy escaping closures | VERIFIED (rejected) | `compiler_managed_closures.*` |
 | Native `print` | VERIFIED | `compiler_print.0` |
 | Module variables on direct x86-64 | VERIFIED, floats rejected | `compiler_module_variables.*` |
-| Virtual dispatch, `super`, inherited fields | VERIFIED on Windows | `compiler_inheritance.*` |
+| Virtual dispatch, `super`, inherited fields | VERIFIED | `compiler_inheritance.*` |
 | Returning slices | REJECTED by design | `memory-management.md`, Part 6 |
 | `semantic.c` restructuring | DONE | `compiler-overview.md` lists the modules |
-| Fuzzers: inheritance, module variables, temporaries | VERIFIED on Windows | `ctest -L fuzz` |
-| Whole suite on Windows | PASSED at `84a9231` | 173 of 173; 6 tests are disabled |
-| Linux and sanitizers after `42f5324` | OPEN | |
-| Sanitizers | `42f5324` only | 159 of 164; the other 5 were leak reports in legacy-backend binaries, which the harness no longer checks |
+| Fuzzers: inheritance, module variables, temporaries | VERIFIED | `ctest -L fuzz` |
+| Whole suite, Windows | PASSED at `740983c` | 173 of 173; 6 more are disabled |
+| Whole suite, Linux | PASSED at `740983c` | 173 of 173, from a clone |
+| Whole suite, Linux with ASan, LSan and UBSan | PASSED at `740983c` | 174 of 174, from a clone; leaks of legacy-backend programs are not checked |
 
 ## Decisions
 
@@ -59,9 +60,8 @@ threads.
 
 ## Next Action
 
-1. Full suites on Linux, plain and with sanitizers, from a clone of the exact
-   commit.
-2. Phase U, reference counting: `docs/research/arc-optimization-roadmap.md`.
+Phase T is complete. Next is Phase U, reference counting:
+`docs/research/arc-optimization-roadmap.md`, starting with measurements (U0).
 
 ## Reproduction Commands
 
