@@ -3068,6 +3068,25 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     validate_assignment_target_mutability(analyzer, stmt);
 }
 
+/* Numbers, booleans, strings and enum values have a printed form. */
+static bool is_printable(SemanticAnalyzer* analyzer, const Expr* expr) {
+    switch (expr->data_type) {
+        case TYPE_CLASS: {
+            const ClassSymbol* cls = expr->class_name
+                ? lookup_class(analyzer->symbols, expr->class_name) : NULL;
+            return cls && cls->is_enum;
+        }
+        case TYPE_ARRAY:
+        case TYPE_STATIC_ARRAY:
+        case TYPE_SLICE:
+        case TYPE_FUNC:
+        case TYPE_VOID:
+            return false;
+        default:
+            return true;
+    }
+}
+
 static void analyze_print_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     PrintStmt* print = &stmt->as.print;
     
@@ -3081,6 +3100,12 @@ static void analyze_print_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     if (print->expression->data_type == TYPE_STRBUF)
         report_type_error(stmt->line, stmt->column,
             "Cannot print a strbuf directly (use to_string())");
+    else if (!is_printable(analyzer, print->expression)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Cannot print a value of type %s",
+                 datatype_to_string(print->expression->data_type));
+        report_type_error(stmt->line, stmt->column, msg);
+    }
 }
 
 /* Capture / restore / merge definite-initialization flags across CFG joins.

@@ -19,6 +19,7 @@ if(NOT DEFINED CASPRIX_EXE OR NOT DEFINED SOURCE_ROOT OR
    NOT DEFINED OUTPUT_DIR OR NOT DEFINED HOST_WINDOWS)
     message(FATAL_ERROR "missing managed regression arguments")
 endif()
+cmake_policy(SET CMP0057 NEW) # if(IN_LIST)
 if(NOT DEFINED SHARD_COUNT)
     set(SHARD_COUNT 1)
 endif()
@@ -84,7 +85,6 @@ function(managed_case name source expect)
     managed_shard_gate()
     set(input "${OUTPUT_DIR}/${name}.cpx")
     file(WRITE "${input}" "${source}\n")
-    cmake_policy(SET CMP0057 NEW) # if(IN_LIST)
     foreach(level IN ITEMS 0 2)
         set(opt "--opt-level=${level}")
         execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_CVM_ARC_STATS=1"
@@ -141,6 +141,61 @@ function(managed_reject name source expect_regex)
     if(NOT "${outv}${errv}" MATCHES "${expect_regex}")
         message(FATAL_ERROR "${name} missing diagnostic '${expect_regex}':\n${errv}\n${outv}")
     endif()
+endfunction()
+
+# For forms only the legacy backend refuses; the MIR backends support them.
+function(managed_reject_legacy name source expect_regex)
+    managed_shard_gate()
+    set(input "${OUTPUT_DIR}/${name}.cpx")
+    set(output "${OUTPUT_DIR}/${name}_legacy")
+    file(WRITE "${input}" "${source}\n")
+    file(REMOVE "${output}${EXE_SUFFIX}")
+    execute_process(COMMAND "${CASPRIX_EXE}" --legacy-backend -o "${output}" "${input}"
+        WORKING_DIRECTORY "${SOURCE_ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+    if(rc EQUAL 0 OR EXISTS "${output}${EXE_SUFFIX}")
+        message(FATAL_ERROR "${name} was accepted by the legacy backend")
+    endif()
+    if(NOT "${outv}${errv}" MATCHES "${expect_regex}")
+        message(FATAL_ERROR "${name} legacy missing '${expect_regex}':\n${errv}\n${outv}")
+    endif()
+endfunction()
+
+# Compares what a program prints on every backend at both levels. NO_DIRECT as
+# in managed_case.
+function(managed_print name source expect)
+    managed_shard_gate()
+    set(input "${OUTPUT_DIR}/${name}.cpx")
+    file(WRITE "${input}" "${source}\n")
+    foreach(level IN ITEMS 0 2)
+        foreach(mode IN ITEMS --execute --native --mir-native-direct --legacy-backend)
+            set(cell "${name} ${mode} O${level}")
+            if(mode STREQUAL "--mir-native-direct" AND "NO_DIRECT" IN_LIST ARGN)
+                continue()
+            endif()
+            if(mode STREQUAL "--execute")
+                set(command "${CASPRIX_EXE}" --execute --opt-level=${level} "${input}")
+            else()
+                set(base "${OUTPUT_DIR}/${name}_o${level}${mode}")
+                execute_process(COMMAND "${CASPRIX_EXE}" ${mode} --opt-level=${level}
+                        -o "${base}" "${input}"
+                    WORKING_DIRECTORY "${SOURCE_ROOT}"
+                    RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 120)
+                if(NOT rc EQUAL 0)
+                    message(FATAL_ERROR "${cell} failed to compile (${rc}):\n${errv}\n${outv}")
+                endif()
+                set(command "${base}${EXE_SUFFIX}")
+            endif()
+            execute_process(COMMAND ${command}
+                WORKING_DIRECTORY "${SOURCE_ROOT}"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
+            string(REPLACE "\r" "" outv "${outv}")
+            string(REGEX REPLACE "  Prepared MIR:[^\n]*\n" "" outv "${outv}")
+            if(NOT rc EQUAL 0 OR NOT outv STREQUAL "${expect}")
+                message(FATAL_ERROR "${cell} (rc=${rc}) printed:\n${outv}\nexpected:\n${expect}\n${errv}")
+            endif()
+        endforeach()
+    endforeach()
 endfunction()
 
 # For forms the front end accepts but MIR lowering refuses. The default native

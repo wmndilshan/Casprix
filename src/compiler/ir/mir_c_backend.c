@@ -449,11 +449,6 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
         fprintf(data->out, "char* casprix_native_str_from_cstr(const char* lit);\n");
         fprintf(data->out, "static void cpx_collect_at_exit(void) { (void)casprix_native_collect_cycles(); }\n\n");
     }
-    fprintf(data->out, "void nuwan_print_int(int64_t val);\n");
-    fprintf(data->out, "void nuwan_print_uint(uint64_t val);\n");
-    fprintf(data->out, "void nuwan_print_float(double val);\n");
-    fprintf(data->out, "void nuwan_print_bool(bool val);\n");
-    fprintf(data->out, "void nuwan_print_str(const char* val);\n\n");
     c_emit_global_decls(data->out, module);
 
     for (MirFunction* func = module->func_list; func; func = func->next_func) {

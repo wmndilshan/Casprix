@@ -924,6 +924,7 @@ if(BUILD_COMPILER AND TARGET casprix)
     add_managed_regression(managed_closures   check_managed_closures.cmake   7)
     add_managed_regression(managed_lifetimes  check_managed_lifetimes.cmake  6)
     add_managed_regression(module_variables   check_module_variables.cmake   4)
+    add_managed_regression(print              check_print.cmake              1)
     add_managed_regression(slice_lifetime     check_slice_lifetime.cmake     5)
     add_managed_regression(explicit_ownership check_explicit_ownership.cmake 4)
 

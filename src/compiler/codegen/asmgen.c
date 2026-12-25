@@ -2304,6 +2304,7 @@ static void generate_asm_print(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* 
     generate_asm_expr(gen, print->expression, "rax", symbols);
     
     switch (type) {
+        case TYPE_CLASS: /* an enum value; semantic analysis rejects objects */
         case TYPE_I8:
         case TYPE_I16:
         case TYPE_I32:
@@ -3536,8 +3537,8 @@ void generate_assembly(AssemblyGenerator* gen, Stmt** statements, int count, Sym
     emit_asm(gen, "    fmt_uint db \"%%llu\", 10, 0\n");
     emit_asm(gen, "    fmt_float db \"%%.6f\", 10, 0\n");
     emit_asm(gen, "    fmt_str db \"%%s\", 10, 0\n");
-    emit_asm(gen, "    fmt_true db \"True\", 10, 0\n");
-    emit_asm(gen, "    fmt_false db \"False\", 10, 0\n");
+    emit_asm(gen, "    fmt_true db \"true\", 10, 0\n");
+    emit_asm(gen, "    fmt_false db \"false\", 10, 0\n");
     emit_asm(gen, "    __casprix_err_divzero db \"Casprix arithmetic failure: division by zero\", 0\n");
     emit_asm(gen, "    __casprix_err_modzero db \"Casprix arithmetic failure: remainder by zero\", 0\n");
     emit_asm(gen, "    __casprix_err_divoverflow db \"Casprix arithmetic failure: signed division overflow\", 0\n");

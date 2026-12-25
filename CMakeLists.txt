@@ -364,7 +364,7 @@ endif()
 # ============================================================================
 
 if(BUILD_RUNTIME)
-    set(RUNTIME_SOURCES runtime/runtime.c ${SUPPORT_SOURCES})
+    set(RUNTIME_SOURCES runtime/runtime.c runtime/print.c ${SUPPORT_SOURCES})
 
     # CVM interpreter + JIT bridge (register-based MIR VM)
     foreach(_f cvm_engine jit_bridge)
@@ -569,6 +569,9 @@ if(BUILD_RUNTIME)
         runtime/memory/native_string.c
         runtime/memory/native_strbuf.c
         runtime/memory/native_array.c
+        runtime/print.c
+        runtime/io/direct_io.c
+        runtime/io/fast_format.c
         runtime/object.c
         src/support/arena.c
         runtime/stdlib/string_ops.c

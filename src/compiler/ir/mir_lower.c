@@ -1944,26 +1944,35 @@ void mir_lower_finish_function(MirLowerCtx* ctx) {
 }
 
 static void lower_print(MirLowerCtx* ctx, Stmt* stmt) {
-    PrintStmt* p = &stmt->as.print;
-    MirValueId val = mir_lower_expr(ctx, p->expression);
-    MirValueId args[1] = { val };
-    const char* print_fn = "nuwan_print_str";
-    if (p->expression->data_type == TYPE_INT || p->expression->data_type == TYPE_I8 ||
-        p->expression->data_type == TYPE_I16 || p->expression->data_type == TYPE_I32 ||
-        p->expression->data_type == TYPE_I64) {
-        print_fn = "nuwan_print_int";
-    } else if (p->expression->data_type == TYPE_U8 ||
-               p->expression->data_type == TYPE_U16 ||
-               p->expression->data_type == TYPE_U32 ||
-               p->expression->data_type == TYPE_U64) {
-        print_fn = "nuwan_print_uint";
-    } else if (p->expression->data_type == TYPE_FLOAT || p->expression->data_type == TYPE_F32 || p->expression->data_type == TYPE_F64) {
+    Expr* expr = stmt->as.print.expression;
+    DataType dt = expr->data_type;
+    MirValueId val = mir_lower_expr(ctx, expr);
+    MirType* param;
+    const char* print_fn;
+    if (type_is_float(dt)) {
         print_fn = "nuwan_print_float";
-    } else if (p->expression->data_type == TYPE_BOOL) {
+        param = mir_type_f64(ctx->module);
+        if (dt == TYPE_F32) val = mir_build_cast(&ctx->builder, val, param);
+    } else if (dt == TYPE_BOOL) {
         print_fn = "nuwan_print_bool";
+        param = mir_type_bool(ctx->module);
+    } else if (dt == TYPE_STRING) {
+        print_fn = "nuwan_print_str";
+        param = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
+    } else if (type_is_unsigned(dt)) {
+        print_fn = "nuwan_print_uint";
+        val = mir_lower_widen_integer(ctx, val, dt, TYPE_U64);
+        param = mir_lower_type(ctx, TYPE_U64);
+    } else if (type_is_integer(dt) || dt == TYPE_CLASS) { /* TYPE_CLASS: an enum value */
+        print_fn = "nuwan_print_int";
+        val = cast_to_i64(ctx, val);
+        param = mir_type_i64(ctx->module);
+    } else {
+        mir_lower_error(ctx, "print: unsupported value type");
+        return;
     }
-    mir_build_call(&ctx->builder, print_fn, args, 1, mir_type_void(ctx->module));
-    mir_lower_release_if_fresh(ctx, p->expression, val);
+    (void)mir_lower_runtime_call(ctx, print_fn, mir_type_void(ctx->module), &param, 1, &val);
+    mir_lower_release_if_fresh(ctx, expr, val);
 }
 
 static void lower_block(MirLowerCtx* ctx, Stmt* stmt) {

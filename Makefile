@@ -239,6 +239,7 @@ CVM_EXEC_OBJECTS = $(patsubst $(RUNTIME_DIR)/%.c,$(OBJ_DIR)/runtime/%.o,$(CVM_EX
 
 RUNTIME_CORE = \
     $(RUNTIME_DIR)/runtime.c \
+    $(RUNTIME_DIR)/print.c \
     $(RUNTIME_DIR)/object.c \
     $(RUNTIME_DIR)/vtable_opt.c
 
@@ -266,6 +267,9 @@ MANAGED_RT_RUNTIME_SOURCES = \
     $(RUNTIME_DIR)/memory/native_string.c \
     $(RUNTIME_DIR)/memory/native_strbuf.c \
     $(RUNTIME_DIR)/memory/native_array.c \
+    $(RUNTIME_DIR)/print.c \
+    $(RUNTIME_DIR)/io/direct_io.c \
+    $(RUNTIME_DIR)/io/fast_format.c \
     $(RUNTIME_DIR)/object.c \
     $(RUNTIME_DIR)/stdlib/string_ops.c
 MANAGED_RT_OBJECTS = \
