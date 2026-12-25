@@ -980,7 +980,8 @@ static Expr* lambda_expression(Parser* parser) {
         expr->as.lambda.block_body = block_statement(parser);
     } else {
         error_at_current(parser, "Expected '=>' or '->' after lambda parameters");
-        return NULL;
+        free_expr(expr);
+        return error_expression(line, col);
     }
 
     return expr;
@@ -1955,6 +1956,10 @@ static Stmt* match_statement(Parser* parser) {
         }
 
         match(parser, TOKEN_COMMA);  // optional trailing comma
+
+        if (parser->panic_mode) {
+            synchronize_block(parser);
+        }
     }
 
     consume(parser, TOKEN_RBRACE, "Expected '}' after match arms");

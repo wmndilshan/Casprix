@@ -143,8 +143,9 @@ function(managed_reject name source expect_regex)
     execute_process(COMMAND "${CASPRIX_EXE}" --check-only "${input}"
         WORKING_DIRECTORY "${SOURCE_ROOT}"
         RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
-    if(rc EQUAL 0)
-        message(FATAL_ERROR "${name} unexpectedly passed semantic analysis")
+    # 65 is a reported error. A crash or a hang after the message is not one.
+    if(NOT "${rc}" STREQUAL "65")
+        message(FATAL_ERROR "${name}: expected exit code 65, got ${rc}:\n${errv}\n${outv}")
     endif()
     if(NOT "${outv}${errv}" MATCHES "${expect_regex}")
         message(FATAL_ERROR "${name} missing diagnostic '${expect_regex}':\n${errv}\n${outv}")

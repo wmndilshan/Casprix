@@ -94,3 +94,18 @@ func main() -> int { let b: Array<Col> = [Col.Red, Col.Green, Col.Blue]
  if (f(s[0]) == Col.Green) { n = n + 100 }
  return n }"
 112 LEGACY)
+
+# The parser used to loop forever on an arm it could not read.
+managed_reject(match_arm_syntax_error
+"enum Col { Red, Blue }
+func main() -> int { let c: Col = Col.Red
+ match c { Col.Red => { return 1 }
+ case Blue(x): return 2 }
+ return 0 }"
+"Expected '=>' after match pattern")
+
+# It used to crash on parameters without a body.
+managed_reject(lambda_without_body
+"func main() -> int { |x: int|
+ return 0 }"
+"Expected '=>' or '->' after lambda parameters")
