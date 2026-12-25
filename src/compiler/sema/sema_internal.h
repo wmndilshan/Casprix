@@ -101,6 +101,10 @@ void sema_validate_assignment_target_mutability(SemanticAnalyzer* analyzer, Stmt
 void sema_record_reassigned_captures(SemanticAnalyzer* analyzer, const Expr* target);
 void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr);
 
+/* sema_stmts.c */
+void sema_analyze_block_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
+void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
+
 /* sema_decls.c */
 bool sema_declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param);
 void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
@@ -115,9 +119,5 @@ void sema_analyze_union_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_preregister_trait(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_trait_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_impl_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
-
-/* semantic.c */
-void sema_analyze_block_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
-void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 
 #endif

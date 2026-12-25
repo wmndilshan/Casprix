@@ -194,6 +194,7 @@ set(SEMA_SOURCES
     src/compiler/sema/sema_flow.c
     src/compiler/sema/sema_lambda.c
     src/compiler/sema/sema_members.c
+    src/compiler/sema/sema_stmts.c
     src/compiler/sema/sema_types.c
     src/compiler/sema/sema_closures.c
     src/compiler/sema/sema_strbuf.c
