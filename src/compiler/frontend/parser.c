@@ -366,6 +366,11 @@ static DataType parse_result_success_type(Parser* parser) {
  * take_pending_fn_type_info(); NULL when the last type was not a function type. */
 static TypeInfo* g_pending_fn_type_info = NULL;
 
+static void drop_pending_fn_type_info(void) {
+    free_type_info(g_pending_fn_type_info);
+    g_pending_fn_type_info = NULL;
+}
+
 static TypeInfo* take_pending_fn_type_info(void) {
     TypeInfo* ti = g_pending_fn_type_info;
     g_pending_fn_type_info = NULL;
@@ -435,7 +440,7 @@ static DataType parameterized_type_base(CpxTokenType token) {
 }
 
 static DataType parse_type(Parser* parser) {
-    g_pending_fn_type_info = NULL;  /* only the `lambda(...)` branch sets this */
+    drop_pending_fn_type_info();  /* only some branches below set this */
     // Borrow types: &T (immutable borrow), &mut T (mutable borrow)
     if (match(parser, TOKEN_BITAND)) {
         if (match(parser, TOKEN_MUT)) {
@@ -603,7 +608,7 @@ static DataType parse_type(Parser* parser) {
 // Parse type and return class name if it's a class/named type
 static DataType parse_type_with_class(Parser* parser, char** out_class_name) {
     *out_class_name = NULL;
-    g_pending_fn_type_info = NULL;  /* only the `lambda(...)` branch sets this */
+    drop_pending_fn_type_info();  /* only some branches below set this */
 
     // Borrow types: &T (immutable borrow), &mut T (mutable borrow)
     if (match(parser, TOKEN_BITAND)) {
@@ -761,7 +766,7 @@ static DataType parse_type_with_class(Parser* parser, char** out_class_name) {
                 if (!element && !match(parser, TOKEN_COMMA)) break;
             }
             /* Array<T> also says what the packed elements are. */
-            g_pending_fn_type_info = NULL;
+            drop_pending_fn_type_info();
             if (element) {
                 g_pending_fn_type_info = create_named_type(TYPE_CLASS, *out_class_name);
                 g_pending_fn_type_info->element_type = element;
@@ -2178,6 +2183,7 @@ static Stmt* function_declaration(Parser* parser) {
         return_type_info = take_pending_fn_type_info();
         if (return_class_name) {
             if (!return_type_info) return_type_info = create_type_info(return_type);
+            free(return_type_info->type_name);
             return_type_info->type_name = return_class_name;
         }
     }
@@ -3325,6 +3331,7 @@ Stmt** parse(Parser* parser, int* stmt_count) {
         }
     }
     
+    drop_pending_fn_type_info();
     *stmt_count = count;
     return statements;
 }

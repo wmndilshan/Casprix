@@ -765,6 +765,7 @@ void free_stmt(Stmt* stmt) {
                 if (stmt->as.class_stmt.fields[i].class_name) {
                     free(stmt->as.class_stmt.fields[i].class_name);
                 }
+                free_type_info(stmt->as.class_stmt.fields[i].type_info);
                 if (stmt->as.class_stmt.fields[i].default_value) {
                     free_expr(stmt->as.class_stmt.fields[i].default_value);
                 }
@@ -776,6 +777,7 @@ void free_stmt(Stmt* stmt) {
             for (int i = 0; i < stmt->as.class_stmt.method_count; i++) {
                 free(stmt->as.class_stmt.methods[i].name);
                 free(stmt->as.class_stmt.methods[i].return_class_name);
+                free_type_info(stmt->as.class_stmt.methods[i].return_type_info);
                 for (int j = 0; j < stmt->as.class_stmt.methods[i].param_count; j++) {
                     free(stmt->as.class_stmt.methods[i].parameters[j].name);
                     if (stmt->as.class_stmt.methods[i].parameters[j].class_name) {

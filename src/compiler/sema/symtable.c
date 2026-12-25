@@ -51,6 +51,7 @@ void free_symbol_table(SymbolTable* table) {
                 free(cls->methods[j].name);
                 free(cls->methods[j].param_ownerships);
                 if (cls->methods[j].fn_type) free_type_info(cls->methods[j].fn_type);
+                free(cls->methods[j].return_class_name);
                 if (cls->methods[j].param_types) {
                     free(cls->methods[j].param_types);
                 }
@@ -60,6 +61,7 @@ void free_symbol_table(SymbolTable* table) {
                 free(cls->enum_variants[j]);
             }
             if (cls->enum_variants) free(cls->enum_variants);
+            free(cls->parent_class);
             free(cls);
         }
         if (table->symbols[i]->kind == SYMBOL_TRAIT && table->symbols[i]->trait_info) {

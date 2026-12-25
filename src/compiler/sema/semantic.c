@@ -1245,6 +1245,7 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         expr->data_type = signature->return_type->base;
         if (signature->return_type->type_name &&
             (expr->data_type == TYPE_CLASS || expr->data_type == TYPE_GENERIC)) {
+            free(expr->class_name);
             expr->class_name = strdup(signature->return_type->type_name);
         }
         if (expr->type_info) {
@@ -1780,12 +1781,14 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         if (potential_class) {
             // This is static member access: ClassName.staticMember
             // Convert to static access and analyze it
+            const MemberAccessExpr old = *member;
             expr->type = EXPR_STATIC_ACCESS;
             expr->as.static_access.class_name = strdup(var->name);
-            expr->as.static_access.member_name = member->member_name;
-            expr->as.static_access.is_method_call = member->is_method_call;
-            expr->as.static_access.arguments = member->arguments;
-            expr->as.static_access.arg_count = member->arg_count;
+            expr->as.static_access.member_name = old.member_name;
+            expr->as.static_access.is_method_call = old.is_method_call;
+            expr->as.static_access.arguments = old.arguments;
+            expr->as.static_access.arg_count = old.arg_count;
+            free_expr(old.object);
 
             // Analyze as static access
             analyze_static_access_expr(analyzer, expr);
@@ -1952,6 +1955,7 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         set_function_result_type(expr, method);
 
         if (method->return_type == TYPE_CLASS) {
+            free(expr->class_name);
             expr->class_name = strdup(method->return_class_name
                                       ? method->return_class_name
                                       : class_sym->name);
@@ -1982,6 +1986,7 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         }
         // If field is a class type, propagate the class name
         if (field->type == TYPE_CLASS && field->class_name) {
+            free(expr->class_name);
             expr->class_name = strdup(field->class_name);
         }
     }
@@ -2122,6 +2127,7 @@ static void analyze_static_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
 
         expr->data_type = field->type;
         if (field->type == TYPE_CLASS && field->class_name) {
+            free(expr->class_name);
             expr->class_name = strdup(field->class_name);
         }
     }
