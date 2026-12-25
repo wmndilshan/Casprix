@@ -446,19 +446,40 @@ FieldSymbol* find_field(ClassSymbol* class_sym, const char* name) {
     return NULL;
 }
 
-MethodSymbol* find_method(ClassSymbol* class_sym, const char* name) {
-    // Search this class
-    for (int i = 0; i < class_sym->method_count; i++) {
-        if (strcmp(class_sym->methods[i].name, name) == 0) {
-            return &class_sym->methods[i];
+MethodSymbol* find_method_owner(ClassSymbol* class_sym, const char* name, ClassSymbol** owner) {
+    for (ClassSymbol* cls = class_sym; cls; cls = cls->parent) {
+        for (int i = 0; i < cls->method_count; i++) {
+            if (strcmp(cls->methods[i].name, name) == 0) {
+                if (owner) *owner = cls;
+                return &cls->methods[i];
+            }
         }
     }
+    return NULL;
+}
 
-    // Search parent
-    if (class_sym->parent) {
-        return find_method(class_sym->parent, name);
+MethodSymbol* find_method(ClassSymbol* class_sym, const char* name) {
+    return find_method_owner(class_sym, name, NULL);
+}
+
+int class_vtable_size(const ClassSymbol* class_sym) {
+    int size = 0;
+    for (const ClassSymbol* cls = class_sym; cls; cls = cls->parent)
+        for (int i = 0; i < cls->method_count; i++)
+            if (cls->methods[i].vtable_index >= size)
+                size = cls->methods[i].vtable_index + 1;
+    return size;
+}
+
+MethodSymbol* class_vtable_method(ClassSymbol* class_sym, int slot, ClassSymbol** owner) {
+    for (ClassSymbol* cls = class_sym; cls; cls = cls->parent) {
+        for (int i = 0; i < cls->method_count; i++) {
+            if (cls->methods[i].vtable_index == slot) {
+                if (owner) *owner = cls;
+                return &cls->methods[i];
+            }
+        }
     }
-
     return NULL;
 }
 

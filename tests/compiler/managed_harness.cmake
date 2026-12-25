@@ -2,6 +2,7 @@
 #
 #   managed_case(name source exit_code)   positive program, every MIR backend
 #   managed_case(... NO_DIRECT)           same, but direct native must refuse it
+#   managed_case(... LEGACY)              same, and the legacy AST backend agrees
 #   managed_legacy(name source exit_code) positive program, legacy AST backend
 #   managed_reject(name source regex)     must fail semantic analysis
 #   managed_reject_lowering(name source regex)  must fail in every MIR backend
@@ -95,6 +96,10 @@ function(managed_case name source expect)
         set(base "${OUTPUT_DIR}/${name}_o${level}")
         managed_native_cell("${name} --native O${level}" "${base}_native" "${input}"
             "${expect}" 0 --native ${opt})
+        if("LEGACY" IN_LIST ARGN)
+            managed_native_cell("${name} legacy O${level}" "${base}_legacy" "${input}"
+                "${expect}" 0 --legacy-backend ${opt})
+        endif()
         if("NO_DIRECT" IN_LIST ARGN)
             execute_process(COMMAND "${CASPRIX_EXE}" --mir-native-direct ${opt}
                     -o "${base}_direct" "${input}"
@@ -112,7 +117,7 @@ function(managed_case name source expect)
     endforeach()
 endfunction()
 
-# The legacy backend reports no statistics, so only the result is checked.
+# For programs that only the legacy backend supports or that test its own rules.
 function(managed_legacy name source expect)
     managed_shard_gate()
     set(input "${OUTPUT_DIR}/${name}.cpx")

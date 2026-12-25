@@ -97,6 +97,16 @@ static DropEntry* find_entry(DropPlanner* dp, const char* var_name) {
     return NULL;
 }
 
+bool drop_planner_owns_slot(const DropPlanner* dp, int stack_offset) {
+    for (int i = 0; i < dp->count; i++) {
+        const DropEntry* e = &dp->entries[i];
+        if (e->stack_offset == stack_offset && e->kind == DROP_ARC &&
+            !e->is_moved && !e->is_borrowed)
+            return true;
+    }
+    return false;
+}
+
 void drop_planner_mark_moved(DropPlanner* dp, const char* var_name) {
     DropEntry* e = find_entry(dp, var_name);
     if (e) e->is_moved = true;

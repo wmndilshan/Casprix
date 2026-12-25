@@ -176,6 +176,12 @@ bool add_method_to_class(ClassSymbol* class_sym, const char* name, DataType retu
                          int param_count, bool is_constructor, bool is_static, AccessModifier access);
 FieldSymbol* find_field(ClassSymbol* class_sym, const char* name);
 MethodSymbol* find_method(ClassSymbol* class_sym, const char* name);
+/* Like find_method, and reports the class whose declaration was found. */
+MethodSymbol* find_method_owner(ClassSymbol* class_sym, const char* name, ClassSymbol** owner);
+/* Virtual slots of a class, inherited ones included. Slot numbers are
+ * MethodSymbol.vtable_index; an override shares the slot of its base method. */
+int class_vtable_size(const ClassSymbol* class_sym);
+MethodSymbol* class_vtable_method(ClassSymbol* class_sym, int slot, ClassSymbol** owner);
 bool is_subclass_of(ClassSymbol* child, ClassSymbol* parent);
 
 // Trait-specific operations
