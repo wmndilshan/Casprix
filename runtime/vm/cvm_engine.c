@@ -1827,6 +1827,12 @@ static CvmReg cvm_dispatch_call(CvmState* vm, CvmFrame* caller_frame,
         return 0;
     }
 
+    if (!callee->entry_block) {
+        cvm_diag(vm, "[CVM] extern function '%s' is not available to --execute\n", func_name);
+        vm->trap_code = CVM_TRAP_UNSUPPORTED_MIR;
+        return 0;
+    }
+
     if (!cvm_function_supported(vm, callee, "CVM")) return 0;
 
     /* Tiering check */

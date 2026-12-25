@@ -256,6 +256,50 @@ static MirValueId lower_global_addr(MirLowerCtx* ctx, const char* name,
     return mir_build_global_addr(&ctx->builder, name, storage_type);
 }
 
+static void own_global(MirLowerCtx* ctx, const char* name) {
+    for (int i = 0; i < ctx->managed_global_count; i++)
+        if (strcmp(ctx->managed_globals[i], name) == 0) return;
+    ctx->managed_globals = realloc(ctx->managed_globals,
+        (size_t)(ctx->managed_global_count + 1) * sizeof(ctx->managed_globals[0]));
+    ctx->managed_globals[ctx->managed_global_count++] = name;
+}
+
+static void release_globals(MirLowerCtx* ctx) {
+    MirType* ptr_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
+    for (int i = ctx->managed_global_count - 1; i >= 0; i--) {
+        MirValueId slot = mir_build_global_addr(&ctx->builder, ctx->managed_globals[i], ptr_ty);
+        mir_build_arc_release(&ctx->builder, mir_build_load(&ctx->builder, slot, ptr_ty));
+    }
+}
+
+/* A program may have both top-level statements and main. The user's function
+ * then becomes __casprix_user_main, and main runs the statements first. */
+static void wrap_user_main(MirLowerCtx* ctx, MirFunction* user_main) {
+    MirModule* module = ctx->module;
+    const int count = user_main->param_count;
+    MirType* ret = user_main->return_type;
+    MirParam* params = NULL;
+    MirValueId* args = NULL;
+    MirFunction* wrapper;
+    MirValueId result;
+
+    user_main->name = mir_arena_strdup(module->arena, "__casprix_user_main");
+    if (count > 0) {
+        params = mir_arena_alloc(module->arena, (size_t)count * sizeof(*params));
+        args = mir_arena_alloc(module->arena, (size_t)count * sizeof(*args));
+        memcpy(params, user_main->params, (size_t)count * sizeof(*params));
+    }
+    wrapper = mir_module_add_function(module, "main", ret, params, count);
+    for (int i = 0; i < count; i++) args[i] = wrapper->params[i].value_id;
+    mir_builder_init(&ctx->builder, module, wrapper);
+    mir_builder_set_block(&ctx->builder, mir_function_add_block(wrapper, "entry"));
+    mir_build_call(&ctx->builder, "__casprix_toplevel", NULL, 0, mir_type_void(module));
+    result = mir_build_call(&ctx->builder, user_main->name, args, count, ret);
+    release_globals(ctx);
+    if (ret && ret->kind != MIR_TYPE_VOID) mir_build_ret(&ctx->builder, result);
+    else mir_build_ret_void(&ctx->builder);
+}
+
 static void register_global_declaration(MirLowerCtx* ctx, Stmt* stmt) {
     DeclarationStmt* decl;
     Symbol* symbol = NULL;
@@ -1309,13 +1353,16 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
         var_type = mir_type_ptr(ctx->module, mir_lower_type(ctx, init_array_elem_dt));
     }
 
-    if (ctx->lowering_toplevel) {
+    if (ctx->lowering_toplevel && ctx->arc_scope_depth == 0) {
         MirValueId global_ptr = lower_global_addr(ctx, decl->name, var_type, decl->is_const);
         if (decl->initializer) {
             MirValueId init_val = mir_lower_expr(ctx, decl->initializer);
-            if (mir_lower_type_is_arc_class(ctx, decl->type, decl->class_name) &&
-                !mir_lower_expr_transfers_fresh_arc(ctx, decl->initializer))
-                mir_build_arc_retain(&ctx->builder, init_val);
+            if (mir_lower_type_is_arc_class(ctx, decl->type, decl->class_name)) {
+                mir_lower_store_arc_owned(ctx, global_ptr, init_val,
+                    mir_lower_expr_transfers_fresh_arc(ctx, decl->initializer));
+                own_global(ctx, decl->name);
+                return;
+            }
             mir_build_store(&ctx->builder, global_ptr,
                             coerce_int_width(ctx, init_val, var_type));
         }
@@ -2273,8 +2320,10 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
             var_map_reset(&ctx);
 
             MirType* void_type = mir_type_void(module);
+            MirFunction* user_main = mir_module_find_function(module, "main");
             MirFunction* entry_func = mir_module_add_function(
-                module, "__casprix_entry", void_type, NULL, 0);
+                module, user_main ? "__casprix_toplevel" : "__casprix_entry",
+                void_type, NULL, 0);
 
             MirBlock* entry_bb = mir_function_add_block(entry_func, "entry");
             mir_builder_init(&ctx.builder, module, entry_func);
@@ -2297,15 +2346,18 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
             /* Ensure the entry function is terminated */
             if (!mir_block_is_terminated(ctx.builder.current_block)) {
                 mir_lower_emit_arc_releases_from(&ctx, 0);
+                if (!user_main) release_globals(&ctx);
                 mir_build_ret_void(&ctx.builder);
             }
 
             ctx.lowering_toplevel = false;
+            if (user_main) wrap_user_main(&ctx, user_main);
         }
     }
 
     free(ctx.var_map);
     free(ctx.arc_owned);
+    free(ctx.managed_globals);
 
     if (ctx.error_count > 0) {
         mir_module_destroy(module);

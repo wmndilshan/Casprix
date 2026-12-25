@@ -404,6 +404,66 @@ func main() -> int {
 }"
 "Expected 'Aaa', got 'Bbb'")
 
+# Top-level statements run before main, and top-level variables are released
+# when it returns.
+managed_case(globals_with_main
+"class Box { mut v: int }
+const N: int = 5
+mut a: Box = new Box()
+a.v = N
+let b = a
+func bump() -> int {
+    b.v = b.v + 1
+    return b.v
+}
+func main() -> int {
+    let f: lambda(int) -> int = |x: int| => x + 1
+    bump()
+    a = new Box()
+    return b.v * 10 + f(N)
+}"
+66 NO_DIRECT)
+
+managed_case(globals_dropped_moved_cyclic
+"class Box {
+    mut v: int
+    mut o: Box
+}
+let a: Box = new Box()
+drop(a)
+let c: Box = new Box()
+let d: Box = move c
+for i in 0..3 {
+    let t = new Box()
+    t.v = i
+    d.v = d.v + t.v
+}
+d.o = d
+let f = |x: int| => x + d.v
+let s = \"x\" + \"y\"
+func main() -> int {
+    if s == \"xy\" { return f(4) }
+    return 0
+}"
+7 NO_DIRECT)
+
+# The interpreter cannot call into C libraries; it must say so.
+function(check_cvm_extern)
+    managed_shard_gate()
+    set(input "${OUTPUT_DIR}/cvm_extern.cpx")
+    file(WRITE "${input}" "extern func abs(x: int) -> int
+func main() -> int {
+    return abs(3)
+}\n")
+    execute_process(COMMAND "${CASPRIX_EXE}" --execute "${input}"
+        WORKING_DIRECTORY "${SOURCE_ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+    if(NOT rc EQUAL 70 OR NOT errv MATCHES "extern function 'abs' is not available")
+        message(FATAL_ERROR "cvm_extern did not trap cleanly (${rc}):\n${errv}\n${outv}")
+    endif()
+endfunction()
+check_cvm_extern()
+
 # Overridden methods need virtual dispatch, which MIR does not have.
 managed_reject_lowering(neg_virtual_dispatch
 "class Shape {

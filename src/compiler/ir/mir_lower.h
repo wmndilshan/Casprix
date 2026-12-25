@@ -60,6 +60,8 @@ typedef struct {
 
     /* True while lowering synthetic top-level entry statements. */
     bool            lowering_toplevel;
+    const char**    managed_globals;      /* top-level variables that own a value */
+    int             managed_global_count;
 
     /* Error tracking */
     int             error_count;

@@ -1,6 +1,7 @@
 # Shared runner for the managed-memory regression scripts.
 #
 #   managed_case(name source exit_code)   positive program, every MIR backend
+#   managed_case(... NO_DIRECT)           same, but direct native must refuse it
 #   managed_legacy(name source exit_code) positive program, legacy AST backend
 #   managed_reject(name source regex)     must fail semantic analysis
 #   managed_reject_lowering(name source regex)  must fail in every MIR backend
@@ -82,6 +83,7 @@ function(managed_case name source expect)
     managed_shard_gate()
     set(input "${OUTPUT_DIR}/${name}.cpx")
     file(WRITE "${input}" "${source}\n")
+    cmake_policy(SET CMP0057 NEW) # if(IN_LIST)
     foreach(level IN ITEMS 0 2)
         set(opt "--opt-level=${level}")
         execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_CVM_ARC_STATS=1"
@@ -91,12 +93,22 @@ function(managed_case name source expect)
         managed_check_run("${name} CVM O${level}" CVM_ARC_STATS "${rc}" "${expect}" "${errv}")
 
         set(base "${OUTPUT_DIR}/${name}_o${level}")
+        managed_native_cell("${name} --native O${level}" "${base}_native" "${input}"
+            "${expect}" 0 --native ${opt})
+        if("NO_DIRECT" IN_LIST ARGN)
+            execute_process(COMMAND "${CASPRIX_EXE}" --mir-native-direct ${opt}
+                    -o "${base}_direct" "${input}"
+                WORKING_DIRECTORY "${SOURCE_ROOT}"
+                RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET TIMEOUT 60)
+            if(rc EQUAL 0)
+                message(FATAL_ERROR "${name} is now supported by direct native: drop NO_DIRECT")
+            endif()
+            continue()
+        endif()
         managed_native_cell("${name} direct O${level}" "${base}_direct" "${input}"
             "${expect}" 0 --mir-native-direct ${opt})
         managed_native_cell("${name} spill-all O${level}" "${base}_spill" "${input}"
             "${expect}" 1 --mir-native-direct ${opt})
-        managed_native_cell("${name} --native O${level}" "${base}_native" "${input}"
-            "${expect}" 0 --native ${opt})
     endforeach()
 endfunction()
 

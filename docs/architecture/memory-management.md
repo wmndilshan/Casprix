@@ -884,7 +884,15 @@ NATIVE_ARC_STATS unreclaimed=0 live_bytes=0 allocations=2
 In the direct x86-64 backend a function constant is `lea rax, [rel __lambda_0]`
 and an indirect call loads its target into `rax` before the argument registers.
 
-### 5.3 How This Is Tested
+### 5.3 Module-Level Variables
+
+Top-level statements are lowered into `__casprix_entry`. If the program also
+defines `main`, they go into `__casprix_toplevel`, the user's function becomes
+`__casprix_user_main`, and a generated `main` calls both in that order. Managed
+module-level variables are released after the last statement, or after the
+user's `main` returns.
+
+### 5.4 How This Is Tested
 
 - `tests/compiler/check_{explicit_ownership,managed_strbuf,managed_closures,managed_lifetimes}.cmake`:
   fixed programs on CVM, direct, direct spill-all and `--native` at `-O0` and
@@ -906,12 +914,18 @@ The compiler rejects these unless the entry says otherwise:
 - Virtual dispatch and `super` on the MIR backends. A call to a method that a
   subclass overrides is an error there; the default legacy backend runs it.
 - Direct x86-64 frames larger than 4080 bytes, and floating point there.
+- Module-level variables on direct x86-64.
+- `print` with `--native`: linking fails, because the native runtime has no
+  print functions.
 - Class names beginning with `$` or `_` on direct x86-64.
 - Owning slice views and dynamic array resizing.
 - Resurrection inside destructors. **Not detected.**
 - Use of the runtime from several threads. **Not detected.** The collector,
   statistics and metadata interning are unsynchronized.
 - Assigning through a temporary (`make()[0] = x`) **leaks the temporary**.
+- A program with both module-level variables and `main` reads **zeros** from
+  those variables with the legacy backend, which is the default.
+- A program that traps in the CVM may leave objects unreclaimed.
 - Returning capturing closures with the legacy backend is **not checked**.
 
 *(Resolved in Phase R: legacy AST backend string concatenation crash
