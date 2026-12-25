@@ -47,6 +47,7 @@ void mir_lower_var_set(MirLowerCtx* ctx, const char* name,
     ctx->var_map[ctx->var_map_count].name = name;
     ctx->var_map[ctx->var_map_count].alloca_id = alloca_id;
     ctx->var_map[ctx->var_map_count].slice_len_id = MIR_VALUE_NONE;
+    ctx->var_map[ctx->var_map_count].slice_owner_id = MIR_VALUE_NONE;
     ctx->var_map[ctx->var_map_count].type = type;
     ctx->var_map[ctx->var_map_count].has_array_elem_dt = false;
     ctx->var_map[ctx->var_map_count].array_elem_dt = TYPE_VOID;
@@ -1003,76 +1004,125 @@ static MirValueId static_array_length(MirLowerCtx* ctx, const Expr* array) {
                                mir_type_i64(ctx->module));
 }
 
-MirValueId mir_lower_slice_expr(MirLowerCtx* ctx, Expr* expr,
-                                   MirValueId* out_len) {
+/* The address of one element, bounds checked, and the heap array object it is
+ * in, if any (see MirSlice). */
+typedef struct {
+    MirValueId ptr;
+    MirValueId object;
+    Expr* array;
+} MirElement;
+
+static MirElement lower_element_place(MirLowerCtx* ctx, Expr* array, MirValueId index,
+                                      DataType elem_dt) {
+    MirElement place = { MIR_VALUE_NONE, MIR_VALUE_NONE, NULL };
+    MirValueId base;
+    if (array->data_type == TYPE_SLICE) {
+        MirSlice slice = mir_lower_slice_value(ctx, array);
+        base = slice.data;
+        place.object = slice.object;
+        place.array = slice.array;
+        if (slice.length != MIR_VALUE_NONE)
+            emit_slice_bounds_check(ctx, index, slice.length);
+        else
+            mir_lower_error(ctx, "index into a slice with unknown length");
+    } else {
+        base = mir_lower_expr(ctx, array);
+        if (index_uses_length_slot(array->data_type)) {
+            place.object = base;
+            place.array = array;
+            emit_array_bounds_check(ctx, base, index);
+            base = mir_build_get_field_ptr_typed(&ctx->builder, base, 2,
+                heap_array_data_ptr_type(ctx, array, elem_dt));
+        }
+    }
+    place.ptr = mir_build_get_elem_ptr(&ctx->builder, base, index);
+    return place;
+}
+
+Expr* mir_lower_slice_base(Expr* expr) {
+    while (mir_lower_expr_is_slice_range(expr)) expr = expr->as.index.array;
+    return expr;
+}
+
+static MirValueId slice_owner_slot(MirLowerCtx* ctx, const char* name) {
+    for (int i = ctx->var_map_count - 1; i >= 0; i--)
+        if (strcmp(ctx->var_map[i].name, name) == 0) return ctx->var_map[i].slice_owner_id;
+    return MIR_VALUE_NONE;
+}
+
+MirSlice mir_lower_slice_value(MirLowerCtx* ctx, Expr* expr) {
+    MirSlice slice = { MIR_VALUE_NONE, MIR_VALUE_NONE, MIR_VALUE_NONE, NULL };
+    if (mir_lower_expr_is_slice_range(expr)) return mir_lower_slice_expr(ctx, expr);
+    slice.data = mir_lower_expr(ctx, expr);
+    if (expr->type == EXPR_VARIABLE && expr->as.variable.name) {
+        MirValueId len = mir_lower_var_get_slice_len(ctx, expr->as.variable.name);
+        MirValueId owner = slice_owner_slot(ctx, expr->as.variable.name);
+        if (len != MIR_VALUE_NONE)
+            slice.length = mir_build_load(&ctx->builder, len, mir_type_i64(ctx->module));
+        if (owner != MIR_VALUE_NONE) {
+            slice.object = mir_build_load(&ctx->builder, owner,
+                mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+            slice.array = expr;
+        }
+    }
+    return slice;
+}
+
+MirSlice mir_lower_slice_expr(MirLowerCtx* ctx, Expr* expr) {
     IndexExpr* idx = &expr->as.index;
-    MirValueId base = mir_lower_expr(ctx, idx->array);
-    MirValueId start = mir_lower_expr(ctx, idx->index->as.binary.left);
-    MirValueId end = mir_lower_expr(ctx, idx->index->as.binary.right);
-    int32_t inclusive = (idx->index->as.binary.operator == TOKEN_RANGE_INCLUSIVE) ? 1 : 0;
-    MirValueId slen = MIR_VALUE_NONE;
+    MirSlice slice = { MIR_VALUE_NONE, MIR_VALUE_NONE, MIR_VALUE_NONE, NULL };
     MirType* ptr_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
     MirType* i64_ty = mir_type_i64(ctx->module);
+    int32_t inclusive = (idx->index->as.binary.operator == TOKEN_RANGE_INCLUSIVE) ? 1 : 0;
+    /* The bounds first: a call in them may replace the array being sliced. */
+    MirValueId start = mir_lower_expr(ctx, idx->index->as.binary.left);
+    MirValueId end = mir_lower_expr(ctx, idx->index->as.binary.right);
+    MirValueId parent_len = MIR_VALUE_NONE;
 
-    if (idx->array->data_type == TYPE_STATIC_ARRAY) {
-        MirValueId plen = static_array_length(ctx, idx->array);
-        if (plen == MIR_VALUE_NONE) {
-            mir_lower_error(ctx, "slice of a stack array with unknown length");
-            return base;
+    if (idx->array->data_type == TYPE_SLICE) {
+        slice = mir_lower_slice_value(ctx, idx->array);
+        parent_len = slice.length;
+    } else {
+        slice.data = mir_lower_expr(ctx, idx->array);
+        if (idx->array->data_type == TYPE_STATIC_ARRAY) {
+            parent_len = static_array_length(ctx, idx->array);
+        } else if (index_uses_length_slot(idx->array->data_type)) {
+            slice.object = slice.data;
+            slice.array = idx->array;
         }
-        slen = emit_slice_range_check_fn(ctx, "casprix_native_slice_subrange_check",
-                                         i64_ty, plen, start, end, inclusive);
-    } else if (idx->array->data_type == TYPE_SLICE &&
-               idx->array->type == EXPR_VARIABLE &&
-               idx->array->as.variable.name) {
-        MirValueId plen_slot = mir_lower_var_get_slice_len(ctx, idx->array->as.variable.name);
-        if (plen_slot != MIR_VALUE_NONE) {
-            MirValueId plen = mir_build_load(&ctx->builder, plen_slot, i64_ty);
-            slen = emit_slice_range_check_fn(ctx, "casprix_native_slice_subrange_check",
-                                             i64_ty, plen, start, end, inclusive);
-        }
-    } else if (index_uses_length_slot(idx->array->data_type)) {
-        slen = emit_slice_range_check_fn(ctx, "casprix_native_slice_range_check",
-                                         ptr_ty, base, start, end, inclusive);
-        MirType* data_ptr_ty = heap_array_data_ptr_type(ctx, idx->array, TYPE_INT);
-        base = mir_build_get_field_ptr_typed(&ctx->builder, base, 2, data_ptr_ty);
     }
-    if (out_len) *out_len = slen;
-    return mir_build_get_elem_ptr(&ctx->builder, base, start);
+
+    if (slice.object != MIR_VALUE_NONE && parent_len == MIR_VALUE_NONE) {
+        slice.length = emit_slice_range_check_fn(ctx, "casprix_native_slice_range_check",
+                                                 ptr_ty, slice.object, start, end, inclusive);
+        slice.data = mir_build_get_field_ptr_typed(&ctx->builder, slice.object, 2,
+            heap_array_data_ptr_type(ctx, idx->array, TYPE_INT));
+    } else if (parent_len != MIR_VALUE_NONE) {
+        slice.length = emit_slice_range_check_fn(ctx, "casprix_native_slice_subrange_check",
+                                                 i64_ty, parent_len, start, end, inclusive);
+    } else {
+        mir_lower_error(ctx, "slice of a sequence with unknown length");
+    }
+    slice.data = mir_build_get_elem_ptr(&ctx->builder, slice.data, start);
+    return slice;
 }
 
 static MirValueId lower_index(MirLowerCtx* ctx, Expr* expr) {
     IndexExpr* idx = &expr->as.index;
     if (mir_lower_expr_is_slice_range(expr)) {
-        /* MIR represents slices as a pointer to their first element. The
-         * source array owns the backing storage for the expression lifetime. */
-        return mir_lower_slice_expr(ctx, expr, NULL);
+        /* Without its length a slice is only a pointer to its first element. */
+        return mir_lower_slice_expr(ctx, expr).data;
     }
     /* The index first: a call in it may replace the array being read. */
     MirValueId index = mir_lower_expr(ctx, idx->index);
-    MirValueId array_obj = mir_lower_expr(ctx, idx->array);
-    MirValueId base = array_obj;
-    MirType* elem_type = mir_lower_type(ctx, expr->data_type);
-    if (idx->array->data_type == TYPE_SLICE &&
-        idx->array->type == EXPR_VARIABLE &&
-        idx->array->as.variable.name) {
-        MirValueId slen_slot = mir_lower_var_get_slice_len(ctx, idx->array->as.variable.name);
-        if (slen_slot != MIR_VALUE_NONE) {
-            MirValueId slen = mir_build_load(&ctx->builder, slen_slot, mir_type_i64(ctx->module));
-            emit_slice_bounds_check(ctx, index, slen);
-        }
-    } else if (index_uses_length_slot(idx->array->data_type)) {
-        emit_array_bounds_check(ctx, base, index);
-        MirType* data_ptr_ty = heap_array_data_ptr_type(ctx, idx->array, expr->data_type);
-        base = mir_build_get_field_ptr_typed(&ctx->builder, base, 2, data_ptr_ty);
-    }
-    MirValueId elem_ptr = mir_build_get_elem_ptr(&ctx->builder, base, index);
-    MirValueId elem = mir_build_load(&ctx->builder, elem_ptr, elem_type);
-    if (mir_lower_expr_transfers_fresh_arc(ctx, idx->array)) {
+    MirElement place = lower_element_place(ctx, idx->array, index, expr->data_type);
+    MirValueId elem = mir_build_load(&ctx->builder, place.ptr,
+                                     mir_lower_type(ctx, expr->data_type));
+    if (place.array && mir_lower_expr_transfers_fresh_arc(ctx, place.array)) {
         /* The array is a temporary. Keep a managed element alive past it. */
         if (mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name))
             mir_build_arc_retain(&ctx->builder, elem);
-        mir_lower_release_if_fresh(ctx, idx->array, array_obj);
+        mir_lower_release_if_fresh(ctx, place.array, place.object);
     }
     return elem;
 }
@@ -1335,6 +1385,68 @@ static void lower_static_array_store(MirLowerCtx* ctx, MirValueId slot,
     mir_lower_error(ctx, "unsupported stack array initializer");
 }
 
+/* True if the array a slice points into belongs to a local array variable.
+ * Semantic analysis then keeps the variable unchanged while the slice lives. */
+static bool local_variable_owns(MirLowerCtx* ctx, const Expr* array) {
+    return array->type == EXPR_VARIABLE && array->data_type != TYPE_SLICE &&
+           !array->as.variable.is_move &&
+           mir_lower_var_get(ctx, array->as.variable.name, NULL) != MIR_VALUE_NONE;
+}
+
+/* Bind a slice variable. Unless a local variable is known to keep the array
+ * alive (a temporary or a field does not), the slice variable owns it too. */
+static void lower_slice_declaration(MirLowerCtx* ctx, DeclarationStmt* decl,
+                                    MirValueId data_slot) {
+    MirType* ptr_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
+    MirValueId len_slot = mir_build_alloca(&ctx->builder, mir_type_i64(ctx->module));
+    MirSlice slice = { MIR_VALUE_NONE, MIR_VALUE_NONE, MIR_VALUE_NONE, NULL };
+    MirValueId owner_slot;
+    if (decl->initializer) {
+        slice = mir_lower_slice_value(ctx, decl->initializer);
+        mir_build_store(&ctx->builder, data_slot, slice.data);
+        if (slice.length != MIR_VALUE_NONE)
+            mir_build_store(&ctx->builder, len_slot, slice.length);
+    }
+    mir_lower_var_set_slice_len(ctx, data_slot, len_slot);
+    if (!decl->is_mutable && decl->initializer &&
+        (slice.object == MIR_VALUE_NONE || local_variable_owns(ctx, slice.array)))
+        return;
+
+    owner_slot = mir_build_alloca(&ctx->builder, ptr_ty);
+    if (slice.object == MIR_VALUE_NONE)
+        slice.object = mir_build_const_null(&ctx->builder, ptr_ty);
+    else if (!mir_lower_expr_transfers_fresh_arc(ctx, slice.array))
+        mir_build_arc_retain(&ctx->builder, slice.object);
+    mir_build_store(&ctx->builder, owner_slot, slice.object);
+    mir_lower_own_slot(ctx, owner_slot);
+    for (int i = ctx->var_map_count - 1; i >= 0; i--) {
+        if (ctx->var_map[i].alloca_id == data_slot) {
+            ctx->var_map[i].slice_owner_id = owner_slot;
+            break;
+        }
+    }
+}
+
+static void lower_slice_assignment(MirLowerCtx* ctx, const char* name, MirValueId data_slot,
+                                   Expr* value) {
+    MirSlice slice = mir_lower_slice_value(ctx, value);
+    MirValueId len_slot = mir_lower_var_get_slice_len(ctx, name);
+    MirValueId owner_slot = slice_owner_slot(ctx, name);
+    mir_build_store(&ctx->builder, data_slot, slice.data);
+    if (slice.length != MIR_VALUE_NONE && len_slot != MIR_VALUE_NONE)
+        mir_build_store(&ctx->builder, len_slot, slice.length);
+    if (owner_slot != MIR_VALUE_NONE) {
+        bool owned = slice.array && mir_lower_expr_transfers_fresh_arc(ctx, slice.array);
+        if (slice.object == MIR_VALUE_NONE)
+            slice.object = mir_build_const_null(&ctx->builder,
+                mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+        mir_lower_store_arc_owned(ctx, owner_slot, slice.object, owned);
+    } else if (slice.object != MIR_VALUE_NONE && !local_variable_owns(ctx, slice.array)) {
+        mir_lower_error(ctx, "slice parameter '%s' cannot keep this array alive; "
+                        "use a new variable", name);
+    }
+}
+
 static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
     DeclarationStmt* decl = &stmt->as.declaration;
     Symbol* symbol = NULL;
@@ -1356,6 +1468,10 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
 
     if (ctx->lowering_toplevel && ctx->arc_scope_depth == 0) {
         MirValueId global_ptr = lower_global_addr(ctx, decl->name, var_type, decl->is_const);
+        if (decl->type == TYPE_SLICE) {
+            mir_lower_error(ctx, "module-level slice variable '%s' is not supported", decl->name);
+            return;
+        }
         if (decl->initializer) {
             MirValueId init_val = mir_lower_expr(ctx, decl->initializer);
             if (mir_lower_type_is_arc_class(ctx, decl->type, decl->class_name)) {
@@ -1383,10 +1499,9 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
         return;
     }
 
-    MirValueId slice_len_slot = MIR_VALUE_NONE;
     if (decl->type == TYPE_SLICE) {
-        slice_len_slot = mir_build_alloca(&ctx->builder, mir_type_i64(ctx->module));
-        mir_lower_var_set_slice_len(ctx, alloca_id, slice_len_slot);
+        lower_slice_declaration(ctx, decl, alloca_id);
+        return;
     }
 
     {
@@ -1396,10 +1511,7 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
         }
 
         if (decl->initializer) {
-            MirValueId slen_val = MIR_VALUE_NONE;
-            MirValueId init_val = (decl->type == TYPE_SLICE && mir_lower_expr_is_slice_range(decl->initializer))
-                ? mir_lower_slice_expr(ctx, decl->initializer, &slen_val)
-                : mir_lower_expr(ctx, decl->initializer);
+            MirValueId init_val = mir_lower_expr(ctx, decl->initializer);
             if (arc) {
                 bool fresh = mir_lower_expr_transfers_fresh_arc(ctx, decl->initializer);
                 if (!fresh) mir_build_arc_retain(&ctx->builder, init_val);
@@ -1408,21 +1520,6 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
                 mir_build_store(&ctx->builder, alloca_id,
                                 coerce_int_width(ctx, init_val, var_type));
             }
-            if (slice_len_slot != MIR_VALUE_NONE) {
-                if (slen_val == MIR_VALUE_NONE &&
-                    decl->initializer->type == EXPR_VARIABLE &&
-                    decl->initializer->as.variable.name) {
-                    MirValueId src_len = mir_lower_var_get_slice_len(ctx,
-                                                               decl->initializer->as.variable.name);
-                    if (src_len != MIR_VALUE_NONE) {
-                        slen_val = mir_build_load(&ctx->builder, src_len,
-                                                  mir_type_i64(ctx->module));
-                    }
-                }
-                if (slen_val != MIR_VALUE_NONE) {
-                    mir_build_store(&ctx->builder, slice_len_slot, slen_val);
-                }
-            }
         } else if (arc) {
             /* Conditional init: start as null so path-agnostic releases are safe. */
             MirValueId cleared = mir_build_const_null(&ctx->builder,
@@ -1430,6 +1527,21 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
             mir_build_store(&ctx->builder, alloca_id, cleared);
         }
     }
+}
+
+/* Lower the value of a field or element store. It is evaluated before the
+ * place it goes to; when evaluating that place may run code, a borrowed value
+ * is retained first, because that code could release it. */
+static MirValueId lower_stored_value(MirLowerCtx* ctx, Expr* value_expr, bool place_may_call,
+                                     bool* owned) {
+    MirValueId value = mir_lower_expr(ctx, value_expr);
+    *owned = mir_lower_expr_transfers_fresh_arc(ctx, value_expr);
+    if (!*owned && place_may_call &&
+        mir_lower_type_is_arc_class(ctx, value_expr->data_type, value_expr->class_name)) {
+        mir_build_arc_retain(&ctx->builder, value);
+        *owned = true;
+    }
+    return value;
 }
 
 static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
@@ -1442,11 +1554,12 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
             lower_static_array_store(ctx, alloca_id, var_type, assign->value);
             return;
         }
-        MirValueId slen_slot = mir_lower_var_get_slice_len(ctx, assign->target->as.variable.name);
-        MirValueId slen_val = MIR_VALUE_NONE;
-        MirValueId value = (slen_slot != MIR_VALUE_NONE && mir_lower_expr_is_slice_range(assign->value))
-            ? mir_lower_slice_expr(ctx, assign->value, &slen_val)
-            : mir_lower_expr(ctx, assign->value);
+        if (alloca_id != MIR_VALUE_NONE && assign->target->data_type == TYPE_SLICE) {
+            lower_slice_assignment(ctx, assign->target->as.variable.name, alloca_id,
+                                   assign->value);
+            return;
+        }
+        MirValueId value = mir_lower_expr(ctx, assign->value);
         if (alloca_id != MIR_VALUE_NONE) {
             if (mir_lower_slot_is_owned(ctx, alloca_id)) {
                 mir_lower_store_arc_owned(ctx, alloca_id, value,
@@ -1454,21 +1567,6 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
             } else {
                 mir_build_store(&ctx->builder, alloca_id,
                                 coerce_int_width(ctx, value, var_type));
-            }
-            if (slen_slot != MIR_VALUE_NONE) {
-                if (slen_val == MIR_VALUE_NONE &&
-                    assign->value && assign->value->type == EXPR_VARIABLE &&
-                    assign->value->as.variable.name) {
-                    MirValueId src_len = mir_lower_var_get_slice_len(ctx,
-                                                               assign->value->as.variable.name);
-                    if (src_len != MIR_VALUE_NONE) {
-                        slen_val = mir_build_load(&ctx->builder, src_len,
-                                                  mir_type_i64(ctx->module));
-                    }
-                }
-                if (slen_val != MIR_VALUE_NONE) {
-                    mir_build_store(&ctx->builder, slen_slot, slen_val);
-                }
             }
             DataType rhs_elem_dt = TYPE_VOID;
             if (assign->value &&
@@ -1499,47 +1597,36 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
          * a managed class; otherwise this is a plain store. */
         /* The value first: nothing may run between locating the field and
          * writing it. */
-        MirValueId value = mir_lower_expr(ctx, assign->value);
         Expr* owner = assign->target->as.member.object;
+        bool value_owned;
+        MirValueId value = lower_stored_value(ctx, assign->value,
+                                              mir_lower_expr_may_call(owner), &value_owned);
         MirValueId object = mir_lower_expr(ctx, owner);
         MirValueId field_ptr = lower_field_ptr(ctx, owner, object,
                                                assign->target->as.member.member_name);
         DataType field_dt = assign->target->data_type;
         const char* field_class = assign->target->class_name;
         if (mir_lower_type_is_arc_class(ctx, field_dt, field_class)) {
-            mir_lower_store_arc_owned(ctx, field_ptr, value,
-                                      mir_lower_expr_transfers_fresh_arc(ctx, assign->value));
+            mir_lower_store_arc_owned(ctx, field_ptr, value, value_owned);
         } else {
             mir_build_store(&ctx->builder, field_ptr,
                             coerce_int_width(ctx, value, mir_lower_type(ctx, field_dt)));
         }
+        /* An owner that is a temporary dies with the statement. */
+        mir_lower_release_if_fresh(ctx, owner, object);
     } else if (assign->target->type == EXPR_INDEX) {
         /* Array element assignment: arr[i] = value */
         Expr* arr_expr = assign->target->as.index.array;
-        MirValueId value = mir_lower_expr(ctx, assign->value);
+        bool value_owned;
+        MirValueId value = lower_stored_value(ctx, assign->value,
+                                              mir_lower_expr_may_call(assign->target), &value_owned);
         MirValueId idx = mir_lower_expr(ctx, assign->target->as.index.index);
-        MirValueId base = mir_lower_expr(ctx, arr_expr);
         DataType elem_dt = assign->target->data_type;
         const char* elem_class = assign->target->class_name;
-        if (assign->target->as.index.array->data_type == TYPE_SLICE &&
-            assign->target->as.index.array->type == EXPR_VARIABLE &&
-            assign->target->as.index.array->as.variable.name) {
-            MirValueId slen_slot = mir_lower_var_get_slice_len(ctx,
-                assign->target->as.index.array->as.variable.name);
-            if (slen_slot != MIR_VALUE_NONE) {
-                MirValueId slen = mir_build_load(&ctx->builder, slen_slot,
-                                                 mir_type_i64(ctx->module));
-                emit_slice_bounds_check(ctx, idx, slen);
-            }
-        } else if (index_uses_length_slot(arr_expr->data_type)) {
-            emit_array_bounds_check(ctx, base, idx);
-            MirType* data_ptr_ty = heap_array_data_ptr_type(ctx, arr_expr, elem_dt);
-            base = mir_build_get_field_ptr_typed(&ctx->builder, base, 2, data_ptr_ty);
-        }
-        MirValueId elem_ptr = mir_build_get_elem_ptr(&ctx->builder, base, idx);
+        MirElement place = lower_element_place(ctx, arr_expr, idx, elem_dt);
+        MirValueId elem_ptr = place.ptr;
         if (mir_lower_type_is_arc_class(ctx, elem_dt, elem_class)) {
-            mir_lower_store_arc_owned(ctx, elem_ptr, value,
-                                      mir_lower_expr_transfers_fresh_arc(ctx, assign->value));
+            mir_lower_store_arc_owned(ctx, elem_ptr, value, value_owned);
         } else {
             DataType resolved_dt = elem_dt;
             if (index_uses_length_slot(arr_expr->data_type) &&
@@ -1551,6 +1638,10 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
             }
             mir_build_store(&ctx->builder, elem_ptr, value);
         }
+        /* An array that is a temporary dies with the statement. */
+        mir_lower_release_if_fresh(ctx, place.array, place.object);
+    } else {
+        mir_lower_error(ctx, "assignment to this expression is not supported by the MIR backends");
     }
 }
 
@@ -1678,32 +1769,33 @@ typedef struct {
     MirValueId length;
 } IterSource;
 
+/* Own the array for the whole loop: the body may reassign or drop the binding
+ * it came from. */
+static void own_iterated_array(MirLowerCtx* ctx, Expr* expr, MirValueId array) {
+    MirValueId home = mir_build_alloca(&ctx->builder,
+        mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+    if (!mir_lower_expr_transfers_fresh_arc(ctx, expr))
+        mir_build_arc_retain(&ctx->builder, array);
+    mir_build_store(&ctx->builder, home, array);
+    mir_lower_own_slot(ctx, home);
+}
+
 static IterSource lower_iter_source(MirLowerCtx* ctx, Expr* iterable, DataType elem_dt) {
     MirType* i64_ty = mir_type_i64(ctx->module);
     IterSource src = { MIR_VALUE_NONE, MIR_VALUE_NONE };
 
     if (iterable->data_type == TYPE_SLICE) {
-        if (mir_lower_expr_is_slice_range(iterable)) {
-            src.data = mir_lower_slice_expr(ctx, iterable, &src.length);
-        } else if (iterable->type == EXPR_VARIABLE) {
-            MirValueId slot = mir_lower_var_get_slice_len(ctx, iterable->as.variable.name);
-            src.data = mir_lower_expr(ctx, iterable);
-            if (slot != MIR_VALUE_NONE)
-                src.length = mir_build_load(&ctx->builder, slot, i64_ty);
-        }
+        MirSlice slice = mir_lower_slice_value(ctx, iterable);
+        src.data = slice.data;
+        src.length = slice.length;
+        if (slice.object != MIR_VALUE_NONE)
+            own_iterated_array(ctx, slice.array, slice.object);
     } else if (iterable->data_type == TYPE_STATIC_ARRAY) {
         src.length = static_array_length(ctx, iterable);
         src.data = mir_lower_expr(ctx, iterable);
     } else {
-        /* Own the array for the whole loop: the body may reassign or drop the
-         * binding it came from. */
-        MirType* obj_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
         MirValueId array = mir_lower_expr(ctx, iterable);
-        MirValueId home = mir_build_alloca(&ctx->builder, obj_ty);
-        if (!mir_lower_expr_transfers_fresh_arc(ctx, iterable))
-            mir_build_arc_retain(&ctx->builder, array);
-        mir_build_store(&ctx->builder, home, array);
-        mir_lower_own_slot(ctx, home);
+        own_iterated_array(ctx, iterable, array);
         src.length = mir_build_load(&ctx->builder,
             mir_build_get_field_ptr_typed(&ctx->builder, array, 1,
                                           mir_type_ptr(ctx->module, i64_ty)), i64_ty);

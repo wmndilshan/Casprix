@@ -97,7 +97,8 @@ bool mir_lower_expr_transfers_fresh_arc(MirLowerCtx* ctx, Expr* expr) {
              * array itself is released (see lower_index). */
             return !mir_lower_expr_is_slice_range(expr) &&
                    mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name) &&
-                   mir_lower_expr_transfers_fresh_arc(ctx, expr->as.index.array);
+                   mir_lower_expr_transfers_fresh_arc(ctx,
+                       mir_lower_slice_base(expr->as.index.array));
         default:
             return false;
     }

@@ -2076,6 +2076,11 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                 // Generate code for element i -> result in rax
                 generate_asm_expr(gen, array_literal->elements[i], "rax", symbols);
 
+                if (legacy_is_managed(symbols, array_literal->elements[i]->data_type,
+                                      array_literal->elements[i]->class_name) &&
+                    !legacy_expr_is_fresh_arc(array_literal->elements[i]))
+                    emit_legacy_retain_rax(gen);
+
                 // Load data pointer from stack (top of stack)
                 emit_asm(gen, "    mov rbx, [rsp]  ; load data pointer\n");
                 // Store element value
@@ -2209,6 +2214,11 @@ static void generate_asm_assignment(AssemblyGenerator* gen, Stmt* stmt, SymbolTa
         // Member access assignment: obj.field = value
         MemberAccessExpr* member = &assign->target->as.member;
 
+        /* Own the value before evaluating the object, which may release it. */
+        if (legacy_is_managed(symbols, assign->target->data_type, assign->target->class_name) &&
+            !legacy_expr_is_fresh_arc(assign->value))
+            emit_legacy_retain_rax(gen);
+
         // Save the value we're assigning (in rax) to a temporary location
         emit_asm(gen, "    push rax  ; Save value to assign\n");
 
@@ -2229,9 +2239,7 @@ static void generate_asm_assignment(AssemblyGenerator* gen, Stmt* stmt, SymbolTa
         if (class_sym) {
             FieldSymbol* field = find_field(class_sym, member->member_name);
             if (field) {
-                if (legacy_type_is_managed(field->type)) {
-                    if (!legacy_expr_is_fresh_arc(assign->value))
-                        emit_legacy_retain_rax(gen);
+                if (legacy_is_managed(symbols, field->type, field->class_name)) {
                     emit_asm(gen, "    mov r10, [rbx + %d]  ; Previous managed field\n",
                              field->offset);
                     emit_asm(gen, "    mov [rbx + %d], rax  ; Assign to field %s\n",
@@ -2256,6 +2264,12 @@ static void generate_asm_assignment(AssemblyGenerator* gen, Stmt* stmt, SymbolTa
             reject_static_array(gen);
             return;
         }
+
+        /* Elements are strong references. The replaced one is not released:
+         * the backend does not track array contents (they leak, never dangle). */
+        if (legacy_is_managed(symbols, assign->target->data_type, assign->target->class_name) &&
+            !legacy_expr_is_fresh_arc(assign->value))
+            emit_legacy_retain_rax(gen);
 
         // Save the value to assign
         emit_asm(gen, "    push rax  ; Save value to assign\n");

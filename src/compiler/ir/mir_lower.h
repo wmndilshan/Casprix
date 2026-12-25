@@ -34,6 +34,8 @@ typedef struct {
         const char*  name;
         MirValueId   alloca_id;
         MirValueId   slice_len_id;     /* companion i64 length slot for TYPE_SLICE */
+        MirValueId   slice_owner_id;   /* slot owning the array a TYPE_SLICE points
+                                        * into; NONE if a local variable owns it */
         MirType*     type;
         bool         has_array_elem_dt;
         DataType     array_elem_dt;    /* element type for packed heap array / slice */
