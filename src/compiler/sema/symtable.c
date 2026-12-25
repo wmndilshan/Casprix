@@ -4,6 +4,7 @@
 
 /* Defined in ownership_check.c — avoid header cycle with OwnershipInfo. */
 void ownership_info_free(void* ownership_data);
+void ownership_forget_loan_of_scope(void* ownership_data, int scope_depth);
 
 void init_symbol_table(SymbolTable* table) {
     table->count = 0;
@@ -189,6 +190,12 @@ void enter_scope(SymbolTable* table, int* scope_depth) {
 }
 
 void exit_scope(SymbolTable* table, int* scope_depth) {
+    /* An outer slice can point into an array of this scope. */
+    for (int i = 0; i < table->count; i++) {
+        if (table->symbols[i]->scope_depth != *scope_depth)
+            ownership_forget_loan_of_scope(table->symbols[i]->ownership_data, *scope_depth);
+    }
+
     // Remove all symbols from the exiting scope
     while (table->count > 0 && 
            table->symbols[table->count - 1]->scope_depth == *scope_depth) {

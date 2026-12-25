@@ -246,6 +246,17 @@ void* ownership_borrow_target_sym(OwnershipChecker* checker, const char* var_nam
     return info->borrow_of_sym;
 }
 
+void ownership_forget_loan_of_scope(void* ownership_data, int scope_depth) {
+    OwnershipInfo* info = (OwnershipInfo*)ownership_data;
+    if (!info || !info->borrow_of_sym) return;
+    if (((const Symbol*)info->borrow_of_sym)->scope_depth != scope_depth) return;
+    /* The name goes too: outside, it may mean another variable. */
+    free(info->borrow_of);
+    info->borrow_of = NULL;
+    info->borrow_of_sym = NULL;
+    info->borrow_of_mut = false;
+}
+
 void ownership_info_free(void* ownership_data) {
     if (!ownership_data) return;
     OwnershipInfo* info = (OwnershipInfo*)ownership_data;

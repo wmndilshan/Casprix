@@ -268,4 +268,23 @@ managed_case(slice_outlives_block
  return s[0] }"
 1 LEGACY)
 
+# After the block, `a` is the outer array again: the slice does not borrow it.
+managed_case(slice_of_shadowing_array
+"func main() -> int { mut a: Array<int> = [9]
+ mut s: [int] = a[0..1]
+ if (a[0] == 9) { let a: Array<int> = [1,2,3]
+ s = a[1..3] }
+ a = [5]
+ return s[1] * 10 + a[0] }"
+35)
+
+managed_reject(return_slice_of_inner_array
+"func f() -> [int] { let o: Array<int> = [9]
+ mut s: [int] = o[0..1]
+ if (o[0] == 9) { let a: Array<int> = [1,2,3]
+ s = a[0..2] }
+ return s }
+func main() -> int { return 0 }"
+"Cannot return")
+
 message("slice lifetime safety regression passed")
