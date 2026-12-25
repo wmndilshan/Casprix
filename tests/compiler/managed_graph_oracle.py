@@ -437,6 +437,15 @@ def run_fuzz(runtime: str, seed: int, trials: int) -> int:
         if not compare_replay(expected, "\n".join(bad)):
             failures.append("comparison did not detect an injected early free")
 
+    # Again without weak references, which would hide use after free.
+    unobserved = subprocess.run([runtime, "replay_unobserved"], input="\n".join(script) + "\n",
+                                capture_output=True, text=True)
+    counts = [[[len(ids)] for ids in checkpoints] for checkpoints in expected]
+    failures.extend(f"unobserved {f}" for f in compare_replay(counts, unobserved.stdout))
+    if unobserved.returncode != 0:
+        failures.insert(0, f"unobserved replay exited with {unobserved.returncode}: "
+                           f"{unobserved.stderr[-2000:]}")
+
     collections = sum(len(c) for c in expected)
     if failures:
         print(f"seed={seed}: {len(failures)} failure(s)", file=sys.stderr)

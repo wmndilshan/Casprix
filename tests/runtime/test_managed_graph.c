@@ -272,6 +272,10 @@ static int run_multi_component_cycle(void) {
  *   e SRC SLOT DST    store DST (or -1 for null) into a managed slot
  *   c                 collect, then print the ids that are still alive
  *   t                 end of trial: print what is left and start afresh
+ *
+ * Knowing which ids are alive takes weak references, and those keep the memory
+ * of dead objects readable. `replay_unobserved` holds none, as compiled code
+ * does, and prints only how many objects are alive.
  */
 
 enum { REPLAY_MAX_OBJECTS = 256, REPLAY_MAX_SLOTS = 16 };
@@ -309,7 +313,7 @@ static int replay_content_ok(const ReplayObject* o) {
     return 1;
 }
 
-static int run_replay(void) {
+static int run_replay(int observed) {
     static ReplayObject objects[REPLAY_MAX_OBJECTS];
     int count = 0;
     int trial = 0;
@@ -331,7 +335,7 @@ static int run_replay(void) {
             o->slots = slots;
             o->object = replay_alloc(kind[0], slots);
             if (!o->object) return 2;
-            o->weak = arc_weak_create(o->object);
+            if (observed) o->weak = arc_weak_create(o->object);
         } else if (op[0] == '+' || op[0] == '-') {
             if (scanf("%d", &id) != 1 || id < 0 || id >= count) return 2;
             if (op[0] == '+') casprix_native_arc_retain(objects[id].object);
@@ -345,7 +349,8 @@ static int run_replay(void) {
         } else if (op[0] == 'c') {
             casprix_native_collect_cycles();
             printf("c %d", trial);
-            for (int i = 0; i < count; i++) {
+            if (!observed) printf(" %d", casprix_native_live_objects() - baseline);
+            for (int i = 0; observed && i < count; i++) {
                 if (!arc_weak_is_alive(objects[i].weak)) continue;
                 printf(" %d", i);
                 if (!replay_content_ok(&objects[i])) printf("!corrupt");
@@ -354,7 +359,7 @@ static int run_replay(void) {
         } else if (op[0] == 't') {
             casprix_native_collect_cycles();
             printf("t %d %d\n", trial++, casprix_native_live_objects() - baseline);
-            for (int i = 0; i < count; i++) arc_weak_release(&objects[i].weak);
+            for (int i = 0; observed && i < count; i++) arc_weak_release(&objects[i].weak);
             count = 0;
         } else {
             return 2;
@@ -402,6 +407,37 @@ static int run_suspect_overflow(void) {
         return 1;
     }
     return 0;
+}
+
+/* A suspect may die by an ordinary release while it waits in the buffer. The
+ * buffer must not touch its memory after that (checked by AddressSanitizer),
+ * nor mistake a new object at the same address for it. */
+static int run_suspect_dies_buffered(void) {
+    int offsets[1] = { 8 };
+    CycleGCConfig config = { 1000, 64, true };
+    CycleCollector* cc = cycle_gc_create_with_config(config);
+    int baseline = casprix_native_live_objects();
+    void* reused[8];
+    int left;
+    if (!cc) return 1;
+    for (int i = 0; i < 8; i++) {
+        void* obj = casprix_native_obj_alloc(16, 1, offsets, "Node");
+        cycle_gc_add_suspect(cc, obj);
+        (void)arc_release_survived(obj);
+    }
+    for (int i = 0; i < 8; i++) {
+        reused[i] = casprix_native_obj_alloc(16, 1, offsets, "Node");
+        for (int k = 0; k < cc->suspect_count; k++)
+            if (cc->suspects[k] == reused[i]) {
+                fprintf(stderr, "suspect_dies_buffered: freed memory is still buffered\n");
+                return 1;
+            }
+    }
+    cycle_gc_collect(cc);
+    left = casprix_native_live_objects() - baseline;
+    for (int i = 0; i < 8; i++) casprix_native_arc_release(reused[i]);
+    cycle_gc_destroy(cc);
+    return left == 8 && casprix_native_live_objects() == baseline ? 0 : 1;
 }
 
 /* A suspect that looks like garbage until a later suspect turns out to be its
@@ -476,9 +512,12 @@ int main(int argc, char** argv) {
     const char* scenario = argc > 1 ? argv[1] : "all";
     int rc = 0;
     casprix_native_reset_counts();
-    if (strcmp(scenario, "replay") == 0) return run_replay();
+    if (strcmp(scenario, "replay") == 0) return run_replay(1);
+    if (strcmp(scenario, "replay_unobserved") == 0) return run_replay(0);
     if (strcmp(scenario, "suspect_overflow") == 0 || strcmp(scenario, "all") == 0)
         rc |= run_suspect_overflow();
+    if (strcmp(scenario, "suspect_dies_buffered") == 0 || strcmp(scenario, "all") == 0)
+        rc |= run_suspect_dies_buffered();
     if (strcmp(scenario, "rescued_suspect") == 0 || strcmp(scenario, "all") == 0)
         rc |= run_rescued_suspect();
     if (strcmp(scenario, "backoff") == 0 || strcmp(scenario, "all") == 0)

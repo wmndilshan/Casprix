@@ -227,8 +227,20 @@ CycleCollector* cycle_gc_create_with_config(CycleGCConfig config) {
     return cc;
 }
 
+/* Drop entry i. The buffer owns a weak reference to every suspect, because an
+ * object may die by an ordinary release while it waits here; its header must
+ * stay readable until the entry is gone. */
+static void forget_suspect(CycleCollector* cc, int i) {
+    ArcWeak held = { arc_get_header(cc->suspects[i]) };
+    cc->suspects[i] = NULL;
+    if (!held.header) return;
+    held.header->flags &= ~ARC_FLAG_BUFFERED;
+    arc_weak_release(&held);
+}
+
 void cycle_gc_destroy(CycleCollector* cc) {
     if (!cc) return;
+    for (int i = 0; i < cc->suspect_count; i++) forget_suspect(cc, i);
     free(cc->suspects);
     free(cc);
 }
@@ -257,6 +269,7 @@ void cycle_gc_add_suspect(CycleCollector* cc, void* obj) {
 
     header->color = ARC_COLOR_PURPLE;
     header->flags |= ARC_FLAG_BUFFERED;
+    (void)arc_weak_create(obj); /* released by forget_suspect */
     cc->suspects[cc->suspect_count++] = obj;
     cc->stats.suspects_buffered++;
 
@@ -274,16 +287,15 @@ int cycle_gc_collect_if_needed(CycleCollector* cc) {
     return cycle_gc_collect(cc);
 }
 
-int cycle_gc_collect(CycleCollector* cc) {
-    if (!cc || cc->collecting) return 0;
-    cc->collecting = true;
-    cc->stats.collections_run++;
-    g_active_stats = &cc->stats;
-
+/* One trial-deletion pass over the suspects buffered so far. Finalizing garbage
+ * runs destructors, whose releases can buffer new suspects behind them; those
+ * stay for the next pass. */
+static int collect_pass(CycleCollector* cc) {
+    const int count = cc->suspect_count;
     int total_collected = 0;
 
     // Phase 1: Mark roots (trial deletion)
-    for (int i = 0; i < cc->suspect_count; i++) {
+    for (int i = 0; i < count; i++) {
         void* obj = cc->suspects[i];
         ArcHeader* header;
         if (!obj) continue;
@@ -311,13 +323,12 @@ int cycle_gc_collect(CycleCollector* cc) {
                 }
             }
         } else {
-            header->flags &= ~ARC_FLAG_BUFFERED;
-            cc->suspects[i] = NULL;
+            forget_suspect(cc, i);
         }
     }
 
     // Phase 2: Scan - check which objects survived trial deletion
-    for (int i = 0; i < cc->suspect_count; i++) {
+    for (int i = 0; i < count; i++) {
         void* obj = cc->suspects[i];
         ArcHeader* header;
         if (!obj) continue;
@@ -325,19 +336,16 @@ int cycle_gc_collect(CycleCollector* cc) {
         if (!header) continue;
 
         cycle_scan_live_iter(obj);
-        if (header->color == ARC_COLOR_BLACK) {
-            header->flags &= ~ARC_FLAG_BUFFERED;
-            cc->suspects[i] = NULL;
-        }
+        if (header->color == ARC_COLOR_BLACK) forget_suspect(cc, i);
     }
 
     // Restore trial decrements from garbage parents to surviving children
-    for (int i = 0; i < cc->suspect_count; i++) {
+    for (int i = 0; i < count; i++) {
         void* obj = cc->suspects[i];
         if (!obj) continue;
         cycle_restore_white_graph_iter(obj);
     }
-    for (int i = 0; i < cc->suspect_count; i++) {
+    for (int i = 0; i < count; i++) {
         void* obj = cc->suspects[i];
         if (!obj) continue;
         cycle_reset_white_graph_iter(obj);
@@ -345,15 +353,14 @@ int cycle_gc_collect(CycleCollector* cc) {
 
     // Phase 3: Collect white (garbage) objects without reading freed suspects.
     //   3a: Gather every unique white object into g_to_free (no frees yet)
-    //       and clear cc->suspects before any object is finalized.
+    //       and drop the suspects that turned out to be alive.
     //   3b: Restore ARC_COLOR_WHITE across g_to_free and run cycle_clear so
     //       white-to-white edges are nulled and surviving children are released.
     //   3c: Mark ARC_COLOR_BLACK and call arc_cycle_collect on each white node.
     g_to_free.count = 0;
-    for (int i = 0; i < cc->suspect_count; i++) {
+    for (int i = 0; i < count; i++) {
         void* obj = cc->suspects[i];
         ArcHeader* header;
-        cc->suspects[i] = NULL;
         if (!obj) continue;
         header = arc_get_header(obj);
         if (!header || arc_is_deallocating(obj)) continue;
@@ -365,9 +372,9 @@ int cycle_gc_collect(CycleCollector* cc) {
             cycle_gather_white_iter(obj);
         } else if (header->color == ARC_COLOR_BLACK) {
             /* White after its own scan, then rescued by a later suspect that
-             * is alive. It leaves the buffer, so it must say so; otherwise it
-             * could never become a suspect again. */
-            header->flags &= ~ARC_FLAG_BUFFERED;
+             * is alive. Forget it now: a release below may have to buffer it
+             * again. */
+            forget_suspect(cc, i);
         }
     }
     for (size_t i = 0; i < g_to_free.count; i++) {
@@ -394,7 +401,25 @@ int cycle_gc_collect(CycleCollector* cc) {
     }
     g_to_free.count = 0;
 
-    cc->suspect_count = 0;
+    for (int i = 0; i < count; i++)
+        if (cc->suspects[i]) forget_suspect(cc, i);
+    cc->suspect_count -= count;
+    memmove(cc->suspects, cc->suspects + count, (size_t)cc->suspect_count * sizeof(void*));
+    return total_collected;
+}
+
+int cycle_gc_collect(CycleCollector* cc) {
+    int total_collected = 0;
+    if (!cc || cc->collecting) return 0;
+    cc->collecting = true;
+    cc->stats.collections_run++;
+    g_active_stats = &cc->stats;
+
+    /* New suspects only appear when a pass destroys something, so this ends. */
+    do {
+        total_collected += collect_pass(cc);
+    } while (cc->suspect_count > 0);
+
     if (total_collected > 0) {
         cc->fruitless_streak = 0;
         cc->effective_threshold = cc->config.collection_threshold > 0
