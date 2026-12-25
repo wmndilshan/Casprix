@@ -1149,79 +1149,6 @@ static void analyze_new_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     expr->class_name = strdup(class_sym->name);
 }
 
-static int static_array_track_len(const Symbol* symbol) {
-    if (!symbol || symbol->type != TYPE_STATIC_ARRAY) return 0;
-    if (symbol->array_len < 1 || symbol->array_len > STATIC_ARRAY_TRACK_MAX) return 0;
-    return symbol->array_len;
-}
-
-static int static_array_extra_bytes(const Symbol* symbol) {
-    int n = static_array_track_len(symbol);
-    if (n <= 64) return 0;
-    return (n - 64 + 7) / 8;
-}
-
-static uint64_t static_array_full_mask(int n) {
-    if (n <= 0) return 0;
-    if (n >= 64) return ~(uint64_t)0;
-    return ((uint64_t)1 << n) - (uint64_t)1;
-}
-
-static bool static_array_elem_set(const Symbol* symbol, int index) {
-    if (!symbol || index < 0 || index >= static_array_track_len(symbol)) return false;
-    if (index < 64)
-        return (symbol->elem_init & ((uint64_t)1 << index)) != 0;
-    if (!symbol->elem_extra) return false;
-    int bit = index - 64;
-    return (symbol->elem_extra[bit / 8] & (uint8_t)(1u << (bit % 8))) != 0;
-}
-
-static void static_array_mark_elem(Symbol* symbol, int index) {
-    if (!symbol || index < 0 || index >= static_array_track_len(symbol)) return;
-    if (index < 64) {
-        symbol->elem_init |= (uint64_t)1 << index;
-        return;
-    }
-    if (!symbol->elem_extra) return;
-    int bit = index - 64;
-    symbol->elem_extra[bit / 8] |= (uint8_t)(1u << (bit % 8));
-}
-
-static void static_array_fill_elems(Symbol* symbol) {
-    int n = static_array_track_len(symbol);
-    int bytes;
-    int rem;
-    if (n <= 0) return;
-    symbol->elem_init = static_array_full_mask(n);
-    bytes = static_array_extra_bytes(symbol);
-    if (bytes <= 0 || !symbol->elem_extra) return;
-    memset(symbol->elem_extra, 0xff, (size_t)bytes);
-    rem = (n - 64) % 8;
-    if (rem)
-        symbol->elem_extra[bytes - 1] = (uint8_t)((1u << rem) - 1u);
-}
-
-static bool static_array_elems_complete(const Symbol* symbol) {
-    int n = static_array_track_len(symbol);
-    if (n <= 0) return false;
-    if ((symbol->elem_init & static_array_full_mask(n)) != static_array_full_mask(n))
-        return false;
-    for (int index = 64; index < n; index++) {
-        if (!static_array_elem_set(symbol, index)) return false;
-    }
-    return true;
-}
-
-static bool literal_index(const Expr* index, int64_t* out) {
-    if (!index || index->type != EXPR_LITERAL || !out) return false;
-    if (index->as.literal.type == TYPE_F32 || index->as.literal.type == TYPE_F64 ||
-        index->as.literal.type == TYPE_BOOL || index->as.literal.type == TYPE_STRING ||
-        index->as.literal.type == TYPE_CHAR)
-        return false;
-    *out = index->as.literal.value.int_value;
-    return true;
-}
-
 static void analyze_index_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     IndexExpr* index_expr = &expr->as.index;
     bool saved_base = analyzer->in_index_base;
@@ -1296,11 +1223,11 @@ static void analyze_index_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             expr->data_type = array_sym->array_type_info->element_type->base;
         if (!analyzer->in_lvalue && array_sym &&
             array_sym->kind == SYMBOL_VARIABLE && !array_sym->is_initialized) {
-            int n = static_array_track_len(array_sym);
+            int n = sema_static_array_track_len(array_sym);
             int64_t k = 0;
             bool written = false;
-            if (n > 0 && literal_index(index_expr->index, &k) && k >= 0 && k < n)
-                written = static_array_elem_set(array_sym, (int)k);
+            if (n > 0 && sema_literal_index(index_expr->index, &k) && k >= 0 && k < n)
+                written = sema_static_array_elem_set(array_sym, (int)k);
             if (!written) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
@@ -2204,7 +2131,7 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 }
                 created->array_len = n;
                 if (decl->initializer && n > 0)
-                    static_array_fill_elems(created);
+                    sema_static_array_fill_elems(created);
             }
         }
     }
@@ -2440,12 +2367,12 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             } else if (symbol->type == TYPE_STATIC_ARRAY) {
                 /* One element store does not initialize the other elements.
                  * A dynamic index does not initialize any constant element. */
-                int n = static_array_track_len(symbol);
+                int n = sema_static_array_track_len(symbol);
                 int64_t k = 0;
-                if (n > 0 && literal_index(assign->target->as.index.index, &k) &&
+                if (n > 0 && sema_literal_index(assign->target->as.index.index, &k) &&
                     k >= 0 && k < n)
-                    static_array_mark_elem(symbol, (int)k);
-                if (static_array_elems_complete(symbol))
+                    sema_static_array_mark_elem(symbol, (int)k);
+                if (sema_static_array_elems_complete(symbol))
                     symbol->is_initialized = true;
             } else {
                 symbol->is_initialized = true;
@@ -2551,264 +2478,6 @@ static void analyze_print_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 }
 
-static void init_flags_capture(SymbolTable* table, InitFlagSnap* snap) {
-    snap->count = 0;
-    snap->syms = NULL;
-    snap->flags = NULL;
-    snap->bits = NULL;
-    snap->extra = NULL;
-    snap->extra_n = NULL;
-    if (!table || table->count <= 0) return;
-    snap->syms = (Symbol**)malloc((size_t)table->count * sizeof(Symbol*));
-    snap->flags = (bool*)malloc((size_t)table->count * sizeof(bool));
-    snap->bits = (uint64_t*)malloc((size_t)table->count * sizeof(uint64_t));
-    snap->extra = (uint8_t**)calloc((size_t)table->count, sizeof(uint8_t*));
-    snap->extra_n = (int*)calloc((size_t)table->count, sizeof(int));
-    if (!snap->syms || !snap->flags || !snap->bits || !snap->extra || !snap->extra_n) {
-        free(snap->syms);
-        free(snap->flags);
-        free(snap->bits);
-        free(snap->extra);
-        free(snap->extra_n);
-        snap->syms = NULL;
-        snap->flags = NULL;
-        snap->bits = NULL;
-        snap->extra = NULL;
-        snap->extra_n = NULL;
-        return;
-    }
-    snap->count = table->count;
-    for (int i = 0; i < table->count; i++) {
-        Symbol* sym = table->symbols[i];
-        int bytes = static_array_extra_bytes(sym);
-        snap->syms[i] = sym;
-        snap->flags[i] = sym->is_initialized;
-        snap->bits[i] = sym->elem_init;
-        snap->extra_n[i] = bytes;
-        if (bytes > 0 && sym->elem_extra) {
-            snap->extra[i] = (uint8_t*)malloc((size_t)bytes);
-            if (!snap->extra[i]) {
-                snap->extra_n[i] = 0;
-                continue;
-            }
-            memcpy(snap->extra[i], sym->elem_extra, (size_t)bytes);
-        }
-    }
-}
-
-static void init_extra_restore_one(Symbol* sym, const uint8_t* bytes, int n) {
-    int have = static_array_extra_bytes(sym);
-    if (!sym || !sym->elem_extra || have <= 0 || !bytes || n <= 0) return;
-    if (n > have) n = have;
-    memcpy(sym->elem_extra, bytes, (size_t)n);
-}
-
-static void init_flags_restore(const InitFlagSnap* snap) {
-    if (!snap) return;
-    for (int i = 0; i < snap->count; i++) {
-        if (!snap->syms[i]) continue;
-        snap->syms[i]->is_initialized = snap->flags[i];
-        snap->syms[i]->elem_init = snap->bits ? snap->bits[i] : 0;
-        if (snap->extra && snap->extra_n)
-            init_extra_restore_one(snap->syms[i], snap->extra[i], snap->extra_n[i]);
-    }
-}
-
-static bool init_flags_lookup(const InitFlagSnap* snap, Symbol* sym) {
-    if (!snap || !sym) return false;
-    for (int i = 0; i < snap->count; i++) {
-        if (snap->syms[i] == sym) return snap->flags[i];
-    }
-    return false;
-}
-
-static uint64_t init_bits_lookup(const InitFlagSnap* snap, Symbol* sym) {
-    if (!snap || !sym || !snap->bits) return 0;
-    for (int i = 0; i < snap->count; i++) {
-        if (snap->syms[i] == sym) return snap->bits[i];
-    }
-    return 0;
-}
-
-static void init_flags_merge(const InitFlagSnap* pre,
-                             const InitFlagSnap* then_s,
-                             const InitFlagSnap* else_s,
-                             bool has_else) {
-    /* Walk the pre-split symbol set; locals declared inside a branch are
-     * already out of scope when the join is reached. */
-    for (int i = 0; i < pre->count; i++) {
-        Symbol* sym = pre->syms[i];
-        if (!sym) continue;
-        if (pre->flags[i]) {
-            sym->is_initialized = true;
-            sym->elem_init = pre->bits ? pre->bits[i] : sym->elem_init;
-            if (pre->extra && pre->extra_n)
-                init_extra_restore_one(sym, pre->extra[i], pre->extra_n[i]);
-            continue;
-        }
-        bool t = init_flags_lookup(then_s, sym);
-        if (!has_else) {
-            /* A write on only one side of a conditional is not definite. */
-            sym->is_initialized = false;
-            sym->elem_init = pre->bits ? pre->bits[i] : 0;
-            if (pre->extra && pre->extra_n)
-                init_extra_restore_one(sym, pre->extra[i], pre->extra_n[i]);
-        } else {
-            bool e = init_flags_lookup(else_s, sym);
-            int bytes = static_array_extra_bytes(sym);
-            sym->elem_init = init_bits_lookup(then_s, sym) & init_bits_lookup(else_s, sym);
-            if (bytes > 0 && sym->elem_extra && then_s && else_s &&
-                then_s->extra && else_s->extra) {
-                const uint8_t* tb = NULL;
-                const uint8_t* eb = NULL;
-                for (int j = 0; j < then_s->count; j++) {
-                    if (then_s->syms[j] == sym) tb = then_s->extra[j];
-                }
-                for (int j = 0; j < else_s->count; j++) {
-                    if (else_s->syms[j] == sym) eb = else_s->extra[j];
-                }
-                if (tb && eb) {
-                    for (int b = 0; b < bytes; b++)
-                        sym->elem_extra[b] = (uint8_t)(tb[b] & eb[b]);
-                } else {
-                    memset(sym->elem_extra, 0, (size_t)bytes);
-                }
-            }
-            sym->is_initialized = static_array_track_len(sym) > 0
-                ? static_array_elems_complete(sym)
-                : (t && e);
-        }
-    }
-}
-
-static void init_flags_free(InitFlagSnap* snap) {
-    if (!snap) return;
-    if (snap->extra) {
-        for (int i = 0; i < snap->count; i++) free(snap->extra[i]);
-    }
-    free(snap->syms);
-    free(snap->flags);
-    free(snap->bits);
-    free(snap->extra);
-    free(snap->extra_n);
-    snap->syms = NULL;
-    snap->flags = NULL;
-    snap->bits = NULL;
-    snap->extra = NULL;
-    snap->extra_n = NULL;
-    snap->count = 0;
-}
-
-/* Conservative "does control flow definitely leave this statement without
- * falling through to the following statement?" — used so a branch that always
- * returns/throws/breaks/continues does not dilute a move-state merge at a join
- * point it cannot actually reach. Recurses through blocks (last stmt), if/else
- * (both sides), and match (all arms) so nested divergence is detected. */
-static bool branch_diverges(Stmt* s) {
-    if (!s) return false;
-    switch (s->type) {
-        case STMT_RETURN:
-        case STMT_THROW:
-        case STMT_BREAK:
-        case STMT_CONTINUE:
-            return true;
-        case STMT_BLOCK: {
-            BlockStmt* b = &s->as.block;
-            for (int i = 0; i < b->stmt_count; i++) {
-                if (b->statements[i] && branch_diverges(b->statements[i])) return true;
-            }
-            return false;
-        }
-        case STMT_IF: {
-            IfStmt* f = &s->as.if_stmt;
-            /* Diverges only if BOTH sides diverge (and there is an else). */
-            return f->else_branch &&
-                   branch_diverges(f->then_branch) &&
-                   branch_diverges(f->else_branch);
-        }
-        case STMT_MATCH: {
-            MatchStmt* m = &s->as.match_stmt;
-            if (m->arm_count == 0) return false;
-            for (int i = 0; i < m->arm_count; i++) {
-                if (!branch_diverges(m->arms[i].body)) return false;
-            }
-            return true;
-        }
-        default:
-            return false;
-    }
-}
-
-static bool expr_has_move(Expr* e) {
-    if (!e) return false;
-    if (e->type == EXPR_VARIABLE && e->as.variable.is_move) return true;
-    switch (e->type) {
-        case EXPR_BINARY:
-            return expr_has_move(e->as.binary.left) || expr_has_move(e->as.binary.right);
-        case EXPR_UNARY:  return expr_has_move(e->as.unary.operand);
-        case EXPR_CALL:
-            if (expr_has_move(e->as.call.callee)) return true;
-            for (int i = 0; i < e->as.call.arg_count; i++)
-                if (expr_has_move(e->as.call.arguments[i])) return true;
-            return false;
-        case EXPR_MEMBER_ACCESS:
-            if (expr_has_move(e->as.member.object)) return true;
-            for (int i = 0; i < e->as.member.arg_count; i++)
-                if (expr_has_move(e->as.member.arguments[i])) return true;
-            return false;
-        case EXPR_INDEX:
-            return expr_has_move(e->as.index.array) || expr_has_move(e->as.index.index);
-        case EXPR_AWAIT: return expr_has_move(e->as.await_expr.expression);
-        case EXPR_ARRAY_LITERAL:
-            for (int i = 0; i < e->as.array_literal.element_count; i++)
-                if (expr_has_move(e->as.array_literal.elements[i])) return true;
-            return false;
-        default: return false;
-    }
-}
-
-/* True if `s` contains a `move x` expression anywhere in its subtree that
- * could move an outer variable across a loop back-edge. Cheap AST pre-scan so
- * loops with no moves skip the extra fixpoint pass entirely. */
-static bool stmt_has_move(Stmt* s) {
-    if (!s) return false;
-    switch (s->type) {
-        case STMT_DECLARATION:
-        case STMT_CONST_DECL:   return expr_has_move(s->as.declaration.initializer);
-        case STMT_ASSIGNMENT:   return expr_has_move(s->as.assignment.target) ||
-                                       expr_has_move(s->as.assignment.value);
-        case STMT_PRINT:        return expr_has_move(s->as.print.expression);
-        case STMT_EXPR:         return expr_has_move(s->as.expr_stmt.expression);
-        case STMT_RETURN:       return expr_has_move(s->as.return_stmt.value);
-        case STMT_THROW:        return expr_has_move(s->as.throw_stmt.value);
-        case STMT_IF:
-            return expr_has_move(s->as.if_stmt.condition) ||
-                   stmt_has_move(s->as.if_stmt.then_branch) ||
-                   stmt_has_move(s->as.if_stmt.else_branch);
-        case STMT_WHILE:
-            return expr_has_move(s->as.while_stmt.condition) ||
-                   stmt_has_move(s->as.while_stmt.body);
-        case STMT_FOR:
-            return expr_has_move(s->as.for_stmt.initializer) ||
-                   expr_has_move(s->as.for_stmt.condition) ||
-                   stmt_has_move(s->as.for_stmt.increment) ||
-                   stmt_has_move(s->as.for_stmt.body);
-        case STMT_FOR_IN:
-            return expr_has_move(s->as.for_in_stmt.iterable) ||
-                   stmt_has_move(s->as.for_in_stmt.body);
-        case STMT_BLOCK:
-            for (int i = 0; i < s->as.block.stmt_count; i++)
-                if (stmt_has_move(s->as.block.statements[i])) return true;
-            return false;
-        case STMT_MATCH:
-            if (expr_has_move(s->as.match_stmt.subject)) return true;
-            for (int i = 0; i < s->as.match_stmt.arm_count; i++)
-                if (stmt_has_move(s->as.match_stmt.arms[i].body)) return true;
-            return false;
-        default: return false;
-    }
-}
-
 /* Analyse a loop body with a fixpoint so cross-iteration moves are caught.
  * The move-set lattice is monotone (a variable never becomes un-moved within
  * the analysis), so one priming pass captures every body-carried move into the
@@ -2823,7 +2492,7 @@ static void analyze_loop_body_fixpoint(SemanticAnalyzer* analyzer, Stmt* body) {
 
     bool prev_suppress = analyzer->memory->ownership.suppress_diagnostics;
 
-    if (!stmt_has_move(body)) {
+    if (!sema_stmt_has_move(body)) {
         analyze_stmt(analyzer, body);
         return;
     }
@@ -2886,7 +2555,7 @@ static void analyze_if_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     OwnStateSnapshot pre;
     own_state_snapshot(&analyzer->memory->ownership, &pre);
     InitFlagSnap init_pre;
-    init_flags_capture(analyzer->symbols, &init_pre);
+    sema_init_flags_capture(analyzer->symbols, &init_pre);
 
     OwnStateSnapshot then_s;
     if (if_stmt->then_branch) {
@@ -2894,31 +2563,31 @@ static void analyze_if_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
     own_state_snapshot(&analyzer->memory->ownership, &then_s);
     InitFlagSnap init_then;
-    init_flags_capture(analyzer->symbols, &init_then);
+    sema_init_flags_capture(analyzer->symbols, &init_then);
 
     own_state_restore(&analyzer->memory->ownership, &pre);
-    init_flags_restore(&init_pre);
+    sema_init_flags_restore(&init_pre);
     OwnStateSnapshot else_s;
     if (if_stmt->else_branch) {
         analyze_stmt(analyzer, if_stmt->else_branch);
     }
     own_state_snapshot(&analyzer->memory->ownership, &else_s);
     InitFlagSnap init_else;
-    init_flags_capture(analyzer->symbols, &init_else);
+    sema_init_flags_capture(analyzer->symbols, &init_else);
 
-    bool then_div = branch_diverges(if_stmt->then_branch);
-    bool else_div = if_stmt->else_branch ? branch_diverges(if_stmt->else_branch) : false;
+    bool then_div = sema_branch_diverges(if_stmt->then_branch);
+    bool else_div = if_stmt->else_branch ? sema_branch_diverges(if_stmt->else_branch) : false;
 
     /* Move merge (union / possibly-moved). Diverging branches excluded. */
     if (then_div && else_div) {
         own_state_restore(&analyzer->memory->ownership, &pre);
-        init_flags_restore(&init_pre);
+        sema_init_flags_restore(&init_pre);
     } else if (then_div) {
         own_state_restore(&analyzer->memory->ownership, &else_s);
-        init_flags_restore(&init_else);
+        sema_init_flags_restore(&init_else);
     } else if (else_div) {
         own_state_restore(&analyzer->memory->ownership, &then_s);
-        init_flags_restore(&init_then);
+        sema_init_flags_restore(&init_then);
     } else {
         OwnStateSnapshot merged;
         own_state_copy(&merged, &then_s);
@@ -2930,16 +2599,16 @@ static void analyze_if_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         own_state_restore(&analyzer->memory->ownership, &merged);
         own_state_free(&merged);
         /* Init merge (intersection / definitely-initialized). */
-        init_flags_merge(&init_pre, &init_then, &init_else,
-                         if_stmt->else_branch != NULL);
+        sema_init_flags_merge(&init_pre, &init_then, &init_else,
+                              if_stmt->else_branch != NULL);
     }
 
     own_state_free(&pre);
     own_state_free(&then_s);
     own_state_free(&else_s);
-    init_flags_free(&init_pre);
-    init_flags_free(&init_then);
-    init_flags_free(&init_else);
+    sema_init_flags_free(&init_pre);
+    sema_init_flags_free(&init_then);
+    sema_init_flags_free(&init_else);
 }
 
 static void analyze_for_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
@@ -2990,7 +2659,7 @@ static void analyze_for_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     /* A for-loop may execute zero times. Writes that exist only in the
      * increment or body do not initialize storage after the loop. */
     InitFlagSnap loop_entry;
-    init_flags_capture(analyzer->symbols, &loop_entry);
+    sema_init_flags_capture(analyzer->symbols, &loop_entry);
 
     // Analyze increment
     if (for_stmt->increment) {
@@ -3007,8 +2676,8 @@ static void analyze_for_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     // Exit loop
     analyzer->loop_depth--;
-    init_flags_restore(&loop_entry);
-    init_flags_free(&loop_entry);
+    sema_init_flags_restore(&loop_entry);
+    sema_init_flags_free(&loop_entry);
 
     exit_scope(analyzer->symbols, &analyzer->scope_depth);
 }
@@ -3033,7 +2702,7 @@ static void analyze_while_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     /* A while-loop may execute zero times. Restore the entry initialization
      * state so a write that occurs only in the body is not definite. */
     InitFlagSnap loop_entry;
-    init_flags_capture(analyzer->symbols, &loop_entry);
+    sema_init_flags_capture(analyzer->symbols, &loop_entry);
 
     // Enter loop - increment loop_depth for break/continue validation
     analyzer->loop_depth++;
@@ -3044,8 +2713,8 @@ static void analyze_while_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     // Exit loop
     analyzer->loop_depth--;
-    init_flags_restore(&loop_entry);
-    init_flags_free(&loop_entry);
+    sema_init_flags_restore(&loop_entry);
+    sema_init_flags_free(&loop_entry);
 }
 
 static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
@@ -3077,12 +2746,12 @@ static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 
     InitFlagSnap loop_entry;
-    init_flags_capture(analyzer->symbols, &loop_entry);
+    sema_init_flags_capture(analyzer->symbols, &loop_entry);
     analyzer->loop_depth++;
     if (fi->body) analyze_loop_body_fixpoint(analyzer, fi->body);
     analyzer->loop_depth--;
-    init_flags_restore(&loop_entry);
-    init_flags_free(&loop_entry);
+    sema_init_flags_restore(&loop_entry);
+    sema_init_flags_free(&loop_entry);
 
     exit_scope(analyzer->symbols, &analyzer->scope_depth);
 }
@@ -3124,7 +2793,7 @@ static void analyze_match_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         if (ms->arms[i].body)
             analyze_stmt(analyzer, ms->arms[i].body);
 
-        if (!branch_diverges(ms->arms[i].body)) {
+        if (!sema_branch_diverges(ms->arms[i].body)) {
             OwnStateSnapshot arm_s;
             own_state_snapshot(&analyzer->memory->ownership, &arm_s);
             own_state_merge_union(&acc, &arm_s);
@@ -3314,7 +2983,7 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
      * already understands blocks, if/else chains, match arms, return and
      * throw, so reuse it here rather than maintaining a second CFG walker. */
     if (func->return_type != TYPE_VOID && func->return_type != TYPE_ERROR &&
-        func->body && !branch_diverges(func->body)) {
+        func->body && !sema_branch_diverges(func->body)) {
         char msg[256];
         snprintf(msg, sizeof(msg),
                  "Function '%s' may complete without returning %s",

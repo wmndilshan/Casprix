@@ -61,4 +61,21 @@ void sema_check_assigned_type(SemanticAnalyzer* analyzer, const Expr* target, Ex
 bool sema_is_printable(SemanticAnalyzer* analyzer, const Expr* expr);
 DataType sema_range_element_type(const Expr* iterable);
 
+/* sema_flow.c */
+int sema_static_array_track_len(const Symbol* symbol);
+bool sema_static_array_elem_set(const Symbol* symbol, int index);
+void sema_static_array_mark_elem(Symbol* symbol, int index);
+void sema_static_array_fill_elems(Symbol* symbol);
+bool sema_static_array_elems_complete(const Symbol* symbol);
+bool sema_literal_index(const Expr* index, int64_t* out);
+void sema_init_flags_capture(SymbolTable* table, InitFlagSnap* snap);
+void sema_init_flags_restore(const InitFlagSnap* snap);
+void sema_init_flags_merge(const InitFlagSnap* pre,
+                           const InitFlagSnap* then_s,
+                           const InitFlagSnap* else_s,
+                           bool has_else);
+void sema_init_flags_free(InitFlagSnap* snap);
+bool sema_branch_diverges(Stmt* s);
+bool sema_stmt_has_move(Stmt* s);
+
 #endif
