@@ -58,6 +58,8 @@ static bool collect_inst(MirInst* inst, uint64_t* use, uint64_t* def, uint32_t w
         case MIR_DEBUGLOC:
         case MIR_CONST_INT:
         case MIR_CONST_BOOL:
+        case MIR_CONST_STRING:
+        case MIR_CONST_FUNC:
         case MIR_ALLOCA:
             break;
         case MIR_CONDBR:
@@ -65,6 +67,11 @@ static bool collect_inst(MirInst* inst, uint64_t* use, uint64_t* def, uint32_t w
             break;
         case MIR_RET:
             note_use(use, def, words, inst->as.ret.value);
+            break;
+        case MIR_CALL_INDIRECT:
+            note_use(use, def, words, inst->as.call.callee);
+            for (int i = 0; i < inst->as.call.n_args; i++)
+                note_use(use, def, words, inst->as.call.args[i]);
             break;
         case MIR_CALL:
             for (int i = 0; i < inst->as.call.n_args; i++)
@@ -89,6 +96,14 @@ static bool collect_inst(MirInst* inst, uint64_t* use, uint64_t* def, uint32_t w
         case MIR_BORROW:
         case MIR_BORROW_MUT:
             note_use(use, def, words, inst->as.transfer.source);
+            break;
+        case MIR_ARC_RETAIN:
+        case MIR_ARC_RELEASE:
+        case MIR_DROP:
+            note_use(use, def, words, inst->as.refop.ptr);
+            break;
+        case MIR_OBJ_ALLOC:
+        case MIR_CONST_NULL:
             break;
         case MIR_ZEXT:
         case MIR_SEXT:

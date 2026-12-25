@@ -42,9 +42,12 @@ typedef struct OwnershipInfo {
     const char* parent_string;
     int         consume_count;
 
-    /* If this binding holds a borrow of another place (let a = &x / &mut x),
-     * borrow_of names that place. Released in validate_scope_end. */
+    /* If this binding holds a borrow of another place (let a = &x / &mut x,
+     * or a borrowed slice), borrow_of names that place and borrow_of_sym
+     * preserves its exact Symbol* identity across inner-scope shadowing.
+     * Released in validate_scope_end or ownership_unbind_loan. */
     char*       borrow_of;
+    void*       borrow_of_sym;
     bool        borrow_of_mut;
 } OwnershipInfo;
 
@@ -151,6 +154,25 @@ void validate_scope_end(OwnershipChecker* checker, int scope_level);
 /* Record that binding `holder_name` holds a loan of `place_name`. */
 void ownership_bind_loan(OwnershipChecker* checker, const char* holder_name,
                          const char* place_name, bool is_mut);
+
+/* Release and clear any loan held by `holder_name` (e.g. slice reassignment). */
+void ownership_unbind_loan(OwnershipChecker* checker, const char* holder_name);
+
+/* Query whether `var_name` currently has any active shared/mutable borrow. */
+bool ownership_is_borrowed(OwnershipChecker* checker, const char* var_name);
+
+/* Return the place borrowed by `var_name`, or NULL if it holds no borrow. */
+const char* ownership_borrow_target(OwnershipChecker* checker, const char* var_name);
+
+/* Return the exact Symbol* borrowed by `var_name`, or NULL if none. */
+void* ownership_borrow_target_sym(OwnershipChecker* checker, const char* var_name);
+
+/* Add a shared borrow directly on a resolved Symbol* (shadow-safe). */
+bool add_borrow_sym(OwnershipChecker* checker, void* place_sym, int line);
+
+/* Bind a loan directly to a resolved Symbol* (shadow-safe). */
+void ownership_bind_loan_sym(OwnershipChecker* checker, const char* holder_name,
+                             const char* place_name, void* place_sym, bool is_mut);
 
 /* Free an OwnershipInfo blob stored in Symbol::ownership_data. */
 void ownership_info_free(void* ownership_data);

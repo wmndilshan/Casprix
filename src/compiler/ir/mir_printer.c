@@ -323,6 +323,15 @@ void mir_print_inst(MirInst* inst, FILE* out) {
         case MIR_OBJ_ALLOC:
             fprintf(out, "obj.alloc @%s, %d",
                     inst->as.obj_alloc.class_name, inst->as.obj_alloc.size);
+            if (inst->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY)
+                fprintf(out, " [array len=%lld elem=%d managed=%d]",
+                        (long long)inst->as.obj_alloc.array_length,
+                        inst->as.obj_alloc.array_elem_size,
+                        inst->as.obj_alloc.managed_elements ? 1 : 0);
+            else if (inst->as.obj_alloc.alloc_kind == MIR_ALLOC_CLOSURE)
+                fprintf(out, " [closure]");
+            else if (inst->as.obj_alloc.alloc_kind == MIR_ALLOC_VAR)
+                fprintf(out, " [var]");
             break;
 
         /* Aggregates */

@@ -17,6 +17,12 @@ void free_symbol_table(SymbolTable* table) {
         if (table->symbols[i]->param_types) {
             free(table->symbols[i]->param_types);
         }
+        if (table->symbols[i]->param_ownerships) {
+            free(table->symbols[i]->param_ownerships);
+        }
+        if (table->symbols[i]->param_elem_types) {
+            free(table->symbols[i]->param_elem_types);
+        }
         if (table->symbols[i]->closure_capture_types) {
             free(table->symbols[i]->closure_capture_types);
         }
@@ -25,6 +31,9 @@ void free_symbol_table(SymbolTable* table) {
             table->symbols[i]->ownership_data = NULL;
         }
         free(table->symbols[i]->elem_extra);
+        if (table->symbols[i]->fn_type) free_type_info(table->symbols[i]->fn_type);
+        free(table->symbols[i]->captured_by);
+        if (table->symbols[i]->heap_elem_info) free_type_info(table->symbols[i]->heap_elem_info);
         if (table->symbols[i]->enum_name) free(table->symbols[i]->enum_name);
         if (table->symbols[i]->kind == SYMBOL_CLASS && table->symbols[i]->class_info) {
             ClassSymbol* cls = table->symbols[i]->class_info;
@@ -40,6 +49,9 @@ void free_symbol_table(SymbolTable* table) {
             // Free methods
             for (int j = 0; j < cls->method_count; j++) {
                 free(cls->methods[j].name);
+                free(cls->methods[j].param_ownerships);
+                if (cls->methods[j].fn_type) free_type_info(cls->methods[j].fn_type);
+                free(cls->methods[j].return_class_name);
                 if (cls->methods[j].param_types) {
                     free(cls->methods[j].param_types);
                 }
@@ -49,6 +61,7 @@ void free_symbol_table(SymbolTable* table) {
                 free(cls->enum_variants[j]);
             }
             if (cls->enum_variants) free(cls->enum_variants);
+            free(cls->parent_class);
             free(cls);
         }
         if (table->symbols[i]->kind == SYMBOL_TRAIT && table->symbols[i]->trait_info) {
@@ -102,9 +115,15 @@ bool add_symbol(SymbolTable* table, const char* name, SymbolKind kind,
     symbol->elem_extra = NULL;
     symbol->array_len = 0;
     symbol->param_types = NULL;
+    symbol->param_ownerships = NULL;
+    symbol->param_elem_types = NULL;
     symbol->param_count = 0;
+    symbol->param_ownership = OWNERSHIP_OWNED;
     symbol->return_type = TYPE_ERROR;
     symbol->return_type_info = NULL;
+    symbol->fn_type = NULL;
+    symbol->captured_by = NULL;
+    symbol->captured_by_count = 0;
     symbol->class_info = NULL;
     symbol->trait_info = NULL;
     symbol->is_extern = false;
@@ -114,6 +133,9 @@ bool add_symbol(SymbolTable* table, const char* name, SymbolKind kind,
     symbol->closure_capture_types = NULL;
     symbol->closure_lambda_id = -1;
     symbol->is_heap_allocated = false;
+    symbol->has_heap_array_elem_type = false;
+    symbol->heap_elem_info = NULL;
+    symbol->heap_array_elem_type = TYPE_VOID;
     symbol->is_enum_variant = false;
     symbol->const_int_value = 0;
     symbol->enum_name = NULL;
@@ -175,6 +197,12 @@ void exit_scope(SymbolTable* table, int* scope_depth) {
         if (symbol->param_types) {
             free(symbol->param_types);
         }
+        if (symbol->param_ownerships) {
+            free(symbol->param_ownerships);
+        }
+        if (symbol->param_elem_types) {
+            free(symbol->param_elem_types);
+        }
         if (symbol->closure_capture_types) {
             free(symbol->closure_capture_types);
         }
@@ -183,6 +211,9 @@ void exit_scope(SymbolTable* table, int* scope_depth) {
             symbol->ownership_data = NULL;
         }
         free(symbol->elem_extra);
+        if (symbol->fn_type) free_type_info(symbol->fn_type);
+        free(symbol->captured_by);
+        if (symbol->heap_elem_info) free_type_info(symbol->heap_elem_info);
         free(symbol);
     }
     (*scope_depth)--;
@@ -282,6 +313,7 @@ bool add_field_to_class(ClassSymbol* class_sym, const char* name, DataType type,
     field->name = strdup(name);
     field->type = type;
     field->class_name = class_name ? strdup(class_name) : NULL;
+    field->type_info = NULL;
     field->is_const = is_const;
     field->is_mutable = is_mutable;
     field->is_static = is_static;
@@ -310,7 +342,8 @@ bool add_field_to_class(ClassSymbol* class_sym, const char* name, DataType type,
 }
 
 bool add_method_to_class(ClassSymbol* class_sym, const char* name, DataType return_type,
-                         DataType* param_types, int param_count, bool is_constructor, bool is_static, AccessModifier access) {
+                         DataType* param_types, const OwnershipMode* param_ownerships,
+                         int param_count, bool is_constructor, bool is_static, AccessModifier access) {
     // Check for duplicate method in this class. Constructors are exempt:
     // multiple same-named constructors form an overload set resolved by
     // argument count/type at each `new` call site (see resolve_constructor
@@ -379,13 +412,18 @@ bool add_method_to_class(ClassSymbol* class_sym, const char* name, DataType retu
     method->is_constructor = is_constructor;
     method->is_abstract = false;  // Will be set from AST if needed
     method->vtable_index = vtable_index;
+    method->fn_type = NULL;
     method->access = access;
 
     if (param_count > 0) {
         method->param_types = ALLOCATE(DataType, param_count);
         memcpy(method->param_types, param_types, sizeof(DataType) * param_count);
+        method->param_ownerships = ALLOCATE(OwnershipMode, param_count);
+        for (int i = 0; i < param_count; i++)
+            method->param_ownerships[i] = param_ownerships ? param_ownerships[i] : OWNERSHIP_OWNED;
     } else {
         method->param_types = NULL;
+        method->param_ownerships = NULL;
     }
 
     class_sym->method_count++;

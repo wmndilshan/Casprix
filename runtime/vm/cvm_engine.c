@@ -45,6 +45,10 @@
 #include "../io/direct_io.h"
 #include "../io/fast_format.h"
 #include "../memory/arc.h"
+#include "../memory/cycle_gc.h"
+#include "../memory/memory.h"
+#include "../memory/native_string.h"
+#include "../memory/native_strbuf.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -324,8 +328,31 @@ static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
                                      const char* class_name,
                                      const int* managed_offsets,
                                      int n_managed);
+static void* cvm_heap_object_alloc_array(CvmState* vm, int64_t length,
+                                         int32_t elem_size,
+                                         bool managed_elements);
 static void cvm_heap_object_untrack(CvmState* vm, void* obj);
 static void cvm_arc_release_managed(CvmState* vm, void* obj);
+static MemoryManager* cvm_mm(void);
+static void cvm_collect_cycles(void);
+
+static void* cvm_track_managed_ptr(CvmState* vm, void* mem) {
+    if (!vm || !mem) return mem;
+    if (vm->heap_obj_count >= vm->heap_obj_cap) {
+        int new_cap = vm->heap_obj_cap ? vm->heap_obj_cap * 2 : 16;
+        void** grown = (void**)realloc(vm->heap_objs,
+                                       (size_t)new_cap * sizeof(void*));
+        if (!grown) {
+            arc_release(mem);
+            vm->trap_code = 1;
+            return NULL;
+        }
+        vm->heap_objs = grown;
+        vm->heap_obj_cap = new_cap;
+    }
+    vm->heap_objs[vm->heap_obj_count++] = mem;
+    return mem;
+}
 
 static CvmReg* cvm_global_addr(CvmState* vm, const char* name) {
     if (!vm || !vm->module || !name) return NULL;
@@ -431,6 +458,14 @@ static int cvm_pointer_origin(MirFunction* func, MirValueId id,
     color[id] = 1;
     def = cvm_def(func, id);
     int origin = CVM_ORIGIN_UNKNOWN;
+    if (!def) {
+        for (int p = 0; p < func->param_count; p++) {
+            if (func->params[p].value_id == id && func->params[p].is_typed_ptr) {
+                origin = CVM_ORIGIN_TYPED;
+                break;
+            }
+        }
+    }
     if (def) {
         switch (def->opcode) {
             case MIR_OBJ_ALLOC:
@@ -506,6 +541,40 @@ static int cvm_pointer_origin_of(MirFunction* func, MirValueId id) {
     return origin;
 }
 
+static uint64_t cvm_heap_array_elem_size(MirFunction* func, MirValueId base) {
+    MirValueId cur = base;
+    for (int hops = 0; hops < 16 && cur != MIR_VALUE_NONE; hops++) {
+        MirInst* def = cvm_def(func, cur);
+        if (!def) break;
+        if (def->opcode == MIR_OBJ_ALLOC &&
+            def->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY &&
+            def->as.obj_alloc.array_elem_size > 0) {
+            return (uint64_t)def->as.obj_alloc.array_elem_size;
+        }
+        if (def->opcode == MIR_COPY || def->opcode == MIR_MOVE ||
+            def->opcode == MIR_BORROW || def->opcode == MIR_BORROW_MUT) {
+            cur = def->as.transfer.source;
+            continue;
+        }
+        if (def->opcode == MIR_GET_ELEM_PTR || def->opcode == MIR_GET_FIELD_PTR) {
+            cur = def->as.gep.base;
+            continue;
+        }
+        if (def->opcode == MIR_LOAD && def->as.mem.ptr != MIR_VALUE_NONE) {
+            MirValueId found = MIR_VALUE_NONE;
+            for (MirBlock* bb = func->block_list; bb && found == MIR_VALUE_NONE; bb = bb->next_block)
+                for (MirInst* st = bb->first; st; st = st->next)
+                    if (st->opcode == MIR_STORE && st->as.mem.ptr == def->as.mem.ptr) {
+                        found = st->as.mem.value;
+                        break;
+                    }
+            if (found != MIR_VALUE_NONE) { cur = found; continue; }
+        }
+        break;
+    }
+    return 0u;
+}
+
 static uint64_t cvm_elem_scale(MirFunction* func, MirValueId base) {
     MirType* bt = mir_function_value_type(func, base);
     MirType* pointee = (bt && bt->kind == MIR_TYPE_PTR) ? bt->as.ptr.pointee : NULL;
@@ -515,10 +584,18 @@ static uint64_t cvm_elem_scale(MirFunction* func, MirValueId base) {
         sz = mir_type_size(pointee->as.array.elem);
         return sz > 0 ? (uint64_t)sz : 0u;
     }
-    /* Heap objects are word-addressed. A typed alloca uses the pointee's
-     * byte size. An unproved i8* is not assumed to be a heap array. */
+    if (pointee && pointee->kind != MIR_TYPE_I8 && pointee->kind != MIR_TYPE_U8) {
+        sz = mir_type_size(pointee);
+        if (sz > 0) return (uint64_t)sz;
+    }
+    /* Untyped i8* heap objects use their array element size (or 8 for
+     * legacy/class allocations). A typed alloca uses the pointee's byte
+     * size. An unproved i8* is not assumed to be a heap array. */
     origin = cvm_pointer_origin_of(func, base);
-    if (origin == CVM_ORIGIN_HEAP) return 8u;
+    if (origin == CVM_ORIGIN_HEAP) {
+        uint64_t esz = cvm_heap_array_elem_size(func, base);
+        return esz > 0u ? esz : 8u;
+    }
     if (origin == CVM_ORIGIN_TYPED && pointee) {
         sz = mir_type_size(pointee);
         return sz > 0 ? (uint64_t)sz : 0u;
@@ -677,7 +754,7 @@ static CvmReg cvm_exec_function(CvmState* vm, MirFunction* func,
         /* [MIR_CONST_FLOAT]  */ &&op_const_float,
         /* [MIR_CONST_BOOL]   */ &&op_const_bool,
         /* [MIR_CONST_STRING] */ &&op_const_string,
-        /* [MIR_CONST_FUNC]   */ &&op_unsupported,
+        /* [MIR_CONST_FUNC]   */ &&op_const_func,
         /* [MIR_CONST_NULL]   */ &&op_const_null,
         /* [MIR_GLOBAL_ADDR]  */ &&op_global_addr,
         /* [MIR_ADD]          */ &&op_add,
@@ -726,7 +803,7 @@ static CvmReg cvm_exec_function(CvmState* vm, MirFunction* func,
         /* [MIR_RET_VOID]     */ &&op_ret_void,
         /* [MIR_UNREACHABLE]  */ &&op_unreachable,
         /* [MIR_CALL]         */ &&op_call,
-        /* [MIR_CALL_INDIRECT]*/ &&op_unsupported,
+        /* [MIR_CALL_INDIRECT]*/ &&op_call_indirect,
         /* [MIR_CALL_VIRTUAL] */ &&op_unsupported,
         /* [MIR_PHI]          */ &&op_phi,
         /* [MIR_COPY]         */ &&op_copy,
@@ -812,8 +889,19 @@ op_const_bool:
     SET(inst->result, (CvmReg)(inst->as.imm_bool ? 1u : 0u));
     NEXT_INST();
 
-op_const_string:
-    /* Store pointer to the interned string literal */
+op_const_string: {
+    /* Wrap literal in an acyclic ARC string so release/concat/equality share
+     * one ownership contract without touching static .rodata. */
+    char* s = casprix_native_str_from_cstr(inst->as.imm_string);
+    if (CVM_UNLIKELY(!s || !cvm_track_managed_ptr(vm, s))) {
+        vm->trap_code = 1;
+        goto done;
+    }
+    SET(inst->result, (CvmReg)(uintptr_t)s);
+    NEXT_INST();
+}
+
+op_const_func:
     SET(inst->result, (CvmReg)(uintptr_t)inst->as.imm_string);
     NEXT_INST();
 
@@ -1023,11 +1111,19 @@ op_store: {
 }
 
 op_obj_alloc: {
-    int sz = inst->as.obj_alloc.size > 0 ? inst->as.obj_alloc.size : 64;
-    void* mem = cvm_heap_object_alloc_ex(vm, (size_t)sz,
-                                         inst->as.obj_alloc.class_name,
-                                         inst->as.obj_alloc.managed_offsets,
-                                         inst->as.obj_alloc.managed_field_count);
+    void* mem;
+    if (inst->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY &&
+        inst->as.obj_alloc.array_elem_size > 0) {
+        mem = cvm_heap_object_alloc_array(vm, inst->as.obj_alloc.array_length,
+                                          inst->as.obj_alloc.array_elem_size,
+                                          inst->as.obj_alloc.managed_elements);
+    } else {
+        int sz = inst->as.obj_alloc.size > 0 ? inst->as.obj_alloc.size : 64;
+        mem = cvm_heap_object_alloc_ex(vm, (size_t)sz,
+                                       inst->as.obj_alloc.class_name,
+                                       inst->as.obj_alloc.managed_offsets,
+                                       inst->as.obj_alloc.managed_field_count);
+    }
     if (CVM_UNLIKELY(!mem)) {
         vm->trap_code = 1;
         goto done;
@@ -1105,6 +1201,20 @@ op_call: {
     NEXT_INST();
 }
 
+op_call_indirect: {
+    const char* fn = (const char*)(uintptr_t)REG(inst->as.call.callee);
+    if (CVM_UNLIKELY(!fn)) {
+        cvm_diag(vm, "[CVM] null indirect call target\n");
+        vm->trap_code = 6;
+        goto done;
+    }
+    CvmReg result = cvm_dispatch_call(vm, frame, fn,
+                                      inst->as.call.args,
+                                      inst->as.call.n_args);
+    if (inst->result != MIR_VALUE_NONE) SET(inst->result, result);
+    NEXT_INST();
+}
+
 op_phi: {
     /* Predecessor-aware PHI: pick the incoming value on the edge whose
      * source block is the one we actually transitioned from (prev_block),
@@ -1147,10 +1257,8 @@ op_borrow:
 
 op_move:
     SET(inst->result, REG(inst->as.transfer.source));
-    /* The source is "moved" — in the VM we zero it to detect use-after-move. */
-    if (inst->as.transfer.source != MIR_VALUE_NONE &&
-        (int)inst->as.transfer.source < frame->reg_count)
-        frame->regs[inst->as.transfer.source] = 0;
+    /* Lowering clears the moved variable's slot. The source register must stay:
+     * after SSA promotion other variables may hold the same value. */
     NEXT_INST();
 
 op_arc_retain: {
@@ -1197,7 +1305,18 @@ done:
                 case MIR_CONST_INT:   SET(inst->result, (CvmReg)(uint64_t)inst->as.imm_i64); break;
                 case MIR_CONST_FLOAT: SET(inst->result, cvm_f64_to_bits(inst->as.imm_f64)); break;
                 case MIR_CONST_BOOL:  SET(inst->result, inst->as.imm_bool ? 1u : 0u); break;
-                case MIR_CONST_STRING:SET(inst->result, (CvmReg)(uintptr_t)inst->as.imm_string); break;
+                case MIR_CONST_STRING: {
+                    char* s = casprix_native_str_from_cstr(inst->as.imm_string);
+                    if (CVM_UNLIKELY(!s || !cvm_track_managed_ptr(vm, s))) {
+                        vm->trap_code = 1;
+                        goto done_sw;
+                    }
+                    SET(inst->result, (CvmReg)(uintptr_t)s);
+                    break;
+                }
+                case MIR_CONST_FUNC:
+                    SET(inst->result, (CvmReg)(uintptr_t)inst->as.imm_string);
+                    break;
                 case MIR_CONST_NULL:  SET(inst->result, 0); break;
                 case MIR_ADD: case MIR_SUB: case MIR_MUL: {
                     MirType* t = mir_function_value_type(func, inst->as.binary.lhs);
@@ -1265,11 +1384,19 @@ done:
                     break;
                 }
                 case MIR_OBJ_ALLOC: {
-                    int sz = inst->as.obj_alloc.size > 0 ? inst->as.obj_alloc.size : 64;
-                    void* mem = cvm_heap_object_alloc_ex(vm, (size_t)sz,
-                                                         inst->as.obj_alloc.class_name,
-                                                         inst->as.obj_alloc.managed_offsets,
-                                                         inst->as.obj_alloc.managed_field_count);
+                    void* mem;
+                    if (inst->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY &&
+                        inst->as.obj_alloc.array_elem_size > 0) {
+                        mem = cvm_heap_object_alloc_array(vm, inst->as.obj_alloc.array_length,
+                                                          inst->as.obj_alloc.array_elem_size,
+                                                          inst->as.obj_alloc.managed_elements);
+                    } else {
+                        int sz = inst->as.obj_alloc.size > 0 ? inst->as.obj_alloc.size : 64;
+                        mem = cvm_heap_object_alloc_ex(vm, (size_t)sz,
+                                                       inst->as.obj_alloc.class_name,
+                                                       inst->as.obj_alloc.managed_offsets,
+                                                       inst->as.obj_alloc.managed_field_count);
+                    }
                     if (!mem) { vm->trap_code = 1; goto done_sw; }
                     SET(inst->result, (CvmReg)(uintptr_t)mem);
                     break;
@@ -1305,9 +1432,6 @@ done:
                 case MIR_BORROW_MUT:SET(inst->result, REG(inst->as.transfer.source)); break;
                 case MIR_MOVE:
                     SET(inst->result, REG(inst->as.transfer.source));
-                    if (inst->as.transfer.source != MIR_VALUE_NONE)
-                        if ((int)inst->as.transfer.source < frame->reg_count)
-                            frame->regs[inst->as.transfer.source] = 0;
                     break;
                 case MIR_ARC_RETAIN: {
                     void* obj = (void*)(uintptr_t)REG(inst->as.refop.ptr);
@@ -1324,6 +1448,20 @@ done:
                 {
                     CvmReg r = cvm_dispatch_call(vm, frame,
                                                  inst->as.call.func_name,
+                                                 inst->as.call.args,
+                                                 inst->as.call.n_args);
+                    if (inst->result != MIR_VALUE_NONE) SET(inst->result, r);
+                    break;
+                }
+                case MIR_CALL_INDIRECT:
+                {
+                    const char* fn = (const char*)(uintptr_t)REG(inst->as.call.callee);
+                    if (CVM_UNLIKELY(!fn)) {
+                        cvm_diag(vm, "[CVM] null indirect call target\n");
+                        vm->trap_code = 6;
+                        goto done_sw;
+                    }
+                    CvmReg r = cvm_dispatch_call(vm, frame, fn,
                                                  inst->as.call.args,
                                                  inst->as.call.n_args);
                     if (inst->result != MIR_VALUE_NONE) SET(inst->result, r);
@@ -1472,12 +1610,97 @@ typedef struct {
     CvmReg (*fn)(CvmReg* args, int n);
 } CvmIntrinsic;
 
+static CvmReg cvm_intrin_str_from_cstr(CvmReg* args, int n) {
+    const char* s = (n > 0) ? (const char*)(uintptr_t)args[0] : "";
+    return (CvmReg)(uintptr_t)casprix_native_str_from_cstr(s);
+}
+
+static CvmReg cvm_intrin_str_concat(CvmReg* args, int n) {
+    const char* a = (n > 0) ? (const char*)(uintptr_t)args[0] : "";
+    const char* b = (n > 1) ? (const char*)(uintptr_t)args[1] : "";
+    return (CvmReg)(uintptr_t)casprix_native_str_concat(a, b);
+}
+
+static CvmReg cvm_intrin_str_len(CvmReg* args, int n) {
+    const char* s = (n > 0) ? (const char*)(uintptr_t)args[0] : NULL;
+    return (CvmReg)casprix_native_str_len(s);
+}
+
+static CvmReg cvm_intrin_str_eq(CvmReg* args, int n) {
+    const char* a = (n > 0) ? (const char*)(uintptr_t)args[0] : NULL;
+    const char* b = (n > 1) ? (const char*)(uintptr_t)args[1] : NULL;
+    return (CvmReg)(casprix_native_str_eq(a, b) ? 1 : 0);
+}
+
+static CvmReg cvm_intrin_strbuf_new(CvmReg* args, int n) {
+    (void)args; (void)n;
+    return (CvmReg)(uintptr_t)casprix_native_strbuf_new();
+}
+
+static CvmReg cvm_intrin_strbuf_with_cap(CvmReg* args, int n) {
+    int64_t cap = (n > 0) ? (int64_t)args[0] : 0;
+    return (CvmReg)(uintptr_t)casprix_native_strbuf_with_cap(cap);
+}
+
+static CvmReg cvm_intrin_strbuf_from_cstr(CvmReg* args, int n) {
+    const char* s = (n > 0) ? (const char*)(uintptr_t)args[0] : NULL;
+    return (CvmReg)(uintptr_t)casprix_native_strbuf_from_cstr(s);
+}
+
+static CvmReg cvm_intrin_strbuf_append(CvmReg* args, int n) {
+    CasprixStrBuf* sb = (n > 0) ? (CasprixStrBuf*)(uintptr_t)args[0] : NULL;
+    const char* s = (n > 1) ? (const char*)(uintptr_t)args[1] : NULL;
+    casprix_native_strbuf_append(sb, s);
+    return 0;
+}
+
+static CvmReg cvm_intrin_strbuf_append_buf(CvmReg* args, int n) {
+    CasprixStrBuf* sb = (n > 0) ? (CasprixStrBuf*)(uintptr_t)args[0] : NULL;
+    const CasprixStrBuf* other = (n > 1) ? (const CasprixStrBuf*)(uintptr_t)args[1] : NULL;
+    casprix_native_strbuf_append_buf(sb, other);
+    return 0;
+}
+
+static CvmReg cvm_intrin_strbuf_clear(CvmReg* args, int n) {
+    CasprixStrBuf* sb = (n > 0) ? (CasprixStrBuf*)(uintptr_t)args[0] : NULL;
+    casprix_native_strbuf_clear(sb);
+    return 0;
+}
+
+static CvmReg cvm_intrin_strbuf_len(CvmReg* args, int n) {
+    const CasprixStrBuf* sb = (n > 0) ? (const CasprixStrBuf*)(uintptr_t)args[0] : NULL;
+    return (CvmReg)casprix_native_strbuf_len(sb);
+}
+
+static CvmReg cvm_intrin_strbuf_cap(CvmReg* args, int n) {
+    const CasprixStrBuf* sb = (n > 0) ? (const CasprixStrBuf*)(uintptr_t)args[0] : NULL;
+    return (CvmReg)casprix_native_strbuf_cap(sb);
+}
+
+static CvmReg cvm_intrin_strbuf_to_string(CvmReg* args, int n) {
+    const CasprixStrBuf* sb = (n > 0) ? (const CasprixStrBuf*)(uintptr_t)args[0] : NULL;
+    return (CvmReg)(uintptr_t)casprix_native_strbuf_to_string(sb);
+}
+
 static const CvmIntrinsic CVM_INTRINSICS[] = {
-    { "nuwan_print_int",   cvm_intrin_print_int   },
-    { "nuwan_print_uint",  cvm_intrin_print_uint  },
-    { "nuwan_print_float", cvm_intrin_print_float },
-    { "nuwan_print_bool",  cvm_intrin_print_bool  },
-    { "nuwan_print_str",   cvm_intrin_print_str   },
+    { "nuwan_print_int",                  cvm_intrin_print_int           },
+    { "nuwan_print_uint",                 cvm_intrin_print_uint          },
+    { "nuwan_print_float",                cvm_intrin_print_float         },
+    { "nuwan_print_bool",                 cvm_intrin_print_bool          },
+    { "nuwan_print_str",                  cvm_intrin_print_str           },
+    { "casprix_native_str_from_cstr",     cvm_intrin_str_from_cstr       },
+    { "casprix_native_str_concat",        cvm_intrin_str_concat          },
+    { "casprix_native_str_len",           cvm_intrin_str_len             },
+    { "casprix_native_str_eq",            cvm_intrin_str_eq              },
+    { "casprix_native_strbuf_new",        cvm_intrin_strbuf_new          },
+    { "casprix_native_strbuf_with_cap",   cvm_intrin_strbuf_with_cap     },
+    { "casprix_native_strbuf_from_cstr",  cvm_intrin_strbuf_from_cstr    },
+    { "casprix_native_strbuf_append",     cvm_intrin_strbuf_append       },
+    { "casprix_native_strbuf_append_buf", cvm_intrin_strbuf_append_buf   },
+    { "casprix_native_strbuf_clear",      cvm_intrin_strbuf_clear        },
+    { "casprix_native_strbuf_len",        cvm_intrin_strbuf_len          },
+    { "casprix_native_strbuf_cap",        cvm_intrin_strbuf_cap          },
+    { "casprix_native_strbuf_to_string",  cvm_intrin_strbuf_to_string    },
 };
 
 static const CvmIntrinsic* cvm_find_intrinsic(const char* name) {
@@ -1514,16 +1737,99 @@ static CvmReg cvm_dispatch_call(CvmState* vm, CvmFrame* caller_frame,
         args[i] = caller_frame->regs[aid];
     }
 
+    /* Checked heap-array bounds helper traps cleanly inside CVM instead of
+     * aborting the host process. */
+    if (func_name && strcmp(func_name, "casprix_native_array_bounds_check") == 0) {
+        const void* arr = (actual > 0) ? (const void*)(uintptr_t)args[0] : NULL;
+        int64_t idx = (actual > 1) ? (int64_t)args[1] : -1;
+        if (!arr) {
+            cvm_diag(vm, "[CVM] array index out of bounds (null array)\n");
+            vm->trap_code = 7;
+            return 0;
+        }
+        int64_t len = *(const int64_t*)((const char*)arr + 8);
+        if (idx < 0 || idx >= len) {
+            cvm_diag(vm, "[CVM] array index out of bounds (index=%lld, len=%lld)\n",
+                     (long long)idx, (long long)len);
+            vm->trap_code = 7;
+            return 0;
+        }
+        return 0;
+    }
+    if (func_name &&
+        (strcmp(func_name, "casprix_native_slice_range_check") == 0 ||
+         strcmp(func_name, "casprix_native_slice_subrange_check") == 0)) {
+        bool is_arr = strcmp(func_name, "casprix_native_slice_range_check") == 0;
+        int64_t parent_len = 0;
+        if (is_arr) {
+            const void* arr = (actual > 0) ? (const void*)(uintptr_t)args[0] : NULL;
+            if (!arr) {
+                cvm_diag(vm, "[CVM] invalid slice range (null array)\n");
+                vm->trap_code = 7;
+                return 0;
+            }
+            parent_len = *(const int64_t*)((const char*)arr + 8);
+        } else {
+            parent_len = (actual > 0) ? (int64_t)args[0] : -1;
+        }
+        int64_t start = (actual > 1) ? (int64_t)args[1] : -1;
+        int64_t end = (actual > 2) ? (int64_t)args[2] : -1;
+        int32_t inclusive = (actual > 3) ? (int32_t)args[3] : 0;
+        if (parent_len < 0 || (inclusive && end == INT64_MAX)) {
+            cvm_diag(vm, "[CVM] invalid slice range (overflow/len=%lld)\n",
+                     (long long)parent_len);
+            vm->trap_code = 7;
+            return 0;
+        }
+        int64_t excl_end = inclusive ? (end + 1) : end;
+        if (start < 0 || excl_end < start || excl_end > parent_len) {
+            cvm_diag(vm, "[CVM] invalid slice range (start=%lld, end=%lld, len=%lld)\n",
+                     (long long)start, (long long)excl_end, (long long)parent_len);
+            vm->trap_code = 7;
+            return 0;
+        }
+        return (CvmReg)(excl_end - start);
+    }
+    if (func_name && strcmp(func_name, "casprix_native_slice_bounds_check") == 0) {
+        int64_t idx = (actual > 0) ? (int64_t)args[0] : -1;
+        int64_t slen = (actual > 1) ? (int64_t)args[1] : -1;
+        if (idx < 0 || idx >= slen) {
+            cvm_diag(vm, "[CVM] slice index out of bounds (index=%lld, len=%lld)\n",
+                     (long long)idx, (long long)slen);
+            vm->trap_code = 7;
+            return 0;
+        }
+        return 0;
+    }
+
     /* Host intrinsics take priority over in-module resolution. */
     const CvmIntrinsic* intrin = cvm_find_intrinsic(func_name);
     if (intrin) {
-        return intrin->fn(args, actual);
+        CvmReg res = intrin->fn(args, actual);
+        if (strcmp(func_name, "casprix_native_str_from_cstr") == 0 ||
+            strcmp(func_name, "casprix_native_str_concat") == 0 ||
+            strcmp(func_name, "casprix_native_strbuf_new") == 0 ||
+            strcmp(func_name, "casprix_native_strbuf_with_cap") == 0 ||
+            strcmp(func_name, "casprix_native_strbuf_from_cstr") == 0 ||
+            strcmp(func_name, "casprix_native_strbuf_to_string") == 0) {
+            if (!cvm_track_managed_ptr(vm, (void*)(uintptr_t)res)) {
+                vm->trap_code = 1;
+                return 0;
+            }
+        }
+        return res;
     }
 
     /* Resolve callee */
     MirFunction* callee = mir_module_find_function(vm->module, func_name);
     if (!callee) {
         cvm_diag(vm, "[CVM] unresolved function '%s'\n", func_name ? func_name : "(null)");
+        return 0;
+    }
+
+    if (!callee->entry_block) {
+        cvm_diag(vm, "[CVM] extern function '%s' is not available to --execute\n", func_name);
+        vm->trap_code = CVM_TRAP_UNSUPPORTED_MIR;
         return 0;
     }
 
@@ -1569,9 +1875,61 @@ static CvmReg cvm_dispatch_call(CvmState* vm, CvmFrame* caller_frame,
  * Public API implementation
  * ───────────────────────────────────────────────────────────── */
 
+/* Process-lifetime collector for CVM managed objects. Threshold 1 matches
+ * the native class runtime so a surviving scanned object is collected
+ * without waiting for a large suspect buffer. The collector itself is the
+ * existing Bacon-Rajan implementation behind mem_arc_release. */
+static MemoryManager* g_cvm_mm = NULL;
+
+static MemoryManager* cvm_mm(void) {
+    CycleGCConfig config;
+    if (g_cvm_mm) return g_cvm_mm;
+    config.collection_threshold = 1;
+    config.max_suspects = CYCLE_GC_DEFAULT_MAX_SUSPECTS;
+    config.enabled = true;
+    g_cvm_mm = mem_init_with_config(config);
+    return g_cvm_mm;
+}
+
+static void cvm_collect_cycles(void) {
+    MemoryManager* mm = cvm_mm();
+    if (mm && mm->cycle_collector)
+        (void)cycle_gc_collect(mm->cycle_collector);
+}
+
+/* `unreclaimed` is what the program itself failed to release: the objects left
+ * after cycle collection but before teardown reclaims them. live_objects is
+ * read after that reclaim, so on its own it cannot reveal a program leak. */
+static void cvm_report_arc_stats(int unreclaimed) {
+    const char* flag = getenv("CASPRIX_CVM_ARC_STATS");
+    ArcStats stats;
+    CycleGCStats gc;
+    MemoryManager* mm;
+    if (!flag || !flag[0] || flag[0] == '0') return;
+    stats = arc_get_stats();
+    mm = g_cvm_mm;
+    gc = (mm && mm->cycle_collector) ? cycle_gc_get_stats(mm->cycle_collector)
+                                     : (CycleGCStats){0};
+    fprintf(stderr,
+            "CVM_ARC_STATS live_objects=%llu live_bytes=%llu allocations=%llu "
+            "releases=%llu collections=%llu suspects=%llu collected=%llu "
+            "unreclaimed=%d\n",
+            (unsigned long long)stats.current_objects,
+            (unsigned long long)stats.current_bytes,
+            (unsigned long long)stats.total_allocations,
+            (unsigned long long)stats.total_releases,
+            (unsigned long long)gc.collections_run,
+            (unsigned long long)gc.suspects_buffered,
+            (unsigned long long)gc.objects_collected, unreclaimed);
+}
+
 CvmState* cvm_state_create(MirModule* module, CvmJitBridge* jit) {
     CvmState* vm = calloc(1, sizeof(CvmState));
     if (!vm) return NULL;
+    if (!cvm_mm()) {
+        free(vm);
+        return NULL;
+    }
     vm->module = module;
     vm->jit    = jit;
     vm->diag   = stderr;
@@ -1610,11 +1968,21 @@ static void cvm_live_alloc_untrack(CvmState* vm, void* obj) {
 }
 
 static void cvm_arc_release_managed(CvmState* vm, void* obj) {
+    MemoryManager* mm;
     if (!obj) return;
     /* MIR ARC_RELEASE / DROP accounts for one ownership action. Always remove
      * the allocation from emergency-cleanup tracking — even if other strong
-     * owners remain — so VM shutdown cannot release foreign references. */
-    (void)arc_release_survived(obj);
+     * owners remain — so VM shutdown cannot release foreign references.
+     *
+     * Ordinary managed releases use mem_arc_release so a surviving scanned
+     * object is registered as a cycle suspect. Destructor, cycle-clear, and
+     * collector-internal child releases stay on arc_release_survived. */
+    mm = cvm_mm();
+    if (!mm) {
+        if (vm) vm->trap_code = 1;
+        return;
+    }
+    mem_arc_release(mm, obj);
     cvm_heap_object_untrack(vm, obj);
 }
 
@@ -1675,6 +2043,20 @@ static CvmClassInfo* cvm_obj_info(void* obj) {
     return hdr ? hdr->info : NULL;
 }
 
+static void cvm_class_dtor(void* obj);
+static void cvm_array_dtor(void* obj);
+
+/* Call before releasing a child whose parent dies. Classes and arrays leave
+ * the VM's tracking from their own destructors; strings and strbufs come from
+ * the shared runtime, which does not know about the VM. */
+static void cvm_untrack_dying_leaf(CvmState* vm, void* child) {
+    const ArcHeader* header = arc_get_header(child);
+    if (!vm || arc_strong_count(child) > 1) return;
+    if (header && (header->destructor == cvm_class_dtor || header->destructor == cvm_array_dtor))
+        return;
+    cvm_heap_object_untrack(vm, child);
+}
+
 /* Break managed edges before white-set finalization:
  * WHITE children are collected (not released); surviving children are released. */
 static void cvm_class_cycle_clear(void* obj, void (*collect_white_child)(void* child)) {
@@ -1697,7 +2079,8 @@ static void cvm_class_cycle_clear(void* obj, void (*collect_white_child)(void* c
             if (collect_white_child) collect_white_child(child);
             continue;
         }
-        if (arc_is_deallocating(child)) continue;
+        if (arc_is_deallocating(child) || arc_strong_count(child) <= 0) continue;
+        cvm_untrack_dying_leaf(hdr->owner_vm, child);
         (void)arc_release_survived(child);
     }
 }
@@ -1731,7 +2114,12 @@ static void cvm_class_dtor(void* obj) {
          * Any remaining child here during cycle finalize would be a bug;
          * skip to avoid UAF. Normal destruction still releases children. */
         if (cycle_finalize) continue;
-        (void)arc_release_survived(child);
+        /* A surviving scanned child can be the last external edge into a
+         * cycle. Ordinary destructor releases therefore use the
+         * collector-aware contract. Cycle finalization skips children
+         * because cycle-clear already broke those edges. */
+        cvm_untrack_dying_leaf(owner_vm, child);
+        mem_arc_release(cvm_mm(), child);
     }
     cvm_class_info_release(info);
 }
@@ -1794,6 +2182,158 @@ static CvmClassInfo* cvm_class_info_get(const char* name, int size,
     return info;
 }
 
+static void cvm_array_scan(void* obj, void (*visit)(void* field_ptr)) {
+    CvmObjHeader* hdr;
+    int64_t len;
+    if (!obj || !visit) return;
+    hdr = *(CvmObjHeader**)obj;
+    if (!hdr || !hdr->info || !hdr->info->n_managed) return;
+    len = *(const int64_t*)((const char*)obj + 8);
+    for (int64_t i = 0; i < len; i++) {
+        void* child = *(void**)((char*)obj + 16 + (size_t)i * sizeof(void*));
+        if (child) visit(child);
+    }
+}
+
+static void cvm_array_cycle_clear(void* obj, void (*collect_white_child)(void* child)) {
+    CvmObjHeader* hdr;
+    int64_t len;
+    if (!obj) return;
+    hdr = *(CvmObjHeader**)obj;
+    if (!hdr || !hdr->info || !hdr->info->n_managed) return;
+    len = *(const int64_t*)((const char*)obj + 8);
+    for (int64_t i = 0; i < len; i++) {
+        void** slot = (void**)((char*)obj + 16 + (size_t)i * sizeof(void*));
+        void* child = *slot;
+        ArcHeader* ch;
+        *slot = NULL;
+        if (!child) continue;
+        ch = arc_get_header(child);
+        if (!ch) continue;
+        if (ch->color == ARC_COLOR_WHITE) {
+            if (collect_white_child) collect_white_child(child);
+            continue;
+        }
+        if (arc_is_deallocating(child) || arc_strong_count(child) <= 0) continue;
+        cvm_untrack_dying_leaf(hdr->owner_vm, child);
+        (void)arc_release_survived(child);
+    }
+}
+
+static void cvm_array_dtor(void* obj) {
+    CvmObjHeader* hdr;
+    CvmClassInfo* info;
+    CvmState* owner_vm;
+    int64_t len;
+    bool cycle_finalize;
+    if (!obj) return;
+    cycle_finalize = arc_is_cycle_finalizing(obj);
+    hdr = *(CvmObjHeader**)obj;
+    if (!hdr) return;
+    info = hdr->info;
+    owner_vm = hdr->owner_vm;
+    hdr->owner_vm = NULL;
+    len = *(const int64_t*)((const char*)obj + 8);
+    *(CvmObjHeader**)obj = NULL;
+    if (owner_vm) {
+        cvm_live_alloc_untrack(owner_vm, obj);
+        cvm_heap_object_untrack(owner_vm, obj);
+    }
+    free(hdr);
+    if (!info) return;
+    if (info->n_managed && !cycle_finalize) {
+        for (int64_t i = 0; i < len; i++) {
+            void** slot = (void**)((char*)obj + 16 + (size_t)i * sizeof(void*));
+            void* child = *slot;
+            *slot = NULL;
+            if (!child) continue;
+            cvm_untrack_dying_leaf(owner_vm, child);
+            mem_arc_release(cvm_mm(), child);
+        }
+    }
+    cvm_class_info_release(info);
+}
+
+static void* cvm_heap_object_alloc_array(CvmState* vm, int64_t length,
+                                         int32_t elem_size,
+                                         bool managed_elements) {
+    CvmClassInfo* info;
+    CvmObjHeader* hdr;
+    void* mem;
+    size_t total_bytes;
+    int managed_flag = managed_elements ? 1 : 0;
+    if (length < 0 || elem_size <= 0 ||
+        (managed_elements && elem_size != (int32_t)sizeof(void*)) ||
+        (uint64_t)length > (SIZE_MAX - 16u) / (size_t)elem_size) {
+        cvm_diag(vm, "[CVM] invalid heap array allocation (len=%lld, elem=%d)\n",
+                 (long long)length, elem_size);
+        vm->trap_code = CVM_TRAP_INVALID_OBJECT_LAYOUT;
+        return NULL;
+    }
+    total_bytes = 16u + (size_t)length * (size_t)elem_size;
+    info = NULL;
+    for (CvmClassInfo* it = g_cvm_class_infos; it; it = it->next) {
+        if (it->name && strcmp(it->name, "$array") == 0 &&
+            it->size == elem_size && it->n_managed == managed_flag) {
+            if (it->object_refs == SIZE_MAX) return NULL;
+            it->object_refs++;
+            info = it;
+            break;
+        }
+    }
+    if (!info) {
+        info = (CvmClassInfo*)calloc(1, sizeof(CvmClassInfo));
+        if (!info) return NULL;
+        info->name = (char*)malloc(7);
+        if (!info->name) { free(info); return NULL; }
+        memcpy(info->name, "$array", 7);
+        info->size = elem_size;
+        info->n_managed = managed_flag;
+        info->object_refs = 1;
+        info->field_offsets = NULL;
+        info->next = g_cvm_class_infos;
+        g_cvm_class_infos = info;
+    }
+    if (managed_elements && length > 0) {
+        mem = arc_alloc_full(total_bytes, cvm_array_dtor, cvm_array_scan);
+        if (mem) arc_set_cycle_clear(mem, cvm_array_cycle_clear);
+    } else {
+        mem = arc_alloc_full(total_bytes, cvm_array_dtor, NULL);
+        if (mem) arc_mark_acyclic(mem);
+    }
+    if (!mem) {
+        cvm_class_info_release(info);
+        return NULL;
+    }
+    hdr = (CvmObjHeader*)calloc(1, sizeof(CvmObjHeader));
+    if (!hdr) {
+        arc_release(mem);
+        cvm_class_info_release(info);
+        return NULL;
+    }
+    hdr->info = info;
+    hdr->owner_vm = vm;
+    *(CvmObjHeader**)mem = hdr;
+    *(int64_t*)((char*)mem + 8) = length;
+    if (vm->heap_obj_count >= vm->heap_obj_cap) {
+        int new_cap = vm->heap_obj_cap ? vm->heap_obj_cap * 2 : 16;
+        void** grown = (void**)realloc(vm->heap_objs, (size_t)new_cap * sizeof(void*));
+        if (!grown) { arc_release(mem); return NULL; }
+        vm->heap_objs = grown;
+        vm->heap_obj_cap = new_cap;
+    }
+    vm->heap_objs[vm->heap_obj_count++] = mem;
+    if (vm->live_alloc_count >= vm->live_alloc_cap) {
+        int new_cap = vm->live_alloc_cap ? vm->live_alloc_cap * 2 : 16;
+        void** grown = (void**)realloc(vm->live_allocs, (size_t)new_cap * sizeof(void*));
+        if (!grown) { cvm_heap_object_untrack(vm, mem); arc_release(mem); return NULL; }
+        vm->live_allocs = grown;
+        vm->live_alloc_cap = new_cap;
+    }
+    vm->live_allocs[vm->live_alloc_count++] = mem;
+    return mem;
+}
+
 static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
                                      const char* class_name,
                                      const int* managed_offsets,
@@ -1818,6 +2358,7 @@ static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
         if (mem) arc_set_cycle_clear(mem, cvm_class_cycle_clear);
     } else if (info) {
         mem = arc_alloc_full(size, cvm_class_dtor, NULL);
+        if (mem) arc_mark_acyclic(mem);
     }
     if (!mem) {
         cvm_class_info_release(info);
@@ -1866,29 +2407,45 @@ static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
 }
 
 void cvm_state_destroy(CvmState* vm) {
+    int unreclaimed;
     if (!vm) return;
-    /* Sever owner_vm back-pointers before any reclaim so destructors that
-     * run after this VM is freed (external owners) never touch it. */
-    for (int i = 0; i < vm->live_alloc_count; i++) {
-        void* obj = vm->live_allocs[i];
-        CvmObjHeader* hdr;
-        if (!obj) continue;
-        hdr = *(CvmObjHeader**)obj;
-        if (hdr && hdr->owner_vm == vm)
-            hdr->owner_vm = NULL;
-    }
+    /* Collect cycles that became unreachable after MIR releases. Residual
+     * objects still owned by this VM remain rooted until the reclaim below.
+     * Keep owner_vm live during teardown collection and emergency reclaim so
+     * cvm_class_cycle_clear and cvm_class_dtor can untrack freed leaf
+     * children (e.g. strings owned solely by a cyclic class) from heap_objs. */
+    cvm_collect_cycles();
+    unreclaimed = vm->live_alloc_count;
     /* Emergency reclaim: one residual ownership per MIR-unaccounted object. */
     while (vm->heap_obj_count > 0) {
         void* obj = vm->heap_objs[vm->heap_obj_count - 1];
+        MemoryManager* mm = cvm_mm();
         vm->heap_obj_count--;
         if (!obj) continue;
-        (void)arc_release_survived(obj);
+        if (!mm) continue;
+        mem_arc_release(mm, obj);
+    }
+    /* Residual releases can drop the last external root of a cycle. */
+    cvm_collect_cycles();
+    /* Sever owner_vm back-pointers on any surviving objects before freeing vm
+     * so destructors that run later (external owners) never touch it. */
+    for (int i = 0; i < vm->live_alloc_count; i++) {
+        void* obj = vm->live_allocs[i];
+        ArcHeader* ah;
+        CvmObjHeader* hdr;
+        if (!obj) continue;
+        ah = arc_get_header(obj);
+        if (!ah || (ah->destructor != cvm_class_dtor && ah->destructor != cvm_array_dtor)) continue;
+        hdr = *(CvmObjHeader**)obj;
+        if (hdr && hdr->owner_vm == vm)
+            hdr->owner_vm = NULL;
     }
     free(vm->heap_objs);
     free(vm->live_allocs);
     free(vm->globals);
     free(vm->profiles);
     free(vm);
+    cvm_report_arc_stats(unreclaimed);
 }
 
 int64_t cvm_run(CvmState* vm, const char* entry, int64_t* args, int n_args) {

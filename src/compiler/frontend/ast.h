@@ -127,6 +127,11 @@ typedef struct TypeInfo {
 // TypeInfo creation and management
 TypeInfo* create_type_info(DataType base);
 TypeInfo* create_parameterized_type(DataType base, TypeInfo* element);
+/* The declared element type of a heap array type, NULL if it is not an array
+ * or does not say. Arrays are spelled `array<T>` (TYPE_ARRAY) or `Array<T>`
+ * (the class name "Array"). Borrowed. */
+const TypeInfo* array_type_element(const TypeInfo* type);
+bool is_array_type(const TypeInfo* type);
 TypeInfo* create_static_array_type(TypeInfo* element, int size);
 TypeInfo* create_vec_type(TypeInfo* element, int dim);
 TypeInfo* create_mat_type(TypeInfo* element, int dim);
@@ -198,6 +203,7 @@ typedef struct Expr Expr;
 typedef struct {
     Expr** elements;
     int element_count;
+    DataType element_type;
 } ArrayLiteralExpr;
 
 typedef struct {
@@ -317,8 +323,12 @@ typedef struct {
     char** captured_vars;      // Names of captured variables
     DataType* captured_types;  // Types of captured variables
     bool* captured_is_mutable; // Per-capture: true if this var is assigned inside the lambda
+    char** captured_class_names; // Class of each TYPE_CLASS capture, else NULL
     int capture_count;
+    bool captures_this;        // Uses the receiver of the enclosing method
     bool has_mutable_capture;  // True if any captured variable is mutated
+    char* reassigned_capture;  // First captured variable assigned outside the lambda
+                               // after it was captured (NULL when there is none)
     int closure_id;            // Unique ID for code generation
 } LambdaExpr;
 
@@ -496,6 +506,7 @@ typedef struct {
     char* name;
     DataType type;
     char* class_name;          // For TYPE_CLASS fields, the specific class name
+    TypeInfo* type_info;       // Function signature or element type (NULL for simple types)
     Expr* default_value;       // Optional default (can be NULL)
     bool is_const;             // True for const fields
     bool is_mutable;           // True for mut fields and legacy mutable fields
@@ -510,6 +521,7 @@ typedef struct {
     int param_count;
     DataType return_type;
     char* return_class_name;   // Specific class when return_type == TYPE_CLASS
+    TypeInfo* return_type_info; // Signature when return_type is a function type (else NULL)
     Stmt* body;
     bool is_constructor;       // True when the method name matches its class name
     bool is_static;            // True for static methods

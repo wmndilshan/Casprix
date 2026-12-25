@@ -364,3 +364,7 @@ nuwan_simd_euclidean_dist_sq:
     vzeroupper
     pop rbx
     ret
+
+%ifidn __OUTPUT_FORMAT__, elf64
+section .note.GNU-stack noalloc noexec nowrite progbits
+%endif

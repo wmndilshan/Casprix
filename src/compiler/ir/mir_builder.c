@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <limits.h>
 
 /* ================================================================
  * Internal helpers
@@ -288,16 +289,17 @@ void mir_build_store(MirBuilder* b, MirValueId ptr, MirValueId value) {
     emit_void(b, inst);
 }
 
-MirValueId mir_build_get_field_ptr(MirBuilder* b, MirValueId base, int field_idx) {
+MirValueId mir_build_get_field_ptr_typed(MirBuilder* b, MirValueId base,
+                                          int field_idx, MirType* result_type) {
     MirType* base_type = mir_function_value_type(b->func, base);
-    MirType* result_type = base_type; /* Simplified — real impl resolves field type */
-
-    /* If base is ptr to struct, get the field type */
-    if (base_type && base_type->kind == MIR_TYPE_PTR &&
-        base_type->as.ptr.pointee && base_type->as.ptr.pointee->kind == MIR_TYPE_STRUCT) {
-        MirType* st = base_type->as.ptr.pointee;
-        if (field_idx < st->as.strct.n_fields) {
-            result_type = mir_type_ptr(b->module, st->as.strct.fields[field_idx]);
+    if (!result_type) {
+        result_type = base_type;
+        if (base_type && base_type->kind == MIR_TYPE_PTR &&
+            base_type->as.ptr.pointee && base_type->as.ptr.pointee->kind == MIR_TYPE_STRUCT) {
+            MirType* st = base_type->as.ptr.pointee;
+            if (field_idx < st->as.strct.n_fields) {
+                result_type = mir_type_ptr(b->module, st->as.strct.fields[field_idx]);
+            }
         }
     }
 
@@ -306,6 +308,10 @@ MirValueId mir_build_get_field_ptr(MirBuilder* b, MirValueId base, int field_idx
     inst->as.gep.field_index = field_idx;
     inst->as.gep.index = MIR_VALUE_NONE;
     return emit(b, inst);
+}
+
+MirValueId mir_build_get_field_ptr(MirBuilder* b, MirValueId base, int field_idx) {
+    return mir_build_get_field_ptr_typed(b, base, field_idx, NULL);
 }
 
 MirValueId mir_build_get_elem_ptr(MirBuilder* b, MirValueId base, MirValueId idx) {
@@ -528,12 +534,14 @@ void mir_build_arc_release(MirBuilder* b, MirValueId ptr) {
     emit_void(b, inst);
 }
 
-MirValueId mir_build_obj_alloc_ex(MirBuilder* b, const char* class_name, int size,
-                                  const int* managed_offsets, int managed_field_count) {
+MirValueId mir_build_obj_alloc_kind(MirBuilder* b, const char* class_name, int size,
+                                    MirAllocKind alloc_kind,
+                                    const int* managed_offsets, int managed_field_count) {
     MirType* ptr_type = mir_type_ptr(b->module, mir_type_i8(b->module));
     MirInst* inst = alloc_inst(b, MIR_OBJ_ALLOC, ptr_type);
     inst->as.obj_alloc.class_name = mir_arena_strdup(b->module->arena, class_name);
     inst->as.obj_alloc.size = size;
+    inst->as.obj_alloc.alloc_kind = alloc_kind;
     inst->as.obj_alloc.managed_field_count = managed_field_count > 0 ? managed_field_count : 0;
     inst->as.obj_alloc.managed_offsets = NULL;
     if (inst->as.obj_alloc.managed_field_count > 0 && managed_offsets) {
@@ -545,8 +553,34 @@ MirValueId mir_build_obj_alloc_ex(MirBuilder* b, const char* class_name, int siz
     return emit(b, inst);
 }
 
+MirValueId mir_build_obj_alloc_ex(MirBuilder* b, const char* class_name, int size,
+                                  const int* managed_offsets, int managed_field_count) {
+    return mir_build_obj_alloc_kind(b, class_name, size, MIR_ALLOC_CLASS,
+                                    managed_offsets, managed_field_count);
+}
+
 MirValueId mir_build_obj_alloc(MirBuilder* b, const char* class_name, int size) {
     return mir_build_obj_alloc_ex(b, class_name, size, NULL, 0);
+}
+
+MirValueId mir_build_array_alloc(MirBuilder* b, int64_t length, int32_t elem_size,
+                                 bool managed_elements) {
+    MirType* ptr_type = mir_type_ptr(b->module, mir_type_i8(b->module));
+    MirInst* inst = alloc_inst(b, MIR_OBJ_ALLOC, ptr_type);
+    inst->as.obj_alloc.class_name = mir_arena_strdup(b->module->arena, "Array");
+    if (length >= 0 && elem_size > 0 &&
+        (uint64_t)length <= ((uint64_t)INT_MAX - 16u) / (uint64_t)elem_size) {
+        inst->as.obj_alloc.size = (int)(16 + length * elem_size);
+    } else {
+        inst->as.obj_alloc.size = 0;
+    }
+    inst->as.obj_alloc.alloc_kind = MIR_ALLOC_ARRAY;
+    inst->as.obj_alloc.managed_field_count = 0;
+    inst->as.obj_alloc.managed_offsets = NULL;
+    inst->as.obj_alloc.array_length = length;
+    inst->as.obj_alloc.array_elem_size = elem_size;
+    inst->as.obj_alloc.managed_elements = managed_elements;
+    return emit(b, inst);
 }
 
 /* ================================================================

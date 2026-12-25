@@ -68,6 +68,15 @@ char*      mir_arena_strdup(MirArena* arena, const char* s);
 typedef uint32_t MirValueId;
 #define MIR_VALUE_NONE  ((MirValueId)0)
 
+/* Allocation category for MIR_OBJ_ALLOC. Backends validate capability
+ * support using this explicit tag rather than guessing from symbol prefixes. */
+typedef enum {
+    MIR_ALLOC_CLASS = 0,
+    MIR_ALLOC_ARRAY = 1,
+    MIR_ALLOC_CLOSURE = 2,
+    MIR_ALLOC_VAR = 3
+} MirAllocKind;
+
 /* ────────────────────────────────────────────────────────────
  * MIR Types — compact type representation for IR
  * ──────────────────────────────────────────────────────────── */
@@ -340,6 +349,10 @@ struct MirInst {
             int size;
             int managed_field_count;
             int* managed_offsets;
+            MirAllocKind alloc_kind;
+            int64_t array_length;
+            int32_t array_elem_size;
+            bool managed_elements;
         } obj_alloc;
 
         /* Struct init */
@@ -409,6 +422,7 @@ typedef struct {
     const char*     name;
     MirType*        type;
     MirValueId      value_id;      /* SSA value for this parameter */
+    bool            is_typed_ptr;  /* pointer parameter has known element stride (e.g. slice data) */
 } MirParam;
 
 struct MirFunction {
@@ -599,6 +613,8 @@ MirValueId mir_build_alloca(MirBuilder* b, MirType* type);
 MirValueId mir_build_load(MirBuilder* b, MirValueId ptr, MirType* type);
 void       mir_build_store(MirBuilder* b, MirValueId ptr, MirValueId value);
 MirValueId mir_build_get_field_ptr(MirBuilder* b, MirValueId base, int field_idx);
+MirValueId mir_build_get_field_ptr_typed(MirBuilder* b, MirValueId base,
+                                          int field_idx, MirType* result_type);
 MirValueId mir_build_get_elem_ptr(MirBuilder* b, MirValueId base, MirValueId idx);
 
 /* Control flow */
@@ -643,6 +659,11 @@ void       mir_build_arc_release(MirBuilder* b, MirValueId ptr);
 MirValueId mir_build_obj_alloc(MirBuilder* b, const char* class_name, int size);
 MirValueId mir_build_obj_alloc_ex(MirBuilder* b, const char* class_name, int size,
                                   const int* managed_offsets, int managed_field_count);
+MirValueId mir_build_array_alloc(MirBuilder* b, int64_t length, int32_t elem_size,
+                                 bool managed_elements);
+MirValueId mir_build_obj_alloc_kind(MirBuilder* b, const char* class_name, int size,
+                                    MirAllocKind alloc_kind,
+                                    const int* managed_offsets, int managed_field_count);
 
 /* Aggregates */
 MirValueId mir_build_struct_init(MirBuilder* b, MirType* type,

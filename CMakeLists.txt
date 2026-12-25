@@ -187,6 +187,7 @@ set(FRONTEND_SOURCES
 
 set(SEMA_SOURCES
     src/compiler/sema/semantic.c
+    src/compiler/sema/sema_strbuf.c
     src/compiler/sema/symtable.c
     src/compiler/sema/ownership_check.c
     src/compiler/sema/escape_analysis.c
@@ -211,6 +212,10 @@ set(MIR_SOURCES
     src/compiler/ir/mir_builder.c
     src/compiler/ir/mir_printer.c
     src/compiler/ir/mir_lower.c
+    src/compiler/ir/mir_lower_ownership.c
+    src/compiler/ir/mir_lower_abi.c
+    src/compiler/ir/mir_lower_strbuf.c
+    src/compiler/ir/mir_lower_closure.c
     src/compiler/ir/mir_opt.c
     src/compiler/ir/mir_consteval.c
     src/compiler/ir/mir_borrow.c
@@ -219,6 +224,7 @@ set(MIR_SOURCES
     src/compiler/ir/mir_liveness.c
     src/compiler/ir/mir_regalloc.c
     src/compiler/ir/mir_x86_64_direct.c
+    src/compiler/ir/mir_x86_64_direct_frame.c
     src/compiler/ir/mir_c_backend.c
     src/compiler/ir/mir_mem2reg.c
     src/compiler/ir/mir_inline.c
@@ -291,22 +297,44 @@ if(BUILD_COMPILER)
     )
 
     # `src/driver/pipeline.c` (inside casprix_compiler) calls into the CVM
-    # engine + JIT bridge for the `--execute` flag. These four runtime sources
-    # provide those symbols. They are compiled directly into the driver
-    # executable (mirroring the GNU Makefile's CVM_EXEC_OBJECTS) rather than
-    # pulled from casprix_runtime — that library is heavier (pthread/ws2_32/
-    # net/llm/…) and is defined later in this file. _GNU_SOURCE (needed by
-    # jit_bridge.c for MAP_ANONYMOUS) comes from casprix_compile_options.
+    # engine + JIT bridge for the `--execute` flag. These runtime sources
+    # provide CVM execution plus the shared ARC/cycle-collector contract.
+    # They are compiled directly into the driver executable (mirroring the
+    # GNU Makefile's CVM_EXEC_OBJECTS) rather than pulled from casprix_runtime
+    # — that library is heavier (pthread/ws2_32/net/llm/…) and is defined
+    # later in this file. _GNU_SOURCE (needed by jit_bridge.c for
+    # MAP_ANONYMOUS) comes from casprix_compile_options.
     set(CASPRIX_CVM_EXEC_SOURCES
-        runtime/vm/cvm_engine.c
-        runtime/vm/jit_bridge.c
-        runtime/io/direct_io.c
-        runtime/io/fast_format.c
-        runtime/memory/arc.c
+        ${CMAKE_SOURCE_DIR}/runtime/vm/cvm_engine.c
+        ${CMAKE_SOURCE_DIR}/runtime/vm/jit_bridge.c
+        ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
+        ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/cycle_gc.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/memory.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/ownership.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/tlocal_heap.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/native_string.c
+        ${CMAKE_SOURCE_DIR}/runtime/memory/native_strbuf.c
     )
 
-    add_executable(casprix src/main.c ${CASPRIX_CVM_EXEC_SOURCES})
-    target_include_directories(casprix PRIVATE ${CMAKE_SOURCE_DIR}/runtime)
+    add_library(casprix_cvm_exec_objs OBJECT ${CASPRIX_CVM_EXEC_SOURCES})
+    target_include_directories(casprix_cvm_exec_objs PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory
+    )
+    target_link_libraries(casprix_cvm_exec_objs PRIVATE
+        casprix_compile_options
+        casprix_include_dirs
+    )
+
+    add_executable(casprix src/main.c $<TARGET_OBJECTS:casprix_cvm_exec_objs>)
+    target_include_directories(casprix PRIVATE
+        ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory
+    )
     target_link_libraries(casprix PRIVATE
         casprix_compiler
         casprix_compile_options
@@ -346,7 +374,7 @@ if(BUILD_RUNTIME)
     endforeach()
 
     # Memory subsystem
-    foreach(_f arc ownership cycle_gc memory gc region refcount tlocal_heap)
+    foreach(_f arc ownership cycle_gc memory gc region refcount tlocal_heap native_class native_string native_strbuf native_array)
         if(EXISTS "${CMAKE_SOURCE_DIR}/runtime/memory/${_f}.c")
             list(APPEND RUNTIME_SOURCES "runtime/memory/${_f}.c")
         endif()
@@ -526,6 +554,47 @@ if(BUILD_RUNTIME)
 
     install(TARGETS casprix_runtime DESTINATION lib)
     install(FILES "${CASPRIX_RUNTIME_METADATA}" DESTINATION lib)
+
+    # Lightweight static runtime archive for compiled native programs that do
+    # not pull in Skia/AI/net/CVM. Located next to the casprix executable so
+    # direct-native and legacy links avoid recompiling runtime C sources on
+    # every invocation.
+    set(CASPRIX_MANAGED_RT_SOURCES
+        runtime/memory/arc.c
+        runtime/memory/cycle_gc.c
+        runtime/memory/ownership.c
+        runtime/memory/memory.c
+        runtime/memory/tlocal_heap.c
+        runtime/memory/native_class.c
+        runtime/memory/native_string.c
+        runtime/memory/native_strbuf.c
+        runtime/memory/native_array.c
+        runtime/object.c
+        src/support/arena.c
+        runtime/stdlib/string_ops.c
+    )
+    add_library(casprix_managed_rt STATIC ${CASPRIX_MANAGED_RT_SOURCES})
+    target_include_directories(casprix_managed_rt PUBLIC
+        ${CMAKE_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/src
+    )
+    target_link_libraries(casprix_managed_rt PUBLIC
+        casprix_compile_options
+        $<$<NOT:$<BOOL:${MSVC}>>:m>
+        $<$<NOT:$<BOOL:${MSVC}>>:pthread>
+    )
+    set_target_properties(casprix_managed_rt PROPERTIES
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+    set(CASPRIX_MANAGED_RT_METADATA
+        "${CMAKE_BINARY_DIR}/libcasprix_managed_rt.a.casprix-sanitizers")
+    file(GENERATE OUTPUT "${CASPRIX_MANAGED_RT_METADATA}"
+        CONTENT "casprix-runtime-v1\nsanitizers=${CASPRIX_SANITIZERS}\nabi=${CASPRIX_RUNTIME_ABI}\n")
+    install(TARGETS casprix_managed_rt DESTINATION lib)
+    install(FILES "${CASPRIX_MANAGED_RT_METADATA}" DESTINATION lib)
 endif()
 
 # ============================================================================

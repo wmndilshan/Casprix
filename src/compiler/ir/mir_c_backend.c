@@ -14,7 +14,33 @@ typedef struct {
     MirBlock* current_block;
     bool had_error;
     bool has_entry;
+    bool uses_managed;
+    unsigned alloc_seq;
 } CBackendData;
+
+static bool c_module_uses_managed(MirModule* module) {
+    MirFunction* func;
+    if (!module) return false;
+    for (func = module->func_list; func; func = func->next_func) {
+        MirBlock* block;
+        for (block = func->block_list; block; block = block->next_block) {
+            MirInst* inst;
+            for (inst = block->first; inst; inst = inst->next) {
+                switch (inst->opcode) {
+                    case MIR_OBJ_ALLOC:
+                    case MIR_CONST_STRING:
+                    case MIR_ARC_RETAIN:
+                    case MIR_ARC_RELEASE:
+                    case MIR_DROP:
+                        return true;
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+    return false;
+}
 
 static bool c_is_pointer_like(MirType* type) {
     if (!type) return false;
@@ -370,6 +396,8 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
     data->module = module;
     data->has_entry = false;
     data->had_error = false;
+    data->uses_managed = c_module_uses_managed(module);
+    data->alloc_seq = 0;
     data->out = fopen(self->config.output_path, "w");
     if (!data->out) return false;
 
@@ -407,12 +435,20 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
         "static uint64_t cpx_int_unary(uint64_t a, unsigned w, bool s, char op) { uint64_t m = cpx_int_mask(w); (void)s; a &= m; return op == '-' ? (UINT64_C(0) - a) & m : (~a) & m; }\n"
         "static int64_t cpx_int_signed_value(uint64_t a, unsigned w) { uint64_t m = cpx_int_mask(w), sign = UINT64_C(1) << (w - 1); a &= m; return (a & sign) ? -1 - (int64_t)(m - a) : (int64_t)a; }\n"
         "\n");
-    /* Managed-object helpers: declarations for ARC; calloc stub for alloc
-     * when not linked against the Casprix runtime. Full runtime linkage is
-     * required for correct retain/release semantics at execution time. */
-    fprintf(data->out, "static void* cpx_obj_alloc(size_t size) { return calloc(1, size); }\n");
-    fprintf(data->out, "void* arc_retain(void* obj);\n");
-    fprintf(data->out, "void arc_release(void* obj);\n\n");
+    /* Managed class objects use the shared native class runtime. The
+     * generated C file must be linked against libcasprix_runtime or the
+     * equivalent runtime sources. A calloc stub is not an ARC implementation.
+     * Scalar programs must not require that runtime: emit-c integer tests
+     * compile generated C with only a print shim. */
+    if (data->uses_managed) {
+        fprintf(data->out, "void* casprix_native_obj_alloc(int32_t size, int32_t n_managed, const int32_t* offsets, const char* name);\n");
+        fprintf(data->out, "void* casprix_native_array_alloc(int64_t length, int32_t elem_size, int32_t managed_elems);\n");
+        fprintf(data->out, "void casprix_native_arc_retain(void* obj);\n");
+        fprintf(data->out, "void casprix_native_arc_release(void* obj);\n");
+        fprintf(data->out, "int casprix_native_collect_cycles(void);\n");
+        fprintf(data->out, "char* casprix_native_str_from_cstr(const char* lit);\n");
+        fprintf(data->out, "static void cpx_collect_at_exit(void) { (void)casprix_native_collect_cycles(); }\n\n");
+    }
     fprintf(data->out, "void nuwan_print_int(int64_t val);\n");
     fprintf(data->out, "void nuwan_print_uint(uint64_t val);\n");
     fprintf(data->out, "void nuwan_print_float(double val);\n");
@@ -450,12 +486,16 @@ static void c_end_module(MirBackend* self) {
             fprintf(data->out, "void %s(void* context) {\n", entry);
             fprintf(data->out, "    (void)context;\n");
             fprintf(data->out, "    __casprix_entry();\n");
+            if (data->uses_managed)
+                fprintf(data->out, "    casprix_native_collect_cycles();\n");
             fprintf(data->out, "}\n");
         } else {
             fprintf(data->out, "int main(int argc, char** argv) {\n");
             fprintf(data->out, "    (void)argc;\n");
             fprintf(data->out, "    (void)argv;\n");
             fprintf(data->out, "    __casprix_entry();\n");
+            if (data->uses_managed)
+                fprintf(data->out, "    casprix_native_collect_cycles();\n");
             fprintf(data->out, "    return 0;\n");
             fprintf(data->out, "}\n");
         }
@@ -469,6 +509,8 @@ static bool c_begin_function(MirBackend* self, MirFunction* func) {
 
     c_emit_signature(data->out, c_function_linkage(func), func);
     fprintf(data->out, " {\n");
+    if (data->uses_managed && func->name && strcmp(func->name, "main") == 0)
+        fprintf(data->out, "    atexit(cpx_collect_at_exit);\n");
     c_emit_locals(data->out, func);
     fprintf(data->out, "    goto bb%u;\n\n", func->entry_block ? func->entry_block->id : 0);
     return true;
@@ -529,9 +571,9 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             fprintf(data->out, "    cpx_v%u = %s;\n", inst->result, inst->as.imm_bool ? "true" : "false");
             break;
         case MIR_CONST_STRING:
-            fprintf(data->out, "    cpx_v%u = (void*)", inst->result);
+            fprintf(data->out, "    cpx_v%u = (void*)casprix_native_str_from_cstr(", inst->result);
             c_emit_escaped_string(data->out, inst->as.imm_string);
-            fprintf(data->out, ";\n");
+            fprintf(data->out, ");\n");
             break;
         case MIR_CONST_FUNC:
             fprintf(data->out, "    cpx_v%u = (void*)&%s;\n", inst->result,
@@ -616,10 +658,52 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             MirType* base_type = mir_function_value_type(func, inst->as.gep.base);
             MirType* elem_type = (base_type && base_type->kind == MIR_TYPE_PTR) ? base_type->as.ptr.pointee : NULL;
             int elem_size;
-            if (elem_type && elem_type->kind == MIR_TYPE_ARRAY)
-                elem_type = elem_type->as.array.elem;
-            elem_size = mir_type_size(elem_type);
-            if (elem_size <= 0) elem_size = 8;
+            int heap_elem_size = 0;
+            if (elem_type && (elem_type->kind == MIR_TYPE_I8 || elem_type->kind == MIR_TYPE_U8)) {
+                MirValueId cur = inst->as.gep.base;
+                for (int hops = 0; hops < 16 && cur != MIR_VALUE_NONE; hops++) {
+                    MirInst* def = NULL;
+                    for (MirBlock* bb = func->block_list; bb && !def; bb = bb->next_block)
+                        for (MirInst* di = bb->first; di; di = di->next)
+                            if (di->result == cur) { def = di; break; }
+                    if (!def) break;
+                    if (def->opcode == MIR_OBJ_ALLOC &&
+                        def->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY) {
+                        heap_elem_size = def->as.obj_alloc.array_elem_size > 0
+                            ? def->as.obj_alloc.array_elem_size : 8;
+                        break;
+                    }
+                    if (def->opcode == MIR_COPY || def->opcode == MIR_MOVE ||
+                        def->opcode == MIR_BORROW || def->opcode == MIR_BORROW_MUT) {
+                        cur = def->as.transfer.source;
+                        continue;
+                    }
+                    if (def->opcode == MIR_GET_ELEM_PTR ||
+                        def->opcode == MIR_GET_FIELD_PTR) {
+                        cur = def->as.gep.base;
+                        continue;
+                    }
+                    if (def->opcode == MIR_LOAD && def->as.mem.ptr != MIR_VALUE_NONE) {
+                        MirValueId found = MIR_VALUE_NONE;
+                        for (MirBlock* bb = func->block_list; bb && found == MIR_VALUE_NONE; bb = bb->next_block)
+                            for (MirInst* st = bb->first; st; st = st->next)
+                                if (st->opcode == MIR_STORE && st->as.mem.ptr == def->as.mem.ptr) {
+                                    found = st->as.mem.value;
+                                    break;
+                                }
+                        if (found != MIR_VALUE_NONE) { cur = found; continue; }
+                    }
+                    break;
+                }
+            }
+            if (heap_elem_size > 0) {
+                elem_size = heap_elem_size;
+            } else {
+                if (elem_type && elem_type->kind == MIR_TYPE_ARRAY)
+                    elem_type = elem_type->as.array.elem;
+                elem_size = mir_type_size(elem_type);
+                if (elem_size <= 0) elem_size = 8;
+            }
             fprintf(data->out, "    cpx_v%u = (void*)((uint8_t*)", inst->result);
             c_emit_value(data->out, func, inst->as.gep.base, NULL);
             fprintf(data->out, " + (");
@@ -627,12 +711,47 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             fprintf(data->out, " * %d));\n", elem_size);
             break;
         }
-        case MIR_OBJ_ALLOC:
-            /* calloc stub for --emit-c only. MIR→C→native rejects this opcode
-             * via MIR_CAP_MIR_C_NATIVE before emission. */
-            fprintf(data->out, "    cpx_v%u = cpx_obj_alloc(%d);\n",
-                    inst->result, inst->as.obj_alloc.size);
+        case MIR_OBJ_ALLOC: {
+            if (inst->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY &&
+                inst->as.obj_alloc.array_elem_size > 0) {
+                fprintf(data->out,
+                        "    cpx_v%u = casprix_native_array_alloc(%lldLL, %d, %d);\n",
+                        inst->result,
+                        (long long)inst->as.obj_alloc.array_length,
+                        inst->as.obj_alloc.array_elem_size,
+                        inst->as.obj_alloc.managed_elements ? 1 : 0);
+                break;
+            }
+            const char* cls = inst->as.obj_alloc.class_name
+                ? inst->as.obj_alloc.class_name : "Object";
+            int count = inst->as.obj_alloc.managed_field_count;
+            MirAllocKind kind = inst->as.obj_alloc.alloc_kind;
+            unsigned id = data->alloc_seq++;
+            int i;
+            if ((kind != MIR_ALLOC_CLASS && kind != MIR_ALLOC_ARRAY &&
+                 kind != MIR_ALLOC_CLOSURE) ||
+                (kind == MIR_ALLOC_CLASS && (!cls[0] || cls[0] == '$' || cls[0] == '_')) ||
+                count < 0 || count > 64) {
+                data->had_error = true;
+                break;
+            }
+            if (count > 0) {
+                fprintf(data->out, "    static const int32_t cpx_off_%u[] = {", id);
+                for (i = 0; i < count; i++) {
+                    fprintf(data->out, "%s%d", i ? ", " : "",
+                            inst->as.obj_alloc.managed_offsets[i]);
+                }
+                fprintf(data->out, "};\n");
+                fprintf(data->out,
+                        "    cpx_v%u = casprix_native_obj_alloc(%d, %d, cpx_off_%u, \"%s\");\n",
+                        inst->result, inst->as.obj_alloc.size, count, id, cls);
+            } else {
+                fprintf(data->out,
+                        "    cpx_v%u = casprix_native_obj_alloc(%d, 0, NULL, \"%s\");\n",
+                        inst->result, inst->as.obj_alloc.size, cls);
+            }
             break;
+        }
         case MIR_CALL:
             callee = mir_module_find_function(data->module, inst->as.call.func_name);
             if (inst->result != MIR_VALUE_NONE) {
@@ -748,18 +867,20 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             fprintf(data->out, ";\n");
             break;
         case MIR_ARC_RETAIN:
-            fprintf(data->out, "    arc_retain(");
+            fprintf(data->out, "    casprix_native_arc_retain(");
             c_emit_value(data->out, func, inst->as.refop.ptr, NULL);
             fprintf(data->out, ");\n");
             break;
         case MIR_ARC_RELEASE:
-            fprintf(data->out, "    arc_release(");
+            fprintf(data->out, "    casprix_native_arc_release(");
             c_emit_value(data->out, func, inst->as.refop.ptr, NULL);
             fprintf(data->out, ");\n");
             break;
         case MIR_DROP:
-            /* Drop elaborates to a strong-release of the owned reference. */
-            fprintf(data->out, "    arc_release(");
+            /* Production lowering emits ARC_RELEASE. DROP remains rejected by
+             * the native capability profiles; emit-c keeps the historical
+             * release elaboration if a DROP instruction is present. */
+            fprintf(data->out, "    casprix_native_arc_release(");
             c_emit_value(data->out, func, inst->as.refop.ptr, NULL);
             fprintf(data->out, ");\n");
             break;

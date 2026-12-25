@@ -9,6 +9,7 @@ typedef struct {
     SymbolTable* symbols;
     int scope_depth;
     DataType current_function_return_type;
+    const TypeInfo* current_return_type_info; // Declared full return type, may be NULL
     DataType* current_lambda_return_type;  // Pointer to active lambda's return_type for inference
     bool in_function;
     bool in_async_function;
@@ -19,6 +20,7 @@ typedef struct {
     char** module_aliases;  // Import aliases available for qualified calls
     int module_alias_count;
     bool in_lvalue;  // True while analysing an assignment target
+    bool mir_backend; /* False when compiling for the legacy AST backend */
     bool in_index_base; /* True while analysing the array of an index expression */
 } SemanticAnalyzer;
 

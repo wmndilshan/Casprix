@@ -178,6 +178,7 @@ Expr* create_array_literal_expr(Expr** elements, int count, int line, int col) {
     expr->column = col;
     expr->as.array_literal.elements = elements;
     expr->as.array_literal.element_count = count;
+    expr->as.array_literal.element_type = TYPE_I32;
     return expr;
 }
 
@@ -482,7 +483,10 @@ void free_expr(Expr* expr) {
             // Free captured variables
             for (int i = 0; i < expr->as.lambda.capture_count; i++) {
                 free(expr->as.lambda.captured_vars[i]);
+                free(expr->as.lambda.captured_class_names[i]);
             }
+            free(expr->as.lambda.captured_class_names);
+            free(expr->as.lambda.reassigned_capture);
             if (expr->as.lambda.captured_vars) {
                 free(expr->as.lambda.captured_vars);
             }
@@ -646,6 +650,7 @@ Expr* clone_expr(const Expr* expr) {
             break;
         case EXPR_ARRAY_LITERAL:
             clone->as.array_literal.element_count = expr->as.array_literal.element_count;
+            clone->as.array_literal.element_type = expr->as.array_literal.element_type;
             if (expr->as.array_literal.elements) {
                 clone->as.array_literal.elements = ALLOCATE(Expr*, expr->as.array_literal.element_count);
                 for (int i = 0; i < expr->as.array_literal.element_count; i++) {
@@ -760,6 +765,7 @@ void free_stmt(Stmt* stmt) {
                 if (stmt->as.class_stmt.fields[i].class_name) {
                     free(stmt->as.class_stmt.fields[i].class_name);
                 }
+                free_type_info(stmt->as.class_stmt.fields[i].type_info);
                 if (stmt->as.class_stmt.fields[i].default_value) {
                     free_expr(stmt->as.class_stmt.fields[i].default_value);
                 }
@@ -771,6 +777,7 @@ void free_stmt(Stmt* stmt) {
             for (int i = 0; i < stmt->as.class_stmt.method_count; i++) {
                 free(stmt->as.class_stmt.methods[i].name);
                 free(stmt->as.class_stmt.methods[i].return_class_name);
+                free_type_info(stmt->as.class_stmt.methods[i].return_type_info);
                 for (int j = 0; j < stmt->as.class_stmt.methods[i].param_count; j++) {
                     free(stmt->as.class_stmt.methods[i].parameters[j].name);
                     if (stmt->as.class_stmt.methods[i].parameters[j].class_name) {
@@ -1254,4 +1261,14 @@ Stmt* create_union_stmt(char* name, UnionField* fields, int field_count, int lin
     stmt->as.union_stmt.fields = fields;
     stmt->as.union_stmt.field_count = field_count;
     return stmt;
+}
+
+bool is_array_type(const TypeInfo* type) {
+    return type && (type->base == TYPE_ARRAY ||
+                    (type->base == TYPE_CLASS && type->type_name &&
+                     strcmp(type->type_name, "Array") == 0));
+}
+
+const TypeInfo* array_type_element(const TypeInfo* type) {
+    return is_array_type(type) ? type->element_type : NULL;
 }

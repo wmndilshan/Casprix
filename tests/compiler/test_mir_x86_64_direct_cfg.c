@@ -539,9 +539,9 @@ static void test_rejections(void) {
     i64 = mir_type_i64(module);
     mir_builder_init(&b, module, func);
     mir_builder_set_block(&b, entry);
-    (void)mir_build_obj_alloc(&b, "Box", 16);
+    (void)mir_build_obj_alloc(&b, "$var", 16);
     mir_build_ret(&b, mir_build_const_int(&b, 1, i64));
-    expect_rejection("managed_reject", module, false, "object.alloc");
+    expect_rejection("managed_reject", module, false, "managed object allocation");
 
     module = main_shell("unknown_op", &func, &entry);
     {

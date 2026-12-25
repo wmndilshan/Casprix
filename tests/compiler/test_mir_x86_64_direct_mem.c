@@ -1296,9 +1296,9 @@ static void test_rejections(void) {
     expect_reject("mem_ptrptr", module, "scalar or pointer");
 
     module = module_with_main(&i64, &b);
-    (void)mir_build_obj_alloc(&b, "Box", 16);
+    (void)mir_build_obj_alloc(&b, "$var", 16);
     mir_build_ret(&b, mir_build_const_int(&b, 1, i64));
-    expect_reject("mem_managed", module, "object.alloc");
+    expect_reject("mem_managed", module, "managed object allocation");
 }
 
 static void test_lifecycle(void) {

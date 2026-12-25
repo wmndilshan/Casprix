@@ -39,7 +39,7 @@ static void test_node_cycle_clear(void* obj, void (*collect_white_child)(void* c
     if (!child) return;
     if (arc_get_header(child)->color == ARC_COLOR_WHITE) {
         if (collect_white_child) collect_white_child(child);
-    } else if (!arc_is_deallocating(child)) {
+    } else if (!arc_is_deallocating(child) && arc_strong_count(child) > 0) {
         arc_release(child);
     }
 }

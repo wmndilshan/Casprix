@@ -13,6 +13,13 @@ set(RUNTIME_TEST_SRCS
     runtime/test_scheduler.c
     runtime/test_networking.c
     runtime/test_arc_gc.c
+    runtime/test_native_class.c
+    runtime/test_native_string.c
+    runtime/test_native_strbuf.c
+    runtime/test_native_array.c
+    runtime/test_array_layout_oracle.c
+    runtime/test_managed_graph.c
+    runtime/test_arc_robust.c
     runtime/benchmark.c
 )
 
@@ -390,42 +397,56 @@ if(BUILD_COMPILER AND BUILD_TESTS AND TARGET casprix_compiler)
         ENVIRONMENT "CASPRIX_SOURCE_ROOT=${CMAKE_SOURCE_DIR};MIR_VERIFY_OUT=${CMAKE_BINARY_DIR}/ctest/mir_verify")
 endif()
 
-# ── CVM + JIT tier-up test ───────────────────────────────────────────────────
-# Tests the register-based MIR interpreter and the JIT bridge (mmap/VirtualAlloc).
-# Links the minimal MIR subsystem (builder + printer + module) plus the new
-# runtime/vm sources.  No lexer/parser/sema needed.
-if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_vm_jit.c")
-    add_executable(test_vm_jit
-        test_vm_jit.c
-        # CVM interpreter + JIT bridge
-        ${CMAKE_SOURCE_DIR}/runtime/vm/cvm_engine.c
-        ${CMAKE_SOURCE_DIR}/runtime/vm/jit_bridge.c
-        ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
-        ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
-        ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
-        # MIR subsystem (builder, printer, optimizer, borrow checker)
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_opt.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_mem2reg.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_inline.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_async.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_consteval.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_borrow.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_backend.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/opt/simd.c
-    )
-    target_include_directories(test_vm_jit PRIVATE
+# Shared source lists for standalone CVM/MIR test executables (avoids
+# repeating the runtime and MIR files per target).
+set(_CASPRIX_MIR_CORE_TEST_SOURCES
+    ${CMAKE_SOURCE_DIR}/src/support/arena.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_opt.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_mem2reg.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_inline.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_async.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_consteval.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_borrow.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_backend.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/opt/simd.c
+)
+set(_CASPRIX_MIR_DIRECT_TEST_SOURCES
+    ${_CASPRIX_MIR_CORE_TEST_SOURCES}
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_backend_caps.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_liveness.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_regalloc.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_x86_64_direct.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_x86_64_direct_frame.c
+)
+
+function(casprix_configure_cvm_test target_name)
+    target_include_directories(${target_name} PRIVATE
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory
     )
-    target_link_libraries(test_vm_jit PRIVATE
+    target_link_libraries(${target_name} PRIVATE
         casprix_compile_options
         casprix_include_dirs
         $<$<NOT:$<BOOL:${MSVC}>>:m>
     )
+endfunction()
+
+# ── CVM + JIT tier-up test ───────────────────────────────────────────────────
+# Tests the register-based MIR interpreter and the JIT bridge (mmap/VirtualAlloc).
+# Links the minimal MIR subsystem (builder + printer + module) plus the shared
+# casprix_cvm_exec_objs object library. No lexer/parser/sema needed.
+if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_vm_jit.c")
+    add_executable(test_vm_jit
+        test_vm_jit.c
+        $<TARGET_OBJECTS:casprix_cvm_exec_objs>
+        ${_CASPRIX_MIR_CORE_TEST_SOURCES}
+    )
+    casprix_configure_cvm_test(test_vm_jit)
     # Win32 needs no extra libs for VirtualAlloc (already in kernel32)
     add_test(NAME CVM_JIT_tierup COMMAND test_vm_jit)
     set_tests_properties(CVM_JIT_tierup PROPERTIES
@@ -436,66 +457,48 @@ endif()
 # Ensure unsupported MIR is rejected consistently by capability checks and
 # both CVM dispatch configurations.
 if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_mir_backend_capabilities.c")
-    set(_cvm_cap_sources
-        compiler/test_mir_backend_capabilities.c
-        ${CMAKE_SOURCE_DIR}/runtime/vm/cvm_engine.c
-        ${CMAKE_SOURCE_DIR}/runtime/vm/jit_bridge.c
-        ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
-        ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
-        ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
-        ${CMAKE_SOURCE_DIR}/runtime/memory/cycle_gc.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_opt.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_mem2reg.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_inline.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_async.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_consteval.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_borrow.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_backend.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_backend_caps.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_liveness.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_regalloc.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_x86_64_direct.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/opt/simd.c)
     foreach(_dispatch IN ITEMS computed_goto switch)
         set(_target test_mir_backend_capabilities_${_dispatch})
-        add_executable(${_target} ${_cvm_cap_sources})
-        target_include_directories(${_target} PRIVATE
-            ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/runtime)
-        target_link_libraries(${_target} PRIVATE casprix_compile_options casprix_include_dirs
-            $<$<NOT:$<BOOL:${MSVC}>>:m>)
         if(_dispatch STREQUAL "switch")
+            add_executable(${_target}
+                compiler/test_mir_backend_capabilities.c
+                ${CASPRIX_CVM_EXEC_SOURCES}
+                ${_CASPRIX_MIR_DIRECT_TEST_SOURCES})
             target_compile_definitions(${_target} PRIVATE CVM_FORCE_SWITCH=1)
+        else()
+            add_executable(${_target}
+                compiler/test_mir_backend_capabilities.c
+                $<TARGET_OBJECTS:casprix_cvm_exec_objs>
+                ${_CASPRIX_MIR_DIRECT_TEST_SOURCES})
         endif()
+        casprix_configure_cvm_test(${_target})
         add_test(NAME CVM_backend_capabilities_${_dispatch} COMMAND ${_target})
         set_tests_properties(CVM_backend_capabilities_${_dispatch} PROPERTIES
             TIMEOUT 30 LABELS "vm;capability")
     endforeach()
-    set(_cvm_support_sources ${_cvm_cap_sources})
-    list(REMOVE_AT _cvm_support_sources 0)
     foreach(_dispatch IN ITEMS computed_goto switch)
         set(_target test_cvm_integer_arithmetic_${_dispatch})
-        add_executable(${_target}
-            compiler/test_cvm_integer_arithmetic.c
-            ${_cvm_support_sources})
-        target_include_directories(${_target} PRIVATE
-            ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/runtime)
-        target_link_libraries(${_target} PRIVATE casprix_compile_options casprix_include_dirs
-            $<$<NOT:$<BOOL:${MSVC}>>:m>)
         if(_dispatch STREQUAL "switch")
+            add_executable(${_target}
+                compiler/test_cvm_integer_arithmetic.c
+                ${CASPRIX_CVM_EXEC_SOURCES}
+                ${_CASPRIX_MIR_DIRECT_TEST_SOURCES})
             target_compile_definitions(${_target} PRIVATE CVM_FORCE_SWITCH=1)
+        else()
+            add_executable(${_target}
+                compiler/test_cvm_integer_arithmetic.c
+                $<TARGET_OBJECTS:casprix_cvm_exec_objs>
+                ${_CASPRIX_MIR_DIRECT_TEST_SOURCES})
         endif()
+        casprix_configure_cvm_test(${_target})
         add_test(NAME ${_target} COMMAND ${_target})
         set_tests_properties(${_target} PROPERTIES TIMEOUT 30 LABELS "vm;integer")
     endforeach()
     add_executable(test_cvm_class_metadata
-        compiler/test_cvm_class_metadata.c ${_cvm_support_sources})
-    target_include_directories(test_cvm_class_metadata PRIVATE
-        ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/runtime)
-    target_link_libraries(test_cvm_class_metadata PRIVATE casprix_compile_options
-        casprix_include_dirs $<$<NOT:$<BOOL:${MSVC}>>:m>)
+        compiler/test_cvm_class_metadata.c
+        $<TARGET_OBJECTS:casprix_cvm_exec_objs>
+        ${_CASPRIX_MIR_DIRECT_TEST_SOURCES})
+    casprix_configure_cvm_test(test_cvm_class_metadata)
     add_test(NAME CVM_class_metadata_identity COMMAND test_cvm_class_metadata)
     set_tests_properties(CVM_class_metadata_identity PROPERTIES
         TIMEOUT 30 LABELS "vm;memory;metadata")
@@ -508,33 +511,10 @@ endif()
 if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_jit_caps.c")
     add_executable(test_jit_caps
         compiler/test_jit_caps.c
-        ${CMAKE_SOURCE_DIR}/runtime/vm/cvm_engine.c
-        ${CMAKE_SOURCE_DIR}/runtime/vm/jit_bridge.c
-        ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
-        ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
-        ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_opt.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_mem2reg.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_inline.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_async.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_consteval.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_borrow.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_backend.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/opt/simd.c
+        $<TARGET_OBJECTS:casprix_cvm_exec_objs>
+        ${_CASPRIX_MIR_CORE_TEST_SOURCES}
     )
-    target_include_directories(test_jit_caps PRIVATE
-        ${CMAKE_SOURCE_DIR}/src
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/runtime
-    )
-    target_link_libraries(test_jit_caps PRIVATE
-        casprix_compile_options
-        casprix_include_dirs
-        $<$<NOT:$<BOOL:${MSVC}>>:m>
-    )
+    casprix_configure_cvm_test(test_jit_caps)
     add_test(NAME JIT_capacity_bailout COMMAND test_jit_caps)
     set_tests_properties(JIT_capacity_bailout PROPERTIES TIMEOUT 60 LABELS "vm;jit")
 endif()
@@ -542,33 +522,10 @@ endif()
 if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_jit_regalloc.c")
     add_executable(test_jit_regalloc
         compiler/test_jit_regalloc.c
-        ${CMAKE_SOURCE_DIR}/runtime/vm/cvm_engine.c
-        ${CMAKE_SOURCE_DIR}/runtime/vm/jit_bridge.c
-        ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
-        ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
-        ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_opt.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_mem2reg.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_inline.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_async.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_consteval.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_borrow.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_backend.c
-        ${CMAKE_SOURCE_DIR}/src/compiler/opt/simd.c
+        $<TARGET_OBJECTS:casprix_cvm_exec_objs>
+        ${_CASPRIX_MIR_CORE_TEST_SOURCES}
     )
-    target_include_directories(test_jit_regalloc PRIVATE
-        ${CMAKE_SOURCE_DIR}/src
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/runtime
-    )
-    target_link_libraries(test_jit_regalloc PRIVATE
-        casprix_compile_options
-        casprix_include_dirs
-        $<$<NOT:$<BOOL:${MSVC}>>:m>
-    )
+    casprix_configure_cvm_test(test_jit_regalloc)
     add_test(NAME JIT_register_allocator COMMAND test_jit_regalloc)
     set_tests_properties(JIT_register_allocator PROPERTIES TIMEOUT 60 LABELS "vm;jit")
 endif()
@@ -577,28 +534,10 @@ foreach(_jt test_jit_trampoline test_jit_selfcall)
     if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/${_jt}.c")
         add_executable(${_jt}
             compiler/${_jt}.c
-            ${CMAKE_SOURCE_DIR}/runtime/vm/cvm_engine.c
-            ${CMAKE_SOURCE_DIR}/runtime/vm/jit_bridge.c
-            ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
-            ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
-            ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
-            ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir.c
-            ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
-            ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
-            ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_opt.c
-            ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_mem2reg.c
-            ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_inline.c
-            ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_async.c
-            ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_consteval.c
-            ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_borrow.c
-            ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_backend.c
-            ${CMAKE_SOURCE_DIR}/src/compiler/opt/simd.c
+            $<TARGET_OBJECTS:casprix_cvm_exec_objs>
+            ${_CASPRIX_MIR_CORE_TEST_SOURCES}
         )
-        target_include_directories(${_jt} PRIVATE
-            ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/runtime)
-        target_link_libraries(${_jt} PRIVATE
-            casprix_compile_options casprix_include_dirs
-            $<$<NOT:$<BOOL:${MSVC}>>:m>)
+        casprix_configure_cvm_test(${_jt})
     endif()
 endforeach()
 if(TARGET test_jit_trampoline)
@@ -641,14 +580,11 @@ endif()
 if(BUILD_COMPILER AND TARGET casprix)
     add_executable(test_frontend_lifecycle
         compiler/test_frontend_lifecycle.c
-        ${CMAKE_SOURCE_DIR}/runtime/vm/cvm_engine.c
-        ${CMAKE_SOURCE_DIR}/runtime/vm/jit_bridge.c
-        ${CMAKE_SOURCE_DIR}/runtime/io/direct_io.c
-        ${CMAKE_SOURCE_DIR}/runtime/io/fast_format.c
-        ${CMAKE_SOURCE_DIR}/runtime/memory/arc.c
+        $<TARGET_OBJECTS:casprix_cvm_exec_objs>
     )
     target_include_directories(test_frontend_lifecycle PRIVATE
         ${CMAKE_SOURCE_DIR}/runtime
+        ${CMAKE_SOURCE_DIR}/runtime/memory
     )
     target_link_libraries(test_frontend_lifecycle PRIVATE
         casprix_compiler
@@ -812,14 +748,73 @@ if(BUILD_COMPILER AND TARGET casprix)
     set_tests_properties(compiler_mir_native_direct_mem PROPERTIES
         TIMEOUT 3600 LABELS "compiler;native;mir;backend")
 
+    add_test(NAME compiler_mir_native_direct_own
+        COMMAND ${CMAKE_COMMAND}
+            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
+            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/mir_native_direct_own
+            -DHOST_WINDOWS=${WIN32}
+            -DNASM_EXE=${CMAKE_ASM_NASM_COMPILER}
+            -DC_COMPILER=${CMAKE_C_COMPILER}
+            -DRUNTIME_LIB=$<TARGET_FILE:casprix_runtime>
+            -DSANITIZER_FLAGS=${CASPRIX_SANITIZER_FLAGS}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_mir_native_direct_own.cmake)
+    if(BUILD_RUNTIME AND TARGET casprix_runtime)
+        set_tests_properties(compiler_mir_native_direct_own PROPERTIES
+            ENVIRONMENT "CASPRIX_RUNTIME_LIB=$<TARGET_FILE:casprix_runtime>;CASPRIX_SOURCE_ROOT=${CMAKE_SOURCE_DIR}")
+    endif()
+    set_tests_properties(compiler_mir_native_direct_own PROPERTIES
+        TIMEOUT 1800 LABELS "compiler;native;mir;backend")
+
+    add_test(NAME compiler_cvm_cycle_reclaim
+        COMMAND ${CMAKE_COMMAND}
+            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/cvm_cycle_reclaim
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_cvm_cycle_reclaim.cmake)
+    set_tests_properties(compiler_cvm_cycle_reclaim PROPERTIES
+        TIMEOUT 120 LABELS "compiler;cvm;mir"
+        ENVIRONMENT "CASPRIX_CVM_ARC_STATS=1")
+
+    find_program(CASPRIX_PYTHON NAMES python3 python py)
+    if(CASPRIX_PYTHON)
+        add_test(NAME compiler_managed_graph_oracle
+            COMMAND ${CASPRIX_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/compiler/managed_graph_oracle.py --self-check)
+        set_tests_properties(compiler_managed_graph_oracle PROPERTIES
+            TIMEOUT 30 LABELS "compiler;runtime")
+        if(TARGET test_managed_graph)
+            add_test(NAME compiler_managed_graph_runtime
+                COMMAND ${CASPRIX_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/compiler/managed_graph_oracle.py
+                    --compare-runtime $<TARGET_FILE:test_managed_graph>)
+            set_tests_properties(compiler_managed_graph_runtime PROPERTIES
+                TIMEOUT 30 LABELS "compiler;runtime")
+            # Random object graphs of every managed kind, "trials:seed".
+            foreach(_fuzz IN ITEMS 50:1 500:2 2500:3)
+                string(REPLACE ":" ";" _fuzz "${_fuzz}")
+                list(GET _fuzz 0 _trials)
+                list(GET _fuzz 1 _seed)
+                add_test(NAME compiler_managed_graph_fuzz_${_trials}
+                    COMMAND ${CASPRIX_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/compiler/managed_graph_oracle.py
+                        --fuzz-runtime $<TARGET_FILE:test_managed_graph>
+                        --random-trials ${_trials} --seed ${_seed})
+                set_tests_properties(compiler_managed_graph_fuzz_${_trials} PROPERTIES
+                    TIMEOUT 300 LABELS "compiler;runtime;managed")
+            endforeach()
+        endif()
+    endif()
+
     if(BUILD_COMPILER)
         file(TO_CMAKE_PATH "${CMAKE_C_COMPILER}" _direct_cfg_cc)
         file(TO_CMAKE_PATH "${CMAKE_ASM_NASM_COMPILER}" _direct_cfg_nasm)
         file(TO_CMAKE_PATH "${CMAKE_BINARY_DIR}/ctest/mir_direct_cfg" _direct_cfg_out)
+        file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/tests/compiler/own_observe.c" _direct_own_observe)
+        file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/runtime" _direct_runtime_inc)
         file(WRITE "${CMAKE_BINARY_DIR}/mir_direct_cfg_paths.h"
             "#define NASM_EXE \"${_direct_cfg_nasm}\"\n"
             "#define CC_EXE \"${_direct_cfg_cc}\"\n"
-            "#define CFG_OUT_DIR \"${_direct_cfg_out}\"\n")
+            "#define CFG_OUT_DIR \"${_direct_cfg_out}\"\n"
+            "#define OWN_OBSERVE \"${_direct_own_observe}\"\n"
+            "#define RUNTIME_INC \"${_direct_runtime_inc}\"\n"
+            "#define SANITIZER_FLAGS \"${CASPRIX_SANITIZER_FLAGS}\"\n")
         add_executable(test_mir_x86_64_direct_cfg
             compiler/test_mir_x86_64_direct_cfg.c)
         target_include_directories(test_mir_x86_64_direct_cfg PRIVATE "${CMAKE_BINARY_DIR}")
@@ -876,6 +871,19 @@ if(BUILD_COMPILER AND TARGET casprix)
         add_test(NAME compiler_mir_x86_64_direct_mem COMMAND test_mir_x86_64_direct_mem)
         set_tests_properties(compiler_mir_x86_64_direct_mem PROPERTIES
             TIMEOUT 900 LABELS "compiler;native;mir;backend")
+        add_executable(test_mir_x86_64_direct_own
+            compiler/test_mir_x86_64_direct_own.c)
+        target_include_directories(test_mir_x86_64_direct_own PRIVATE "${CMAKE_BINARY_DIR}")
+        target_link_libraries(test_mir_x86_64_direct_own PRIVATE
+            casprix_compiler casprix_compile_options casprix_include_dirs
+            $<$<NOT:$<BOOL:${MSVC}>>:m>)
+        add_test(NAME compiler_mir_x86_64_direct_own COMMAND test_mir_x86_64_direct_own)
+        set_tests_properties(compiler_mir_x86_64_direct_own PROPERTIES
+            TIMEOUT 600 LABELS "compiler;native;mir;backend")
+        if(BUILD_RUNTIME AND TARGET casprix_runtime)
+            set_tests_properties(compiler_mir_x86_64_direct_own PROPERTIES
+                ENVIRONMENT "CASPRIX_RUNTIME_LIB=$<TARGET_FILE:casprix_runtime>")
+        endif()
     endif()
 
     # Permanent negative: conditional move then use after join (use-after-move).
@@ -888,6 +896,69 @@ if(BUILD_COMPILER AND TARGET casprix)
             -DEXPECT_REGEX=Use of moved value
             -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_ownership_negative.cmake
     )
+
+    # Table-driven managed-type regressions. Each script is registered as
+    # independent shards (see compiler/case_shard.cmake) with separate output
+    # directories, so `ctest -j` can run them concurrently. All shards
+    # together execute every case.
+    function(add_managed_regression name script shards)
+        math(EXPR last "${shards} - 1")
+        foreach(index RANGE ${last})
+            add_test(NAME compiler_${name}.${index}
+                COMMAND ${CMAKE_COMMAND}
+                    -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+                    -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
+                    -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/${name}_${index}
+                    -DHOST_WINDOWS=${WIN32}
+                    -DSHARD_INDEX=${index}
+                    -DSHARD_COUNT=${shards}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/${script})
+            set_tests_properties(compiler_${name}.${index} PROPERTIES
+                TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend;ownership;managed")
+        endforeach()
+    endfunction()
+
+    add_managed_regression(managed_arrays     check_managed_arrays.cmake     4)
+    add_managed_regression(managed_strings    check_managed_strings.cmake    2)
+    add_managed_regression(managed_strbuf     check_managed_strbuf.cmake     3)
+    add_managed_regression(managed_closures   check_managed_closures.cmake   7)
+    add_managed_regression(managed_lifetimes  check_managed_lifetimes.cmake  6)
+    add_managed_regression(slice_lifetime     check_slice_lifetime.cmake     5)
+    add_managed_regression(explicit_ownership check_explicit_ownership.cmake 4)
+
+    # Random whole programs against a Python model of the language, at -O0 and
+    # -O2: "modes:programs:seeds" runs that many programs for each seed.
+    if(CASPRIX_PYTHON)
+        foreach(_run IN ITEMS "cvm:100:1 101" "direct:8:1 9" "spill:8:1 9" "native:8:1 9")
+            string(REPLACE ":" ";" _run "${_run}")
+            list(GET _run 0 _mode)
+            list(GET _run 1 _programs)
+            list(GET _run 2 _seeds)
+            separate_arguments(_seeds)
+            foreach(_seed IN LISTS _seeds)
+                add_test(NAME compiler_managed_program_fuzz_${_mode}.${_seed}
+                    COMMAND ${CASPRIX_PYTHON}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/compiler/managed_program_fuzz.py
+                        $<TARGET_FILE:casprix> --modes ${_mode} --seed ${_seed}
+                        --programs ${_programs}
+                        --output ${CMAKE_BINARY_DIR}/ctest/program_fuzz_${_mode}_${_seed})
+                set_tests_properties(compiler_managed_program_fuzz_${_mode}.${_seed} PROPERTIES
+                    TIMEOUT 900 LABELS "compiler;native;mir;cvm;backend;ownership;managed")
+            endforeach()
+        endforeach()
+    endif()
+
+    if(BUILD_RUNTIME AND TARGET casprix_runtime)
+        add_test(NAME compiler_runtime_packaging
+            COMMAND ${CMAKE_COMMAND}
+                -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+                -DFULL_RUNTIME_LIB=$<TARGET_FILE:casprix_runtime>
+                -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/runtime_packaging
+                -DHOST_WINDOWS=${WIN32}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_runtime_packaging.cmake)
+        set_tests_properties(compiler_runtime_packaging PROPERTIES
+            TIMEOUT 300 LABELS "compiler;toolchain;native;packaging")
+    endif()
 
     # Disable tests that require the Skia GUI framework when it is not built
     if(NOT ENABLE_SKIA_GUI)

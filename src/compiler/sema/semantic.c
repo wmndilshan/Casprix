@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "compiler/sema/semantic.h"
+#include "compiler/sema/sema_strbuf.h"
 #include "compiler/sema/escape_analysis.h"
 #include "compiler/sema/drop_planner.h"
 #include "compiler/sema/ownership_check.h"
@@ -59,6 +60,7 @@ void init_semantic_analyzer(SemanticAnalyzer* analyzer) {
     init_symbol_table(analyzer->symbols);
     analyzer->scope_depth = 0;
     analyzer->current_function_return_type = TYPE_VOID;
+    analyzer->current_return_type_info = NULL;
     analyzer->current_lambda_return_type = NULL;
     analyzer->in_function = false;
     analyzer->in_async_function = false;
@@ -70,6 +72,7 @@ void init_semantic_analyzer(SemanticAnalyzer* analyzer) {
     analyzer->module_alias_count = 0;
     analyzer->in_lvalue = false;
     analyzer->in_index_base = false;
+    analyzer->mir_backend = true;
     init_closure_analyzer();
 
     /* Initialize memory-model analysis subsystems */
@@ -167,41 +170,260 @@ static TypeInfo* build_function_type_info_ex(DataType* param_types, int param_co
     return info;
 }
 
-static TypeInfo* build_function_type_info_from_params(Parameter* params, int param_count,
-                                                      DataType return_type) {
+/* Full type of a declared parameter, including class name or signature. */
+static TypeInfo* parameter_type_info(const Parameter* param) {
+    if (param->type_info) return clone_type_info(param->type_info);
+    if (param->class_name) return create_named_type(param->type, param->class_name);
+    return create_type_info(param->type);
+}
+
+/* Takes ownership of `return_type`. */
+static TypeInfo* build_function_type_info_from_params(const Parameter* params, int param_count,
+                                                      TypeInfo* return_type) {
     TypeInfo* info = create_type_info(TYPE_FUNC);
     info->param_count = param_count;
     if (param_count > 0) {
         info->param_types = ALLOCATE(TypeInfo*, param_count);
-        for (int i = 0; i < param_count; i++) {
-            info->param_types[i] = create_type_info(params[i].type);
-        }
+        for (int i = 0; i < param_count; i++)
+            info->param_types[i] = parameter_type_info(&params[i]);
     }
-    info->return_type = create_type_info(return_type);
+    info->return_type = return_type;
     return info;
 }
 
-/* Copy a `lambda(P...) -> R` signature (parsed into a TypeInfo) onto a
- * function-typed variable/parameter symbol, so a call through that binding is
- * arity- and (loosely) type-checked against the declared signature rather than
- * defaulting to zero parameters. */
+/* The signature of a function symbol or function-typed binding. Caller frees. */
+static TypeInfo* symbol_function_type(const Symbol* symbol) {
+    if (symbol->fn_type) return clone_type_info(symbol->fn_type);
+    return build_function_type_info_ex(symbol->param_types, symbol->param_count,
+                                       symbol->return_type, symbol->return_type_info);
+}
+
+/* Give a function-typed binding its signature, so a call through it is checked
+ * against the declared parameters and return type. */
 static void apply_fn_signature_to_symbol(Symbol* symbol, const TypeInfo* fn_info) {
+    TypeInfo* copy;
     if (!symbol || !fn_info || fn_info->base != TYPE_FUNC) return;
 
-    if (symbol->param_types) {
-        free(symbol->param_types);
-        symbol->param_types = NULL;
+    copy = clone_type_info(fn_info); /* `fn_info` may belong to `symbol` */
+    if (symbol->fn_type) free_type_info(symbol->fn_type);
+    symbol->fn_type = copy;
+    symbol->return_type_info = copy->return_type;
+    symbol->return_type = copy->return_type ? copy->return_type->base : TYPE_VOID;
+
+    free(symbol->param_types);
+    symbol->param_types = NULL;
+    symbol->param_count = copy->param_count;
+    if (copy->param_count > 0) {
+        symbol->param_types = ALLOCATE(DataType, copy->param_count);
+        for (int i = 0; i < copy->param_count; i++)
+            symbol->param_types[i] = copy->param_types && copy->param_types[i]
+                ? copy->param_types[i]->base : TYPE_ERROR;
     }
-    symbol->param_count = fn_info->param_count;
-    if (fn_info->param_count > 0) {
-        symbol->param_types = ALLOCATE(DataType, fn_info->param_count);
-        for (int i = 0; i < fn_info->param_count; i++) {
-            symbol->param_types[i] = fn_info->param_types && fn_info->param_types[i]
-                ? fn_info->param_types[i]->base
-                : TYPE_ERROR;
+}
+
+/* Records what callers need to know about a declared function. */
+static void record_function_signature(Symbol* symbol, const FunctionStmt* func) {
+    if (!symbol || symbol->kind != SYMBOL_FUNCTION) return;
+    if (func->return_type_info) symbol->return_type_info = func->return_type_info;
+    if (!symbol->fn_type)
+        symbol->fn_type = build_function_type_info_from_params(
+            func->parameters, func->param_count,
+            func->return_type_info ? clone_type_info(func->return_type_info)
+                                   : create_type_info(func->return_type));
+    if (func->param_count > 0 && !symbol->param_ownerships) {
+        symbol->param_ownerships = ALLOCATE(OwnershipMode, func->param_count);
+        for (int i = 0; i < func->param_count; i++)
+            symbol->param_ownerships[i] = func->parameters[i].ownership;
+    }
+}
+
+/* Function values are called through their static signature, so two function
+ * types are interchangeable only when every parameter and the result agree. */
+static bool function_types_match(const TypeInfo* from, const TypeInfo* to) {
+    if (!from || !to) return true; /* not known statically; checked at the call */
+    if (from->base != to->base) return false;
+    if (from->base == TYPE_CLASS)
+        return !from->type_name || !to->type_name ||
+               strcmp(from->type_name, to->type_name) == 0;
+    if (from->base != TYPE_FUNC) return true;
+    if (from->param_count != to->param_count) return false;
+    for (int i = 0; i < from->param_count; i++)
+        if (!function_types_match(from->param_types[i], to->param_types[i])) return false;
+    return function_types_match(from->return_type, to->return_type);
+}
+
+/* Reports a function value whose signature differs from its destination. */
+static bool check_function_value(const Expr* value, const TypeInfo* target) {
+    if (!value || value->data_type != TYPE_FUNC || !target || target->base != TYPE_FUNC ||
+        function_types_match(value->type_info, target))
+        return true;
+    report_type_error(value->line, value->column,
+                      "Function value has a different signature than its destination");
+    return false;
+}
+
+/* The element type of an array or slice expression, or NULL when nothing says
+ * what it holds (a plain `Array`), which means int. Borrowed. */
+static const TypeInfo* array_element_info(SemanticAnalyzer* analyzer, const Expr* array) {
+    if (!array) return NULL;
+    if (array->type == EXPR_ARRAY_LITERAL)
+        return array->type_info ? array->type_info->element_type : NULL;
+    if (array->type == EXPR_INDEX && array->data_type == TYPE_SLICE)
+        return array_element_info(analyzer, array->as.index.array);
+    if (array->type == EXPR_VARIABLE && array->as.variable.name) {
+        Symbol* sym = lookup_symbol(analyzer->symbols, array->as.variable.name);
+        if (!sym) return NULL;
+        if (sym->type == TYPE_STATIC_ARRAY)
+            return sym->array_type_info ? sym->array_type_info->element_type : NULL;
+        return sym->heap_elem_info;
+    }
+    return array_type_element(array->type_info);
+}
+
+/* Managed arrays are packed, so reading one with another element type would use
+ * the wrong stride. */
+static bool same_element_type(const TypeInfo* a, const TypeInfo* b) {
+    DataType x = a ? a->base : TYPE_INT;
+    DataType y = b ? b->base : TYPE_INT;
+    if (x != y) return type_int_rank(x) >= 0 && type_int_rank(x) == type_int_rank(y) &&
+                       type_is_unsigned(x) == type_is_unsigned(y);
+    if (is_array_type(a) && is_array_type(b))
+        return same_element_type(a->element_type, b->element_type);
+    if (x == TYPE_CLASS)
+        return !a->type_name || !b->type_name || strcmp(a->type_name, b->type_name) == 0;
+    return x != TYPE_FUNC || function_types_match(a, b);
+}
+
+/* An array literal takes the declared element type when only the width of its
+ * integers differs, or when it is empty. */
+static void adopt_element_type(Expr* value, const TypeInfo* element) {
+    ArrayLiteralExpr* literal = &value->as.array_literal;
+    if (value->type != EXPR_ARRAY_LITERAL || !element || !value->type_info) return;
+    if (literal->element_count > 0 &&
+        (!type_is_integer(literal->element_type) || !type_is_integer(element->base)))
+        return;
+    for (int i = 0; i < literal->element_count; i++)
+        if (!types_compatible(literal->elements[i]->data_type, element->base)) return;
+    literal->element_type = element->base;
+    free_type_info(value->type_info);
+    value->type_info = create_parameterized_type(TYPE_ARRAY, clone_type_info(element));
+}
+
+static bool is_array_value(const Expr* value) {
+    return value->data_type == TYPE_ARRAY ||
+           (value->data_type == TYPE_CLASS && value->class_name &&
+            strcmp(value->class_name, "Array") == 0);
+}
+
+/* Checks what base types alone do not say: the class of an object, the
+ * elements of an array and the signature of a function value. Compiled code
+ * relies on all three for its memory layout. */
+static bool check_value_type(SemanticAnalyzer* analyzer, Expr* value, const TypeInfo* target) {
+    char msg[256];
+    if (!value || value->data_type == TYPE_ERROR || !target) return true;
+    if (target->base == TYPE_FUNC) return check_function_value(value, target);
+
+    if (is_array_type(target)) {
+        if (!is_array_value(value)) {
+            if (value->data_type != TYPE_CLASS || !value->class_name ||
+                !lookup_class(analyzer->symbols, value->class_name))
+                return true;
+            snprintf(msg, sizeof(msg), "Expected an array, got '%s'", value->class_name);
+        } else {
+            const TypeInfo* from;
+            adopt_element_type(value, target->element_type);
+            from = array_element_info(analyzer, value);
+            if (!analyzer->mir_backend || same_element_type(from, target->element_type))
+                return true;
+            snprintf(msg, sizeof(msg), "Array element type mismatch (expected %s, got %s)",
+                     datatype_to_string(target->element_type ? target->element_type->base : TYPE_INT),
+                     datatype_to_string(from ? from->base : TYPE_INT));
         }
+        report_type_error(value->line, value->column, msg);
+        return false;
     }
-    symbol->return_type = fn_info->return_type ? fn_info->return_type->base : TYPE_VOID;
+
+    if (target->base == TYPE_CLASS && target->type_name && value->data_type == TYPE_CLASS &&
+        value->class_name && strcmp(value->class_name, target->type_name) != 0) {
+        ClassSymbol* to = lookup_class(analyzer->symbols, target->type_name);
+        /* Traits, enums and generic parameters have their own rules. */
+        if (!to || to->is_enum ||
+            is_subclass_of(lookup_class(analyzer->symbols, value->class_name), to))
+            return true;
+        snprintf(msg, sizeof(msg), "Expected '%s', got '%s'", target->type_name, value->class_name);
+        report_type_error(value->line, value->column, msg);
+        return false;
+    }
+    return true;
+}
+
+/* Records on `symbol` what the array or slice `value` holds. */
+static void bind_array_element(SemanticAnalyzer* analyzer, Symbol* symbol, const Expr* value) {
+    const TypeInfo* element = array_element_info(analyzer, value);
+    TypeInfo* copy;
+    if (!element) return;
+    copy = clone_type_info(element); /* `element` may belong to `symbol` itself */
+    if (symbol->heap_elem_info) free_type_info(symbol->heap_elem_info);
+    symbol->heap_elem_info = copy;
+    symbol->has_heap_array_elem_type = true;
+    symbol->heap_array_elem_type = element->base;
+}
+
+/* Gives a binding or expression of element type its class or signature. */
+static void apply_element_to_symbol(SemanticAnalyzer* analyzer, Symbol* symbol,
+                                    const TypeInfo* element) {
+    if (!symbol || !element) return;
+    if (element->base == TYPE_CLASS && element->type_name)
+        symbol->class_info = lookup_class(analyzer->symbols, element->type_name);
+    else if (element->base == TYPE_FUNC)
+        apply_fn_signature_to_symbol(symbol, element);
+}
+
+/* TypeInfo describing the value of an analyzed expression. Caller frees. */
+static TypeInfo* expression_type_info(const Expr* expr) {
+    if (expr->type_info &&
+        (expr->type_info->base == TYPE_FUNC || is_array_type(expr->type_info)))
+        return clone_type_info(expr->type_info);
+    if (expr->data_type == TYPE_CLASS && expr->class_name)
+        return create_named_type(TYPE_CLASS, expr->class_name);
+    return create_type_info(expr->data_type);
+}
+
+/* A binding declared as an array holds the declared elements, or int. */
+static void declare_array_element(Symbol* symbol, const char* class_name, const TypeInfo* type) {
+    const TypeInfo* element = array_type_element(type);
+    if (!element && symbol->type != TYPE_ARRAY &&
+        !(symbol->type == TYPE_CLASS && class_name && strcmp(class_name, "Array") == 0))
+        return;
+    if (symbol->heap_elem_info) free_type_info(symbol->heap_elem_info);
+    symbol->heap_elem_info = element ? clone_type_info(element) : create_type_info(TYPE_INT);
+    symbol->has_heap_array_elem_type = true;
+    symbol->heap_array_elem_type = symbol->heap_elem_info->base;
+}
+
+/* Binds a declared parameter in the current scope with everything calls and
+ * member accesses through it need. Returns false for a duplicate name. */
+static bool declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param) {
+    Symbol* symbol;
+    if (!param->name) return true;
+    if (!add_symbol(analyzer->symbols, param->name, SYMBOL_PARAMETER, param->type,
+                    analyzer->scope_depth))
+        return false;
+    symbol = lookup_symbol(analyzer->symbols, param->name);
+    symbol->is_initialized = true;
+    symbol->param_ownership = param->ownership;
+    if (param->ownership == OWNERSHIP_BORROW) symbol->is_mutable = false;
+    if (param->type == TYPE_SLICE) {
+        symbol->has_heap_array_elem_type = true;
+        symbol->heap_array_elem_type = param->type_info && param->type_info->element_type
+            ? param->type_info->element_type->base : TYPE_INT;
+    }
+    declare_array_element(symbol, param->class_name, param->type_info);
+    if (param->type == TYPE_CLASS && param->class_name)
+        symbol->class_info = lookup_class(analyzer->symbols, param->class_name);
+    if (param->type == TYPE_FUNC && param->type_info)
+        apply_fn_signature_to_symbol(symbol, param->type_info);
+    return true;
 }
 
 static void clear_symbol_closure_info(Symbol* symbol) {
@@ -345,6 +567,12 @@ static void analyze_binary_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     DataType right_type = binary->right->data_type;
     
     if (left_type == TYPE_ERROR || right_type == TYPE_ERROR) {
+        expr->data_type = TYPE_ERROR;
+        return;
+    }
+    if (left_type == TYPE_STRBUF || right_type == TYPE_STRBUF) {
+        report_type_error(expr->line, expr->column,
+            "Operators are not defined on strbuf (use append() or to_string())");
         expr->data_type = TYPE_ERROR;
         return;
     }
@@ -592,8 +820,10 @@ static void analyze_variable_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         return;
     }
 
-    /* Verify ownership/borrowing validity */
-    if (!check_ownership_valid(&g_ownership_ctx, var->name, expr->line)) {
+    /* Verify ownership/borrowing validity. Whole-variable assignment targets
+     * are exempt because reassignment reinitializes a moved/dropped binding. */
+    if (!(analyzer->in_lvalue && !analyzer->in_index_base) &&
+        !check_ownership_valid(&g_ownership_ctx, var->name, expr->line)) {
         // Error reported by check_ownership_valid
         expr->data_type = TYPE_ERROR;
         return;
@@ -604,10 +834,7 @@ static void analyze_variable_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         if (expr->type_info) {
             free_type_info(expr->type_info);
         }
-        expr->type_info = build_function_type_info_ex(symbol->param_types,
-                                                     symbol->param_count,
-                                                     symbol->return_type,
-                                                     symbol->return_type_info);
+        expr->type_info = symbol_function_type(symbol);
         return;
     }
 
@@ -652,14 +879,14 @@ static void analyze_variable_expr(SemanticAnalyzer* analyzer, Expr* expr) {
 
     expr->data_type = symbol->type;
 
+    if (symbol->type == TYPE_CLASS && symbol->heap_elem_info && !expr->class_name)
+        expr->class_name = strdup("Array");
+
     if (symbol->type == TYPE_FUNC) {
         if (expr->type_info) {
             free_type_info(expr->type_info);
         }
-        expr->type_info = build_function_type_info_ex(symbol->param_types,
-                                                     symbol->param_count,
-                                                     symbol->return_type,
-                                                     symbol->return_type_info);
+        expr->type_info = symbol_function_type(symbol);
     }
 
     // If it's a class type, propagate the class name
@@ -671,6 +898,96 @@ static void analyze_variable_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     }
 }
 
+static bool is_borrow_expr(const Expr* e) {
+    return e && e->type == EXPR_UNARY && e->as.unary.operator == TOKEN_BITAND;
+}
+
+/* The binding that `&x` borrows for the duration of a call, or NULL. */
+static const char* temporary_borrow_name(const Expr* arg) {
+    if (!is_borrow_expr(arg) || arg->data_type == TYPE_ERROR) return NULL;
+    const Expr* place = arg->as.unary.operand;
+    return place && place->type == EXPR_VARIABLE ? place->as.variable.name : NULL;
+}
+
+/* One rule for functions, methods, constructors and static methods: does the
+ * argument supply the ownership the parameter asks for? */
+static bool check_argument_ownership(SemanticAnalyzer* analyzer, Expr* arg,
+                                     OwnershipMode wanted, DataType param_type,
+                                     bool callee_is_extern) {
+    Symbol* borrowed = NULL; /* set when the argument is itself a borrowed parameter */
+    char msg[256];
+
+    if (arg->type == EXPR_VARIABLE && arg->as.variable.name) {
+        Symbol* sym = lookup_symbol(analyzer->symbols, arg->as.variable.name);
+        if (sym && sym->kind == SYMBOL_PARAMETER && sym->param_ownership != OWNERSHIP_OWNED)
+            borrowed = sym;
+    }
+
+    if (wanted == OWNERSHIP_BORROW_MUT) {
+        if ((is_borrow_expr(arg) && arg->as.unary.is_mut) ||
+            (borrowed && borrowed->param_ownership == OWNERSHIP_BORROW_MUT))
+            return true;
+        report_semantic_error(arg->line, arg->column,
+            "Mutable borrow parameter requires '&mut <place>' or a '&mut' parameter");
+        return false;
+    }
+    if (wanted == OWNERSHIP_BORROW) {
+        if (is_borrow_expr(arg) || borrowed) return true;
+        report_semantic_error(arg->line, arg->column,
+            "Borrowed parameter requires '&<place>' or a borrowed parameter");
+        return false;
+    }
+    if (param_type == TYPE_CLASS || param_type == TYPE_STRING || param_type == TYPE_STRBUF) {
+        if (is_borrow_expr(arg)) {
+            report_semantic_error(arg->line, arg->column,
+                "Cannot pass borrowed reference to owning parameter");
+            return false;
+        }
+        if (borrowed) {
+            snprintf(msg, sizeof(msg), "Cannot move or transfer borrowed reference '%s'",
+                     arg->as.variable.name);
+            report_semantic_error(arg->line, arg->column, msg);
+            return false;
+        }
+    } else if (callee_is_extern && borrowed &&
+               (borrowed->type == TYPE_CLASS || borrowed->type == TYPE_STRING ||
+                borrowed->type == TYPE_STRBUF)) {
+        snprintf(msg, sizeof(msg), "Cannot pass borrowed reference '%s' to extern function",
+                 arg->as.variable.name);
+        report_semantic_error(arg->line, arg->column, msg);
+        return false;
+    }
+    return true;
+}
+
+/* A method that returns a function value also has to say how to call it. */
+static void set_function_result_type(Expr* expr, const MethodSymbol* method) {
+    if (method->return_type != TYPE_FUNC || !method->fn_type) return;
+    if (expr->type_info) free_type_info(expr->type_info);
+    expr->type_info = clone_type_info(method->fn_type->return_type);
+}
+
+/* Ownership half of a method, constructor or static-method call. The argument
+ * expressions are already analyzed; borrows they opened end with the call. */
+static bool check_method_argument_ownership(SemanticAnalyzer* analyzer, Expr** args,
+                                            int count, const MethodSymbol* method) {
+    bool ok = true;
+    for (int i = 0; i < count; i++) {
+        if (!args[i] || args[i]->data_type == TYPE_ERROR) continue;
+        if (method->fn_type &&
+            !check_value_type(analyzer, args[i], method->fn_type->param_types[i]))
+            ok = false;
+        if (!check_argument_ownership(analyzer, args[i], method->param_ownerships[i],
+                                      method->param_types[i], false))
+            ok = false;
+    }
+    for (int i = 0; i < count; i++) {
+        const char* name = temporary_borrow_name(args[i]);
+        if (name) release_borrow(&g_ownership_ctx, name);
+    }
+    return ok;
+}
+
 static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     CallExpr* call = &expr->as.call;
     Symbol* callee_symbol = NULL;
@@ -678,6 +995,83 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
 
     if (!call->callee) {
         expr->data_type = TYPE_ERROR;
+        return;
+    }
+
+    if (call->callee->type == EXPR_VARIABLE &&
+        sema_is_strbuf_constructor(call->callee->as.variable.name) &&
+        !lookup_symbol(analyzer->symbols, call->callee->as.variable.name)) {
+        for (int i = 0; i < call->arg_count; i++)
+            analyze_expr(analyzer, call->arguments[i]);
+        sema_check_strbuf_constructor(analyzer, expr);
+        return;
+    }
+
+    if (call->callee->type == EXPR_VARIABLE &&
+        call->callee->as.variable.name &&
+        strcmp(call->callee->as.variable.name, "drop") == 0) {
+        if (call->arg_count != 1 || !call->arguments[0]) {
+            report_semantic_error(expr->line, expr->column,
+                "drop(...) expects exactly one argument");
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        Expr* arg = call->arguments[0];
+        if (arg->type != EXPR_VARIABLE || !arg->as.variable.name) {
+            report_semantic_error(arg->line, arg->column,
+                "drop(...) requires an owned variable binding");
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        const char* name = arg->as.variable.name;
+        Symbol* sym = lookup_symbol(analyzer->symbols, name);
+        if (!sym) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Undefined variable '%s'", name);
+            report_semantic_error(arg->line, arg->column, msg);
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        if (sym->kind == SYMBOL_PARAMETER && sym->param_ownership != OWNERSHIP_OWNED) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Cannot drop borrowed parameter '%s'", name);
+            report_semantic_error(arg->line, arg->column, msg);
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        if (ownership_borrow_target(&g_ownership_ctx, name) != NULL) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Cannot drop borrowed reference '%s'", name);
+            report_semantic_error(arg->line, arg->column, msg);
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        if (ownership_is_borrowed(&g_ownership_ctx, name)) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Cannot drop '%s' while borrowed", name);
+            report_semantic_error(arg->line, arg->column, msg);
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        if (sym->type != TYPE_CLASS && sym->type != TYPE_STRING &&
+            sym->type != TYPE_STRBUF && sym->type != TYPE_ARRAY &&
+            !(sym->type == TYPE_FUNC && analyzer->mir_backend)) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "drop(...) requires a managed value (got %s)",
+                     type_to_string(sym->type));
+            report_type_error(arg->line, arg->column, msg);
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        analyze_expr(analyzer, arg);
+        if (arg->data_type == TYPE_ERROR) {
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+        mark_moved(&g_ownership_ctx, name, expr->line);
+        expr->data_type = TYPE_VOID;
+        expr->class_name = NULL;
         return;
     }
 
@@ -747,6 +1141,10 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         supported_callable = true;
     }
 
+    /* The MIR backends represent every function value as one managed closure
+     * object, so any expression of function type can be called. */
+    if (analyzer->mir_backend) supported_callable = true;
+
     if (!supported_callable && call->name) {
         Symbol* direct_symbol = lookup_symbol(analyzer->symbols, call->name);
         if (direct_symbol && direct_symbol->kind == SYMBOL_FUNCTION) {
@@ -779,6 +1177,8 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     }
 
     bool has_error = false;
+    OwnershipMode* param_owns = (callee_symbol && callee_symbol->kind == SYMBOL_FUNCTION)
+        ? callee_symbol->param_ownerships : NULL;
     for (int i = 0; i < call->arg_count; i++) {
         if (!call->arguments[i]) {
             has_error = true;
@@ -786,7 +1186,7 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         }
         
         analyze_expr(analyzer, call->arguments[i]);
-        
+
         if (call->arguments[i]->data_type == TYPE_ERROR) {
             has_error = true;
             continue;
@@ -796,6 +1196,13 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         if (signature->param_types && signature->param_types[i]) {
             expected_type = signature->param_types[i]->base;
         }
+        OwnershipMode expected_own = (param_owns && i < callee_symbol->param_count)
+            ? param_owns[i] : OWNERSHIP_OWNED;
+
+        if (!check_argument_ownership(analyzer, call->arguments[i], expected_own,
+                                      expected_type,
+                                      callee_symbol && callee_symbol->is_extern))
+            has_error = true;
 
         if (expected_type != TYPE_ERROR &&
             !types_compatible(call->arguments[i]->data_type, expected_type)) {
@@ -816,13 +1223,20 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
          * Reject it here with a clear message rather than miscompiling.
          * (Direct calls of capturing closures, and binding/reassigning them,
          * are supported — see the mutable-capture work.) */
-        if (expected_type == TYPE_FUNC &&
+        if (signature->param_types &&
+            !check_value_type(analyzer, call->arguments[i], signature->param_types[i]))
+            has_error = true;
+        if (!analyzer->mir_backend && expected_type == TYPE_FUNC &&
             expr_is_stack_closure_value(analyzer, call->arguments[i])) {
             report_semantic_error(call->arguments[i]->line, call->arguments[i]->column,
                 "Passing a capturing closure value as a function argument is not "
                 "supported yet (pass a plain function or a non-capturing lambda)");
             has_error = true;
         }
+    }
+    for (int i = 0; i < call->arg_count; i++) {
+        const char* name = temporary_borrow_name(call->arguments[i]);
+        if (name) release_borrow(&g_ownership_ctx, name);
     }
 
     if (has_error) {
@@ -831,6 +1245,7 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         expr->data_type = signature->return_type->base;
         if (signature->return_type->type_name &&
             (expr->data_type == TYPE_CLASS || expr->data_type == TYPE_GENERIC)) {
+            free(expr->class_name);
             expr->class_name = strdup(signature->return_type->type_name);
         }
         if (expr->type_info) {
@@ -929,6 +1344,11 @@ static void analyze_super_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         // Analyze arguments
         for (int i = 0; i < super_expr->arg_count; i++) {
             analyze_expr(analyzer, super_expr->arguments[i]);
+        }
+        if (!check_method_argument_ownership(analyzer, super_expr->arguments,
+                                             super_expr->arg_count, method)) {
+            expr->data_type = TYPE_ERROR;
+            return;
         }
         
         expr->data_type = method->return_type;
@@ -1083,6 +1503,9 @@ static void analyze_new_expr(SemanticAnalyzer* analyzer, Expr* expr) {
      * `Class_new` ABI label when the class has a single constructor. */
     new_expr->ctor_index = (ctor_n > 1) ? best_ctor_ord : -1;
 
+    check_method_argument_ownership(analyzer, new_expr->arguments, new_expr->arg_count,
+                                    constructor);
+
     /* Narrowing / lossy-conversion diagnostics on the chosen signature. */
     for (int i = 0; i < new_expr->arg_count; i++) {
         DataType at = new_expr->arguments[i]->data_type;
@@ -1189,6 +1612,13 @@ static void analyze_index_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     analyze_expr(analyzer, index_expr->array);
     analyzer->in_index_base = saved_base;
 
+    if (index_expr->array->data_type == TYPE_STRBUF) {
+        report_semantic_error(expr->line, expr->column,
+            "Cannot index or slice mutable strbuf (take a snapshot with to_string())");
+        expr->data_type = TYPE_ERROR;
+        return;
+    }
+
     // Analyze index expression
     analyze_expr(analyzer, index_expr->index);
 
@@ -1207,9 +1637,37 @@ static void analyze_index_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         return;
     }
 
-    /* Heap arrays stay untyped at the source level and are treated as int.
-     * A static array uses the element type recorded on its declaration. */
+    /* Heap arrays use element_type propagated from their literal/declaration
+     * (defaulting to int when untyped). Static arrays use their declaration's
+     * element type. */
     expr->data_type = TYPE_INT;
+    if (index_expr->array->type == EXPR_ARRAY_LITERAL) {
+        DataType et = index_expr->array->as.array_literal.element_type;
+        if (et != TYPE_ERROR && et != TYPE_VOID) expr->data_type = et;
+    } else if ((index_expr->array->data_type == TYPE_CLASS ||
+                index_expr->array->data_type == TYPE_ARRAY ||
+                index_expr->array->data_type == TYPE_SLICE) &&
+               index_expr->array->type == EXPR_VARIABLE &&
+               index_expr->array->as.variable.name) {
+        Symbol* array_sym = lookup_symbol(analyzer->symbols,
+                                           index_expr->array->as.variable.name);
+        if (array_sym && array_sym->has_heap_array_elem_type) {
+            expr->data_type = array_sym->heap_array_elem_type;
+        }
+    }
+    {
+        /* Carry the class name or signature of a managed element. */
+        const TypeInfo* element = array_element_info(analyzer, index_expr->array);
+        if (element) expr->data_type = element->base;
+        if (element && element->base == TYPE_CLASS && element->type_name) {
+            free(expr->class_name);
+            expr->class_name = strdup(element->type_name);
+        }
+        if (element && (element->base == TYPE_FUNC || is_array_type(element))) {
+            if (expr->type_info) free_type_info(expr->type_info);
+            expr->type_info = clone_type_info(element);
+        }
+    }
     if (index_expr->array->data_type == TYPE_STATIC_ARRAY &&
         index_expr->array->type == EXPR_VARIABLE &&
         index_expr->array->as.variable.name) {
@@ -1251,6 +1709,11 @@ static void analyze_array_literal_expr(SemanticAnalyzer* analyzer, Expr* expr) {
                               "Array elements must have compatible types");
         }
     }
+    array_literal->element_type = element_type;
+    if (expr->type_info) free_type_info(expr->type_info);
+    expr->type_info = create_parameterized_type(TYPE_ARRAY,
+        array_literal->element_count > 0 ? expression_type_info(array_literal->elements[0])
+                                         : create_type_info(element_type));
     expr->data_type = TYPE_CLASS;
     if (expr->class_name) free(expr->class_name);
     expr->class_name = strdup("Array");
@@ -1318,12 +1781,14 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         if (potential_class) {
             // This is static member access: ClassName.staticMember
             // Convert to static access and analyze it
+            const MemberAccessExpr old = *member;
             expr->type = EXPR_STATIC_ACCESS;
             expr->as.static_access.class_name = strdup(var->name);
-            expr->as.static_access.member_name = member->member_name;
-            expr->as.static_access.is_method_call = member->is_method_call;
-            expr->as.static_access.arguments = member->arguments;
-            expr->as.static_access.arg_count = member->arg_count;
+            expr->as.static_access.member_name = old.member_name;
+            expr->as.static_access.is_method_call = old.is_method_call;
+            expr->as.static_access.arguments = old.arguments;
+            expr->as.static_access.arg_count = old.arg_count;
+            free_expr(old.object);
 
             // Analyze as static access
             analyze_static_access_expr(analyzer, expr);
@@ -1331,11 +1796,23 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         }
     }
 
-    // Analyze the object expression
-    analyze_expr(analyzer, member->object);
+    // Analyze the object expression (always an rvalue read of the receiver)
+    {
+        bool saved_lvalue = analyzer->in_lvalue;
+        analyzer->in_lvalue = false;
+        analyze_expr(analyzer, member->object);
+        analyzer->in_lvalue = saved_lvalue;
+    }
 
     if (member->object->data_type == TYPE_ERROR) {
         expr->data_type = TYPE_ERROR;
+        return;
+    }
+
+    if (member->object->data_type == TYPE_STRBUF) {
+        for (int i = 0; member->is_method_call && i < member->arg_count; i++)
+            analyze_expr(analyzer, member->arguments[i]);
+        sema_check_strbuf_method(analyzer, &g_ownership_ctx, expr);
         return;
     }
 
@@ -1352,9 +1829,9 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     // Get the class symbol - for 'this', use current class
     if (member->object->type == EXPR_THIS) {
         class_sym = analyzer->current_class;
-    } else if (member->object->type == EXPR_MEMBER_ACCESS) {
-        // Nested member access (e.g., this.field.method() or obj.field.method())
-        // The object expression should already have its class_name set from a previous analyze
+    } else if (member->object->type != EXPR_VARIABLE) {
+        // Any other receiver (obj.field, call(), array[i], new C()) carries its
+        // class name from its own analysis.
         if (member->object->class_name) {
             class_sym = lookup_class(analyzer->symbols, member->object->class_name);
         }
@@ -1412,6 +1889,21 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     if (member->is_method_call) {
         // Look up method
         MethodSymbol* method = find_method(class_sym, member->member_name);
+        FieldSymbol* callable = method ? NULL : find_field(class_sym, member->member_name);
+        if (callable && callable->type == TYPE_FUNC) {
+            /* obj.callback(args) calls the function value held by the field. */
+            Expr** arguments = member->arguments;
+            int arg_count = member->arg_count;
+            Expr* callee = create_member_access_expr(member->object, member->member_name,
+                                                     false, NULL, 0, expr->line, expr->column);
+            expr->type = EXPR_CALL;
+            expr->as.call.callee = callee;
+            expr->as.call.name = NULL;
+            expr->as.call.arguments = arguments;
+            expr->as.call.arg_count = arg_count;
+            analyze_call_expr(analyzer, expr);
+            return;
+        }
         if (!method) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Method '%s' not found in class '%s'",
@@ -1453,10 +1945,17 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
                 return;
             }
         }
+        if (!check_method_argument_ownership(analyzer, member->arguments,
+                                             member->arg_count, method)) {
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
 
         expr->data_type = method->return_type;
+        set_function_result_type(expr, method);
 
         if (method->return_type == TYPE_CLASS) {
+            free(expr->class_name);
             expr->class_name = strdup(method->return_class_name
                                       ? method->return_class_name
                                       : class_sym->name);
@@ -1480,8 +1979,14 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         }
 
         expr->data_type = field->type;
+        if (field->type_info &&
+            (field->type_info->base == TYPE_FUNC || is_array_type(field->type_info))) {
+            if (expr->type_info) free_type_info(expr->type_info);
+            expr->type_info = clone_type_info(field->type_info);
+        }
         // If field is a class type, propagate the class name
         if (field->type == TYPE_CLASS && field->class_name) {
+            free(expr->class_name);
             expr->class_name = strdup(field->class_name);
         }
     }
@@ -1566,10 +2071,32 @@ static void analyze_static_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
 
         // Analyze arguments
         for (int i = 0; i < static_access->arg_count; i++) {
-            analyze_expr(analyzer, static_access->arguments[i]);
+            Expr* arg = static_access->arguments[i];
+            analyze_expr(analyzer, arg);
+            if (arg->data_type != TYPE_ERROR &&
+                !types_compatible(arg->data_type, method->param_types[i])) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "Argument %d type mismatch (expected %s, got %s)",
+                         i + 1, type_to_string(method->param_types[i]),
+                         type_to_string(arg->data_type));
+                report_type_error(arg->line, arg->column, msg);
+                expr->data_type = TYPE_ERROR;
+                return;
+            }
+        }
+        if (!check_method_argument_ownership(analyzer, static_access->arguments,
+                                             static_access->arg_count, method)) {
+            expr->data_type = TYPE_ERROR;
+            return;
         }
 
         expr->data_type = method->return_type;
+        set_function_result_type(expr, method);
+        if (method->return_type == TYPE_CLASS) {
+            free(expr->class_name);
+            expr->class_name = strdup(method->return_class_name ? method->return_class_name
+                                                                : class_sym->name);
+        }
     } else {
         // Static field access
         FieldSymbol* field = find_field(class_sym, static_access->member_name);
@@ -1600,70 +2127,143 @@ static void analyze_static_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
 
         expr->data_type = field->type;
         if (field->type == TYPE_CLASS && field->class_name) {
+            free(expr->class_name);
             expr->class_name = strdup(field->class_name);
         }
     }
 }
 
+/* The first value returned by a lambda body, not looking into nested lambdas. */
+static const Expr* find_returned_value(const Stmt* stmt) {
+    const Expr* found = NULL;
+    if (!stmt) return NULL;
+    switch (stmt->type) {
+        case STMT_RETURN:
+            return stmt->as.return_stmt.value;
+        case STMT_BLOCK:
+            for (int i = 0; !found && i < stmt->as.block.stmt_count; i++)
+                found = find_returned_value(stmt->as.block.statements[i]);
+            return found;
+        case STMT_IF:
+            found = find_returned_value(stmt->as.if_stmt.then_branch);
+            return found ? found : find_returned_value(stmt->as.if_stmt.else_branch);
+        case STMT_WHILE:
+            return find_returned_value(stmt->as.while_stmt.body);
+        case STMT_FOR:
+            return find_returned_value(stmt->as.for_stmt.body);
+        case STMT_FOR_IN:
+            return find_returned_value(stmt->as.for_in_stmt.body);
+        case STMT_MATCH:
+            for (int i = 0; !found && i < stmt->as.match_stmt.arm_count; i++)
+                found = find_returned_value(stmt->as.match_stmt.arms[i].body);
+            return found;
+        default:
+            return NULL;
+    }
+}
+
+static void clear_lambda_captures(LambdaExpr* lambda) {
+    for (int i = 0; i < lambda->capture_count; i++) {
+        free(lambda->captured_vars[i]);
+        free(lambda->captured_class_names[i]);
+    }
+    free(lambda->captured_vars);
+    free(lambda->captured_class_names);
+    free(lambda->captured_types);
+    free(lambda->captured_is_mutable);
+    lambda->captured_vars = NULL;
+    lambda->captured_class_names = NULL;
+    lambda->captured_types = NULL;
+    lambda->captured_is_mutable = NULL;
+    lambda->capture_count = 0;
+    lambda->has_mutable_capture = false;
+}
+
+/* A closure may outlive the scope that made it, so it can only capture what it
+ * can own: borrowed parameters, references and slices are refused. */
+static void check_capture_owned(const Expr* expr, const Symbol* symbol) {
+    char msg[256];
+    bool borrowed_param = symbol->kind == SYMBOL_PARAMETER &&
+                          symbol->param_ownership != OWNERSHIP_OWNED;
+    if (!borrowed_param && symbol->type != TYPE_SLICE && symbol->type != TYPE_REF) return;
+    snprintf(msg, sizeof(msg), "Cannot capture borrowed value '%s' in a closure",
+             symbol->name);
+    report_semantic_error(expr->line, expr->column, msg);
+}
+
+/* Fill in the capture list and tell each captured binding who captured it. */
+static void record_lambda_captures(SemanticAnalyzer* analyzer, Expr* expr) {
+    LambdaExpr* lambda = &expr->as.lambda;
+    ClosureMeta* meta = analyze_closure(lambda, analyzer->symbols);
+
+    clear_lambda_captures(lambda);
+    lambda->closure_id = meta->lambda_id;
+    lambda->captures_this = meta->captures_this;
+    lambda->capture_count = meta->count;
+    if (meta->count > 0) {
+        lambda->captured_vars = ALLOCATE(char*, meta->count);
+        lambda->captured_class_names = ALLOCATE(char*, meta->count);
+        lambda->captured_types = ALLOCATE(DataType, meta->count);
+        lambda->captured_is_mutable = ALLOCATE(bool, meta->count);
+    }
+    for (int i = 0; i < meta->count; i++) {
+        const CapturedVar* var = &meta->variables[i];
+        Symbol* symbol = lookup_symbol(analyzer->symbols, var->var_name);
+        lambda->captured_vars[i] = strdup(var->var_name);
+        lambda->captured_class_names[i] = var->class_name ? strdup(var->class_name) : NULL;
+        lambda->captured_types[i] = var->type;
+        lambda->captured_is_mutable[i] = var->is_mutable;
+        if (var->is_mutable) lambda->has_mutable_capture = true;
+
+        if (symbol && symbol->scope_depth > 0) {
+            struct Expr** grown = realloc(symbol->captured_by,
+                (size_t)(symbol->captured_by_count + 1) * sizeof(*grown));
+            if (!grown) abort();
+            symbol->captured_by = grown;
+            symbol->captured_by[symbol->captured_by_count++] = expr;
+            if (analyzer->mir_backend) check_capture_owned(expr, symbol);
+        }
+    }
+    free_closure_meta(meta);
+}
+
+/* A closure holds its own copy of each captured binding. When the binding is
+ * assigned afterwards, the copy would silently keep the old value; MIR
+ * lowering rejects lambdas marked here. */
+static void record_reassigned_captures(SemanticAnalyzer* analyzer, const Expr* target) {
+    Symbol* symbol;
+    if (target->type != EXPR_VARIABLE || !target->as.variable.name) return;
+    symbol = lookup_symbol(analyzer->symbols, target->as.variable.name);
+    for (int i = 0; symbol && i < symbol->captured_by_count; i++) {
+        LambdaExpr* lambda = &symbol->captured_by[i]->as.lambda;
+        if (!lambda->reassigned_capture) lambda->reassigned_capture = strdup(symbol->name);
+    }
+}
+
 static void analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     LambdaExpr* lambda = &expr->as.lambda;
-    ClosureMeta* closure_meta = analyze_closure(lambda, analyzer->symbols, analyzer->symbols);
-
     DataType prev_return_type = analyzer->current_function_return_type;
+    const TypeInfo* prev_return_info = analyzer->current_return_type_info;
     DataType* prev_lambda_return_type = analyzer->current_lambda_return_type;
     bool prev_in_function = analyzer->in_function;
+    int prev_loop_depth = analyzer->loop_depth;
+    const Expr* result = NULL;
+    OwnStateSnapshot outer_moves;
 
-    if (closure_meta) {
-        if (lambda->captured_vars) {
-            for (int i = 0; i < lambda->capture_count; i++) {
-                free(lambda->captured_vars[i]);
-            }
-            free(lambda->captured_vars);
-            lambda->captured_vars = NULL;
-        }
-        if (lambda->captured_types) {
-            free(lambda->captured_types);
-            lambda->captured_types = NULL;
-        }
-        if (lambda->captured_is_mutable) {
-            free(lambda->captured_is_mutable);
-            lambda->captured_is_mutable = NULL;
-        }
-
-        lambda->capture_count = closure_meta->environment
-            ? closure_meta->environment->count
-            : 0;
-        lambda->has_mutable_capture = false;
-        if (lambda->capture_count > 0) {
-            lambda->captured_vars = ALLOCATE(char*, lambda->capture_count);
-            lambda->captured_types = ALLOCATE(DataType, lambda->capture_count);
-            lambda->captured_is_mutable = ALLOCATE(bool, lambda->capture_count);
-            for (int i = 0; i < lambda->capture_count; i++) {
-                lambda->captured_vars[i] = strdup(
-                    closure_meta->environment->variables[i].var_name);
-                lambda->captured_types[i] = closure_meta->environment->variables[i].type;
-                lambda->captured_is_mutable[i] =
-                    closure_meta->environment->variables[i].is_mutable;
-                if (closure_meta->environment->variables[i].is_mutable) {
-                    lambda->has_mutable_capture = true;
-                }
-            }
-        }
-        lambda->closure_id = closure_meta->lambda_id;
-        free_closure_meta(closure_meta);
-    }
+    record_lambda_captures(analyzer, expr);
 
     analyzer->current_function_return_type = lambda->return_type;
+    analyzer->current_return_type_info = NULL;
     analyzer->current_lambda_return_type = &lambda->return_type;
     analyzer->in_function = true;
+    analyzer->loop_depth = 0;
+    /* The body works on the closure's own copies: moving one out does not move
+     * the binding it was captured from. */
+    own_state_snapshot(&g_ownership_ctx, &outer_moves);
 
     enter_scope(analyzer->symbols, &analyzer->scope_depth);
-
     for (int i = 0; i < lambda->param_count; i++) {
-        if (!lambda->parameters[i].name) continue;
-        if (!add_symbol(analyzer->symbols, lambda->parameters[i].name,
-                        SYMBOL_PARAMETER, lambda->parameters[i].type,
-                        analyzer->scope_depth)) {
+        if (!declare_parameter(analyzer, &lambda->parameters[i])) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Duplicate lambda parameter '%s'",
                      lambda->parameters[i].name);
@@ -1673,27 +2273,37 @@ static void analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
 
     if (lambda->is_expression) {
         analyze_expr(analyzer, lambda->expr_body);
-        if (lambda->return_type == TYPE_ERROR &&
-            lambda->expr_body &&
-            lambda->expr_body->data_type != TYPE_ERROR) {
-            lambda->return_type = lambda->expr_body->data_type;
-        }
+        result = lambda->expr_body;
+        if (lambda->return_type == TYPE_ERROR && result &&
+            result->data_type != TYPE_ERROR)
+            lambda->return_type = result->data_type;
     } else if (lambda->block_body) {
         analyze_stmt(analyzer, lambda->block_body);
+        result = find_returned_value(lambda->block_body);
     }
-
     exit_scope(analyzer->symbols, &analyzer->scope_depth);
 
+    own_state_restore(&g_ownership_ctx, &outer_moves);
+    own_state_free(&outer_moves);
     analyzer->current_function_return_type = prev_return_type;
+    analyzer->current_return_type_info = prev_return_info;
     analyzer->current_lambda_return_type = prev_lambda_return_type;
     analyzer->in_function = prev_in_function;
+    analyzer->loop_depth = prev_loop_depth;
 
-    if (expr->type_info) {
-        free_type_info(expr->type_info);
-    }
+    /* The declared type names the result's class only when written out; the
+     * returned expression knows it, and knows nested signatures too. */
+    TypeInfo* result_type;
+    if (lambda->return_class_name)
+        result_type = create_named_type(lambda->return_type, lambda->return_class_name);
+    else if (result && result->data_type == lambda->return_type)
+        result_type = expression_type_info(result);
+    else
+        result_type = create_type_info(lambda->return_type);
+
+    if (expr->type_info) free_type_info(expr->type_info);
     expr->type_info = build_function_type_info_from_params(lambda->parameters,
-                                                           lambda->param_count,
-                                                           lambda->return_type);
+                                                           lambda->param_count, result_type);
     expr->data_type = TYPE_FUNC;
 }
 
@@ -1802,10 +2412,7 @@ static void analyze_generic_inst_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         if (expr->type_info) {
             free_type_info(expr->type_info);
         }
-        expr->type_info = build_function_type_info_ex(symbol->param_types,
-                                                     symbol->param_count,
-                                                     symbol->return_type,
-                                                     symbol->return_type_info);
+        expr->type_info = symbol_function_type(symbol);
     } else {
         expr->data_type = TYPE_CLASS;
         if (expr->class_name) {
@@ -1937,6 +2544,68 @@ static void analyze_await_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     }
 }
 
+static Symbol* slice_backing_sym(SymbolTable* symbols, Expr* expr) {
+    while (expr) {
+        if (expr->type == EXPR_VARIABLE && expr->as.variable.name) {
+            Symbol* target = (Symbol*)ownership_borrow_target_sym(&g_ownership_ctx,
+                                                                  expr->as.variable.name);
+            if (target) return target;
+            if (expr->data_type == TYPE_SLICE) return NULL;
+            return lookup_symbol(symbols, expr->as.variable.name);
+        }
+        if (expr->type == EXPR_INDEX && expr->as.index.array) {
+            expr = expr->as.index.array;
+            continue;
+        }
+        break;
+    }
+    return NULL;
+}
+
+static const char* slice_backing_var_name(Expr* expr) {
+    while (expr) {
+        if (expr->type == EXPR_VARIABLE && expr->as.variable.name) {
+            const char* target = ownership_borrow_target(&g_ownership_ctx,
+                                                         expr->as.variable.name);
+            return target ? target : (expr->data_type == TYPE_SLICE ? NULL : expr->as.variable.name);
+        }
+        if (expr->type == EXPR_INDEX && expr->as.index.array) {
+            expr = expr->as.index.array;
+            continue;
+        }
+        break;
+    }
+    return NULL;
+}
+
+/* An array literal written to a stack array takes the declared type once its
+ * length has been checked. */
+static void coerce_static_array_literal(const TypeInfo* declared, Expr* value) {
+    if (value->type != EXPR_ARRAY_LITERAL) return;
+    int actual = value->as.array_literal.element_count;
+    int expected = declared ? declared->static_size : -1;
+    if (expected >= 0 && actual != expected) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Static array length mismatch (expected %d, got %d)",
+                 expected, actual);
+        report_type_error(value->line, value->column, msg);
+    }
+    if (declared && declared->element_type && actual > 0) {
+        for (int i = 0; i < actual; i++) {
+            Expr* elem = value->as.array_literal.elements[i];
+            if (elem->data_type != TYPE_ERROR &&
+                !types_compatible(elem->data_type, declared->element_type->base))
+                report_type_error(elem->line, elem->column,
+                                  "Static array element type mismatch");
+        }
+    }
+    value->data_type = TYPE_STATIC_ARRAY;
+    if (declared) {
+        if (value->type_info) free_type_info(value->type_info);
+        value->type_info = clone_type_info(declared);
+    }
+}
+
 static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     DeclarationStmt* decl = &stmt->as.declaration;
 
@@ -1964,21 +2633,8 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     if (decl->initializer) {
         analyze_expr(analyzer, decl->initializer);
 
-        if (decl->type == TYPE_STATIC_ARRAY &&
-            decl->initializer->type == EXPR_ARRAY_LITERAL) {
-            int actual = decl->initializer->as.array_literal.element_count;
-            int expected = decl->type_info ? decl->type_info->static_size : -1;
-            if (expected >= 0 && actual != expected) {
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                         "Static array length mismatch (expected %d, got %d)",
-                         expected, actual);
-                report_type_error(stmt->line, stmt->column, msg);
-            }
-            /* Array literals are layout-compatible with fixed arrays once
-             * their rank has been validated. */
-            decl->initializer->data_type = TYPE_STATIC_ARRAY;
-        }
+        if (decl->type == TYPE_STATIC_ARRAY)
+            coerce_static_array_literal(decl->type_info, decl->initializer);
 
         // If this is a move expression, mark the source variable as moved
         if (is_move_expr(decl->initializer)) {
@@ -1991,6 +2647,14 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
          * borrow checker does not verify that the captured variables outlive
          * the binding or that no conflicting aliases exist. Returning such a
          * closure from a function is still rejected (analyze_return_stmt). */
+
+        if (decl->type != TYPE_ERROR) {
+            TypeInfo* declared = decl->type_info ? clone_type_info(decl->type_info)
+                : decl->class_name ? create_named_type(decl->type, decl->class_name)
+                                   : create_type_info(decl->type);
+            check_value_type(analyzer, decl->initializer, declared);
+            free_type_info(declared);
+        }
 
         // Type inference: if type is TYPE_ERROR (from := syntax), infer from initializer
         if (decl->type == TYPE_ERROR && decl->initializer->data_type != TYPE_ERROR) {
@@ -2040,6 +2704,8 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     {
         Symbol* created = lookup_symbol(analyzer->symbols, decl->name);
+        if (created && !decl->initializer)
+            declare_array_element(created, decl->class_name, decl->type_info);
         if (created && decl->type == TYPE_STATIC_ARRAY && decl->type_info) {
             int n = decl->type_info->static_size;
             created->array_type_info = decl->type_info;
@@ -2068,6 +2734,9 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             symbol->is_const = decl->is_const;
 
             if (decl->initializer->data_type != TYPE_ERROR) {
+            /* Propagate the heap-array / slice element type. */
+            bind_array_element(analyzer, symbol, decl->initializer);
+
             /* Bind loan holder → place so scope exit releases the loan. */
             if (decl->initializer->type == EXPR_UNARY &&
                 decl->initializer->as.unary.operator == TOKEN_BITAND &&
@@ -2077,28 +2746,27 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 ownership_bind_loan(&g_ownership_ctx, decl->name,
                     decl->initializer->as.unary.operand->as.variable.name,
                     decl->initializer->as.unary.is_mut);
+            } else if (decl->initializer->data_type == TYPE_SLICE) {
+                Symbol* owner_sym = slice_backing_sym(analyzer->symbols, decl->initializer);
+                const char* owner = owner_sym && owner_sym->name
+                    ? owner_sym->name
+                    : slice_backing_var_name(decl->initializer);
+                if (owner_sym) {
+                    if (add_borrow_sym(&g_ownership_ctx, owner_sym, stmt->line)) {
+                        ownership_bind_loan_sym(&g_ownership_ctx, decl->name,
+                                                owner, owner_sym, false);
+                    }
+                } else if (owner) {
+                    if (add_borrow(&g_ownership_ctx, owner, stmt->line)) {
+                        ownership_bind_loan(&g_ownership_ctx, decl->name, owner, false);
+                    }
+                }
             }
 
             if (decl->type == TYPE_FUNC &&
                 ((decl->initializer && decl->initializer->type_info) || decl->type_info)) {
                 TypeInfo* fn_info = decl->type_info ? decl->type_info : decl->initializer->type_info;
-                symbol->param_count = fn_info->param_count;
-                if (symbol->param_types) {
-                    free(symbol->param_types);
-                    symbol->param_types = NULL;
-                }
-                if (fn_info->param_count > 0) {
-                    symbol->param_types = ALLOCATE(DataType, fn_info->param_count);
-                    for (int i = 0; i < fn_info->param_count; i++) {
-                        symbol->param_types[i] = fn_info->param_types[i]
-                            ? fn_info->param_types[i]->base
-                            : TYPE_ERROR;
-                    }
-                }
-                symbol->return_type = fn_info->return_type
-                    ? fn_info->return_type->base
-                    : TYPE_VOID;
-                symbol->return_type_info = fn_info->return_type;
+                apply_fn_signature_to_symbol(symbol, fn_info);
 
                 if (decl->initializer && decl->initializer->type == EXPR_LAMBDA) {
                     set_symbol_closure_info(symbol, &decl->initializer->as.lambda);
@@ -2177,6 +2845,22 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 }
 
+static void check_assigned_type(SemanticAnalyzer* analyzer, const Expr* target, Expr* value) {
+    TypeInfo* declared = NULL;
+    if (target->data_type == TYPE_CLASS && target->class_name && !is_array_value(target)) {
+        declared = create_named_type(TYPE_CLASS, target->class_name);
+    } else if (is_array_value(target)) {
+        const TypeInfo* element = array_element_info(analyzer, target);
+        declared = create_parameterized_type(TYPE_ARRAY,
+            element ? clone_type_info(element) : create_type_info(TYPE_INT));
+    } else if (target->data_type == TYPE_FUNC && target->type_info) {
+        declared = clone_type_info(target->type_info);
+    }
+    if (!declared) return;
+    check_value_type(analyzer, value, declared);
+    free_type_info(declared);
+}
+
 static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     AssignmentStmt* assign = &stmt->as.assignment;
 
@@ -2192,6 +2876,8 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         return;
     }
 
+    record_reassigned_captures(analyzer, assign->target);
+
     // Analyze the target expression (l-value) — skip definite-init reads.
     analyzer->in_lvalue = true;
     analyze_expr(analyzer, assign->target);
@@ -2199,10 +2885,55 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     // Analyze the value expression (r-value)
     analyze_expr(analyzer, assign->value);
+    if (assign->target->type == EXPR_VARIABLE &&
+        assign->target->data_type == TYPE_STATIC_ARRAY) {
+        Symbol* array = lookup_symbol(analyzer->symbols, assign->target->as.variable.name);
+        coerce_static_array_literal(array ? array->array_type_info : NULL, assign->value);
+    }
 
     // If this is a move expression, mark the source variable as moved
     if (is_move_expr(assign->value)) {
         mark_moved(&g_ownership_ctx, assign->value->as.variable.name, stmt->line);
+    }
+
+    check_assigned_type(analyzer, assign->target, assign->value);
+
+    if (assign->value->data_type == TYPE_SLICE &&
+        assign->target->type == EXPR_MEMBER_ACCESS) {
+        report_semantic_error(stmt->line, stmt->column,
+                              "Cannot store borrowed slice into class field");
+        return;
+    }
+
+    if (assign->target->type == EXPR_MEMBER_ACCESS &&
+        assign->target->as.member.object &&
+        assign->target->as.member.object->type == EXPR_VARIABLE &&
+        assign->target->as.member.object->as.variable.name) {
+        Symbol* recv = lookup_symbol(analyzer->symbols,
+                                     assign->target->as.member.object->as.variable.name);
+        if (recv && recv->kind == SYMBOL_PARAMETER &&
+            recv->param_ownership == OWNERSHIP_BORROW) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "Cannot mutate field through immutable borrow '%s'",
+                     assign->target->as.member.object->as.variable.name);
+            report_semantic_error(stmt->line, stmt->column, msg);
+            return;
+        }
+    }
+
+    if (assign->target->type == EXPR_MEMBER_ACCESS &&
+        assign->value->type == EXPR_VARIABLE &&
+        assign->value->as.variable.name) {
+        Symbol* vs = lookup_symbol(analyzer->symbols, assign->value->as.variable.name);
+        if (vs && vs->kind == SYMBOL_PARAMETER &&
+            vs->param_ownership != OWNERSHIP_OWNED &&
+            (vs->type == TYPE_CLASS || vs->type == TYPE_STRING ||
+             vs->type == TYPE_STRBUF)) {
+            report_semantic_error(stmt->line, stmt->column,
+                                  "Cannot store borrowed reference into class field");
+            return;
+        }
     }
 
     // Type checking
@@ -2259,6 +2990,15 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 report_semantic_error(stmt->line, stmt->column, msg);
                 return;
             }
+            if (symbol->kind == SYMBOL_PARAMETER &&
+                symbol->param_ownership != OWNERSHIP_OWNED) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "Cannot reassign borrowed parameter '%s'",
+                         assign->target->as.variable.name);
+                report_semantic_error(stmt->line, stmt->column, msg);
+                return;
+            }
             if (!symbol->is_mutable) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
@@ -2267,9 +3007,43 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 report_semantic_error(stmt->line, stmt->column, msg);
                 return;
             }
+            if (ownership_is_borrowed(&g_ownership_ctx, assign->target->as.variable.name)) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "Cannot assign to '%s' while borrowed",
+                         assign->target->as.variable.name);
+                report_semantic_error(stmt->line, stmt->column, msg);
+                return;
+            }
             symbol->is_initialized = true;
             /* Reinitialization restores ownership after a prior move. */
             mark_unmoved(&g_ownership_ctx, assign->target->as.variable.name);
+
+            if (symbol->type == TYPE_SLICE) {
+                ownership_unbind_loan(&g_ownership_ctx, assign->target->as.variable.name);
+                if (assign->value && assign->value->data_type == TYPE_SLICE) {
+                    Symbol* owner_sym = slice_backing_sym(analyzer->symbols, assign->value);
+                    const char* owner = owner_sym && owner_sym->name
+                        ? owner_sym->name
+                        : slice_backing_var_name(assign->value);
+                    if (owner_sym) {
+                        if (add_borrow_sym(&g_ownership_ctx, owner_sym, stmt->line)) {
+                            ownership_bind_loan_sym(&g_ownership_ctx,
+                                                    assign->target->as.variable.name,
+                                                    owner, owner_sym, false);
+                        }
+                    } else if (owner) {
+                        if (add_borrow(&g_ownership_ctx, owner, stmt->line)) {
+                            ownership_bind_loan(&g_ownership_ctx,
+                                                assign->target->as.variable.name,
+                                                owner, false);
+                        }
+                    }
+                }
+            }
+
+            if (!symbol->has_heap_array_elem_type)
+                bind_array_element(analyzer, symbol, assign->value);
 
             if (symbol->type == TYPE_FUNC) {
                 if (assign->value->type == EXPR_LAMBDA) {
@@ -2304,6 +3078,9 @@ static void analyze_print_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
     
     analyze_expr(analyzer, print->expression);
+    if (print->expression->data_type == TYPE_STRBUF)
+        report_type_error(stmt->line, stmt->column,
+            "Cannot print a strbuf directly (use to_string())");
 }
 
 /* Capture / restore / merge definite-initialization flags across CFG joins.
@@ -2819,6 +3596,18 @@ static void analyze_while_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 }
 
 /* ─── for-in loop ─── */
+
+/* A range runs over int, or over a bound's type when that is wider. */
+static DataType range_element_type(const Expr* iterable) {
+    DataType bounds[2];
+    if (iterable->type != EXPR_BINARY) return TYPE_INT;
+    bounds[0] = iterable->as.binary.left->data_type;
+    bounds[1] = iterable->as.binary.right->data_type;
+    for (int i = 0; i < 2; i++)
+        if (type_int_rank(bounds[i]) > type_int_rank(TYPE_INT)) return bounds[i];
+    return TYPE_INT;
+}
+
 static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     ForInStmt* fi = &stmt->as.for_in_stmt;
 
@@ -2828,22 +3617,21 @@ static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
     analyze_expr(analyzer, fi->iterable);
 
-    /* Element type of the iterable: prefer TypeInfo element, else default Int.
-     * Hardcoding i64 caused false narrowing errors against Int accumulators. */
-    DataType iter_ty = TYPE_INT;
-    if (fi->iterable->type_info && fi->iterable->type_info->element_type)
-        iter_ty = fi->iterable->type_info->element_type->base;
-    else if (fi->iterable->data_type == TYPE_STATIC_ARRAY ||
-             fi->iterable->data_type == TYPE_SLICE)
-        iter_ty = TYPE_INT;
+    /* The loop variable has the element type; ranges and arrays of unknown
+     * element type iterate over Int. */
+    const TypeInfo* element = array_element_info(analyzer, fi->iterable);
+    DataType iter_ty = element ? element->base : range_element_type(fi->iterable);
+    fi->var_type = iter_ty;
 
     /* Declare loop variable in a new scope */
-    int scope = 0;
-    enter_scope(analyzer->symbols, &scope);
-    add_symbol(analyzer->symbols, fi->var_name, SYMBOL_VARIABLE, iter_ty, scope);
+    enter_scope(analyzer->symbols, &analyzer->scope_depth);
+    add_symbol(analyzer->symbols, fi->var_name, SYMBOL_VARIABLE, iter_ty, analyzer->scope_depth);
     {
         Symbol* loop_var = lookup_symbol(analyzer->symbols, fi->var_name);
-        if (loop_var) loop_var->is_initialized = true;
+        if (loop_var) {
+            loop_var->is_initialized = true;
+            apply_element_to_symbol(analyzer, loop_var, element);
+        }
     }
 
     InitFlagSnap loop_entry;
@@ -2854,7 +3642,7 @@ static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     init_flags_restore(&loop_entry);
     init_flags_free(&loop_entry);
 
-    exit_scope(analyzer->symbols, &scope);
+    exit_scope(analyzer->symbols, &analyzer->scope_depth);
 }
 
 /* ─── match expression ─── */
@@ -2952,16 +3740,15 @@ static void analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     if (t->try_body) analyze_stmt(analyzer, t->try_body);
 
     for (int i = 0; i < t->catch_count; i++) {
-        int scope = 0;
-        enter_scope(analyzer->symbols, &scope);
+        enter_scope(analyzer->symbols, &analyzer->scope_depth);
         /* Bind exception variable if named  */
         if (t->catches[i].exception_var) {
             add_symbol(analyzer->symbols,
                        t->catches[i].exception_var,
-                       SYMBOL_VARIABLE, TYPE_I64, scope);
+                       SYMBOL_VARIABLE, TYPE_I64, analyzer->scope_depth);
         }
         if (t->catches[i].body) analyze_stmt(analyzer, t->catches[i].body);
-        exit_scope(analyzer->symbols, &scope);
+        exit_scope(analyzer->symbols, &analyzer->scope_depth);
     }
 
     if (t->finally_body) analyze_stmt(analyzer, t->finally_body);
@@ -3015,8 +3802,20 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
      * of this function yields a result whose arity can be checked. */
     {
         Symbol* fn_sym = lookup_symbol(analyzer->symbols, func->name);
-        if (fn_sym && fn_sym->kind == SYMBOL_FUNCTION && func->return_type_info) {
-            fn_sym->return_type_info = func->return_type_info;
+        if (fn_sym && fn_sym->kind == SYMBOL_FUNCTION) {
+            record_function_signature(fn_sym, func);
+            if (func->param_count > 0 && !fn_sym->param_elem_types) {
+                fn_sym->param_elem_types = ALLOCATE(DataType, func->param_count);
+                for (int i = 0; i < func->param_count; i++) {
+                    DataType et = TYPE_INT;
+                    if (func->parameters[i].type == TYPE_SLICE &&
+                        func->parameters[i].type_info &&
+                        func->parameters[i].type_info->element_type) {
+                        et = func->parameters[i].type_info->element_type->base;
+                    }
+                    fn_sym->param_elem_types[i] = et;
+                }
+            }
         }
     }
     
@@ -3025,43 +3824,22 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     
     // Add parameters to symbol table
     for (int i = 0; i < func->param_count; i++) {
-        if (!func->parameters[i].name) continue;
-
-        if (!add_symbol(analyzer->symbols, func->parameters[i].name,
-                        SYMBOL_PARAMETER, func->parameters[i].type,
-                        analyzer->scope_depth)) {
+        if (!declare_parameter(analyzer, &func->parameters[i])) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Duplicate parameter name '%s'", func->parameters[i].name);
             report_semantic_error(stmt->line, stmt->column, msg);
-        } else {
-            Symbol* param = lookup_symbol(analyzer->symbols, func->parameters[i].name);
-            if (param) {
-                param->is_initialized = true;
-
-                // Set class_info for class-type parameters
-                if (func->parameters[i].type == TYPE_CLASS && func->parameters[i].class_name) {
-                    ClassSymbol* class_sym = lookup_class(analyzer->symbols, func->parameters[i].class_name);
-                    if (class_sym) {
-                        param->class_info = class_sym;
-                    }
-                }
-
-                // Retain a `lambda(...) -> R` parameter's inner signature so
-                // calls through the parameter are arity-checked correctly.
-                if (func->parameters[i].type == TYPE_FUNC &&
-                    func->parameters[i].type_info) {
-                    apply_fn_signature_to_symbol(param, func->parameters[i].type_info);
-                }
-            }
         }
     }
-    
+
     // Set function context
     DataType prev_return_type = analyzer->current_function_return_type;
     bool prev_in_function = analyzer->in_function;
     bool prev_in_async = analyzer->in_async_function;
 
+    const TypeInfo* prev_return_info = analyzer->current_return_type_info;
+
     analyzer->current_function_return_type = func->return_type;
+    analyzer->current_return_type_info = func->return_type_info;
     analyzer->in_function = true;
     analyzer->in_async_function = func->is_async;
 
@@ -3076,11 +3854,12 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         if (!func->parameters[i].name) continue;
         escape_register_var(&g_escape_ctx, func->parameters[i].name, true);
 
-        /* Parameters with class type get ARC drop tracking */
+        /* Only OWNED class/string/strbuf parameters get callee ARC drop tracking. */
         DropKind dk = DROP_NONE;
-        if (func->parameters[i].type == TYPE_CLASS ||
-            func->parameters[i].type == TYPE_STRING ||
-            func->parameters[i].type == TYPE_STRBUF) {
+        if (func->parameters[i].ownership == OWNERSHIP_OWNED &&
+            (func->parameters[i].type == TYPE_CLASS ||
+             func->parameters[i].type == TYPE_STRING ||
+             func->parameters[i].type == TYPE_STRBUF)) {
             dk = DROP_ARC;
         }
         drop_planner_register(&g_drop_ctx, func->parameters[i].name,
@@ -3138,6 +3917,7 @@ static void analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     
     // Restore context
     analyzer->current_function_return_type = prev_return_type;
+    analyzer->current_return_type_info = prev_return_info;
     analyzer->in_function = prev_in_function;
     analyzer->in_async_function = prev_in_async;
     
@@ -3170,10 +3950,33 @@ static void analyze_return_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         */
 
         /* ── Memory model safety: prevent returning references to local stack-allocated variables ── */
+        if (ret->value->data_type == TYPE_SLICE) {
+            const char* owner = slice_backing_var_name(ret->value);
+            if (owner) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "Cannot return slice borrowing local variable '%s'", owner);
+                report_semantic_error(stmt->line, stmt->column, msg);
+            } else {
+                report_semantic_error(stmt->line, stmt->column,
+                                      "Cannot return borrowed slice");
+            }
+            return;
+        }
         if (ret->value->type == EXPR_VARIABLE) {
             const char* var_name = ret->value->as.variable.name;
             Symbol* sym = lookup_symbol(analyzer->symbols, var_name);
             DataType ret_type = analyzer->current_function_return_type;
+            if (sym && sym->kind == SYMBOL_PARAMETER &&
+                sym->param_ownership != OWNERSHIP_OWNED &&
+                (sym->type == TYPE_CLASS || sym->type == TYPE_STRING ||
+                 sym->type == TYPE_STRBUF)) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "Cannot return borrowed parameter '%s'", var_name);
+                report_semantic_error(stmt->line, stmt->column, msg);
+                return;
+            }
             
             if (sym && (ret_type == TYPE_REF || ret_type == TYPE_PTR || ret_type == TYPE_RAWPTR)) {
                 bool is_stack = false;
@@ -3200,6 +4003,7 @@ static void analyze_return_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                      type_to_string(ret->value->data_type));
             report_type_error(stmt->line, stmt->column, msg);
         }
+        check_value_type(analyzer, ret->value, analyzer->current_return_type_info);
     } else {
         if (analyzer->current_lambda_return_type && *analyzer->current_lambda_return_type == TYPE_ERROR) {
             *analyzer->current_lambda_return_type = TYPE_VOID;
@@ -3348,36 +4152,21 @@ static void analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
         analyzer->in_function = true;
         analyzer->current_function_return_type = method->return_type;
+        const TypeInfo* prev_return_info = analyzer->current_return_type_info;
+        analyzer->current_return_type_info = method->return_type_info;
+
+        ownership_reset_function(&g_ownership_ctx);
 
         // Enter scope for method parameters
         enter_scope(analyzer->symbols, &analyzer->scope_depth);
 
         // Add parameters to scope
         for (int j = 0; j < method->param_count; j++) {
-            if (!add_symbol(analyzer->symbols, method->parameters[j].name,
-                           SYMBOL_PARAMETER, method->parameters[j].type, analyzer->scope_depth)) {
+            if (!declare_parameter(analyzer, &method->parameters[j])) {
                 char msg[256];
                 snprintf(msg, sizeof(msg), "Duplicate parameter '%s' in method '%s'",
                         method->parameters[j].name, method->name);
                 report_type_error(stmt->line, stmt->column, msg);
-            } else {
-                // Set class_info for class-type parameters
-                Symbol* param = lookup_symbol(analyzer->symbols, method->parameters[j].name);
-                if (param) {
-                    param->is_initialized = true;
-
-                    if (method->parameters[j].type == TYPE_CLASS && method->parameters[j].class_name) {
-                        ClassSymbol* param_class = lookup_class(analyzer->symbols, method->parameters[j].class_name);
-                        if (param_class) {
-                            param->class_info = param_class;
-                        }
-                    }
-
-                    if (method->parameters[j].type == TYPE_FUNC &&
-                        method->parameters[j].type_info) {
-                        apply_fn_signature_to_symbol(param, method->parameters[j].type_info);
-                    }
-                }
             }
         }
 
@@ -3391,6 +4180,7 @@ static void analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         // Restore context
         analyzer->in_function = prev_in_function;
         analyzer->current_function_return_type = prev_return_type;
+        analyzer->current_return_type_info = prev_return_info;
         analyzer->current_class = prev_class;
         analyzer->current_method = prev_method;
     }
@@ -4031,6 +4821,8 @@ static void preregister_class(SemanticAnalyzer* analyzer, Stmt* stmt) {
         add_field_to_class(class_sym, field->name, field->type,
                            field->class_name, field->is_static, field->access,
                            field->is_const, field->is_mutable);
+        FieldSymbol* added = find_field(class_sym, field->name);
+        if (added) added->type_info = field->type_info;
     }
 
     /* Propagate abstract class flag from AST to symbol table */
@@ -4043,16 +4835,32 @@ static void preregister_class(SemanticAnalyzer* analyzer, Stmt* stmt) {
         MethodDecl* method = &class_stmt->methods[i];
 
         DataType* param_types = NULL;
+        OwnershipMode* param_ownerships = NULL;
         if (method->param_count > 0) {
             param_types = ALLOCATE(DataType, method->param_count);
+            param_ownerships = ALLOCATE(OwnershipMode, method->param_count);
             for (int j = 0; j < method->param_count; j++) {
                 param_types[j] = method->parameters[j].type;
+                param_ownerships[j] = method->parameters[j].ownership;
             }
         }
 
         add_method_to_class(class_sym, method->name, method->return_type,
-                            param_types, method->param_count,
+                            param_types, param_ownerships, method->param_count,
                             method->is_constructor, method->is_static, method->access);
+
+        if (class_sym->method_count > 0) {
+            MethodSymbol* added = &class_sym->methods[class_sym->method_count - 1];
+            if (!added->fn_type && strcmp(added->name, method->name) == 0) {
+                TypeInfo* result = method->return_type_info
+                    ? clone_type_info(method->return_type_info)
+                    : method->return_class_name
+                        ? create_named_type(method->return_type, method->return_class_name)
+                        : create_type_info(method->return_type);
+                added->fn_type = build_function_type_info_from_params(
+                    method->parameters, method->param_count, result);
+            }
+        }
 
         MethodSymbol* registered_method = find_method(class_sym, method->name);
         if (registered_method && method->return_type == TYPE_CLASS &&
@@ -4071,6 +4879,7 @@ static void preregister_class(SemanticAnalyzer* analyzer, Stmt* stmt) {
         }
 
         if (param_types) free(param_types);
+        free(param_ownerships);
     }
 }
 
@@ -4132,8 +4941,7 @@ bool analyze_program(SemanticAnalyzer* analyzer, Stmt** statements, int count) {
                 add_function(analyzer->symbols, func->name, func->return_type,
                              param_types, func->param_count, analyzer->scope_depth);
                 Symbol* function_symbol = lookup_symbol(analyzer->symbols, func->name);
-                if (function_symbol && function_symbol->kind == SYMBOL_FUNCTION)
-                    function_symbol->return_type_info = func->return_type_info;
+                record_function_signature(function_symbol, func);
                 if (param_types) free(param_types);
                 break;
             }

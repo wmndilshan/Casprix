@@ -1,6 +1,5 @@
 /*
- * Casprix Compiler - Closure Analysis and Code Generation
- * Handles lambda expressions with captured variables
+ * Casprix Compiler - Closure capture analysis
  */
 
 #ifndef CLOSURE_H
@@ -13,8 +12,7 @@
 // Capture mode
 typedef enum {
     CAPTURE_BY_VALUE,     // Copy the value
-    CAPTURE_BY_REFERENCE, // Reference to original
-    CAPTURE_BY_MOVE       // Move ownership into closure
+    CAPTURE_BY_REFERENCE  // The body assigns the variable (legacy backend only)
 } CaptureMode;
 
 // Captured variable information
@@ -23,52 +21,24 @@ typedef struct {
     DataType type;
     char* class_name;      // For TYPE_CLASS
     CaptureMode mode;
-    int parent_offset;     // Offset in parent's stack frame
-    int env_offset;        // Offset in closure environment
-    bool is_mutable;
+    bool is_mutable;       // Assigned inside the lambda, directly or nested
 } CapturedVar;
 
-// Closure environment
+// Everything a lambda uses from the scopes around it
 typedef struct {
+    int lambda_id;         // Unique ID
     CapturedVar* variables;
     int count;
-    int total_size;        // Total size in bytes
-    int alignment;         // Required alignment
-} ClosureEnv;
-
-// Closure metadata (attached to LambdaExpr)
-typedef struct {
-    ClosureEnv* environment;
-    char* mangled_name;    // Unique name for the lambda function
-    int lambda_id;         // Unique ID
-    bool needs_heap_alloc; // True if captures exist
+    bool captures_this;    // Uses the receiver of the enclosing method
 } ClosureMeta;
 
-// Initialize closure analyzer
+// Restart lambda numbering for a new program
 void init_closure_analyzer(void);
 
-// Analyze lambda expression to determine captures
-ClosureMeta* analyze_closure(LambdaExpr* lambda, SymbolTable* symtable, SymbolTable* parent_table);
+// Collect the free variables of a lambda. `enclosing` holds the bindings
+// visible where the lambda is written. Includes what nested lambdas need.
+ClosureMeta* analyze_closure(const LambdaExpr* lambda, SymbolTable* enclosing);
 
-// Calculate closure environment layout
-void layout_closure_env(ClosureEnv* env);
-
-// Check if variable is captured
-bool is_variable_captured(const char* var_name, ClosureEnv* env);
-
-// Get captured variable info
-CapturedVar* get_captured_var(const char* var_name, ClosureEnv* env);
-
-// Generate mangled name for lambda
-char* mangle_lambda_name(const char* context, int lambda_id);
-
-// Free closure metadata
 void free_closure_meta(ClosureMeta* meta);
-void free_closure_env(ClosureEnv* env);
-
-// Code generation helpers
-void emit_closure_allocation(ClosureMeta* meta, FILE* out);
-void emit_closure_setup(ClosureMeta* meta, FILE* out);
-void emit_closure_call(Expr* closure_expr, Expr** args, int arg_count, FILE* out);
 
 #endif // CLOSURE_H

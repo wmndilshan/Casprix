@@ -864,6 +864,67 @@ static void rename_block(MirFunction* func,
  * Main mem2reg entry point
  * ================================================================ */
 
+/* Removes phis that no non-phi instruction reaches. Mutually dependent phis
+ * (a variable scoped to a loop body, merged at both the header and the latch)
+ * keep each other "used" forever, so a plain use count never removes them. */
+static void remove_unreached_phis(MirFunction* func) {
+    MirInst** phis = NULL;
+    MirInst** work = NULL;
+    bool* live = NULL;
+    int count = 0;
+    int pending = 0;
+
+    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block)
+        for (MirInst* inst = bb->first; inst; inst = inst->next)
+            if (inst->opcode == MIR_PHI) count++;
+    if (count == 0) return;
+    phis = (MirInst**)malloc((size_t)count * sizeof(*phis));
+    work = (MirInst**)malloc((size_t)count * sizeof(*work));
+    live = (bool*)calloc((size_t)count, sizeof(*live));
+    if (!phis || !work || !live) goto done; /* keeping dead phis is safe */
+
+    count = 0;
+    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block)
+        for (MirInst* inst = bb->first; inst; inst = inst->next)
+            if (inst->opcode == MIR_PHI) phis[count++] = inst;
+
+    for (int p = 0; p < count; p++) {
+        for (MirBlock* bb = func->block_list; bb && !live[p]; bb = bb->next_block)
+            for (MirInst* inst = bb->first; inst; inst = inst->next)
+                if (inst->opcode != MIR_PHI && value_used_in_inst(inst, phis[p]->result)) {
+                    live[p] = true;
+                    work[pending++] = phis[p];
+                    break;
+                }
+    }
+    while (pending > 0) {
+        MirInst* user = work[--pending];
+        for (int p = 0; p < count; p++)
+            if (!live[p] && value_used_in_inst(user, phis[p]->result)) {
+                live[p] = true;
+                work[pending++] = phis[p];
+            }
+    }
+
+    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+        MirInst* inst = bb->first;
+        while (inst) {
+            MirInst* next = inst->next;
+            if (inst->opcode == MIR_PHI)
+                for (int p = 0; p < count; p++)
+                    if (phis[p] == inst && !live[p]) {
+                        unlink_inst(bb, inst);
+                        break;
+                    }
+            inst = next;
+        }
+    }
+done:
+    free(phis);
+    free(work);
+    free(live);
+}
+
 int mir_mem2reg(MirFunction* func, MirMem2RegStats* stats) {
     if (!func || !func->entry_block) return 0;
     (void)mir_validate_function(func);
@@ -999,8 +1060,10 @@ int mir_mem2reg(MirFunction* func, MirMem2RegStats* stats) {
 
     /* The entry MIR_UNDEF definitions above are reaching-definition seeds,
      * not runtime values. Remove dead phi chains to a fixed point, then drop
-     * only undefined seeds with no remaining SSA users. Live phis and seeds
+     * only undefined seeds with no remaining SSA users. Phis around a loop can
+     * feed only each other, so liveness starts from non-phi users. Live seeds
      * remain in MIR and are rejected at executable-backend validation. */
+    remove_unreached_phis(func);
     bool removed_dead_ssa = true;
     while (removed_dead_ssa) {
         removed_dead_ssa = false;

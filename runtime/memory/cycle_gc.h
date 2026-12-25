@@ -37,6 +37,8 @@ typedef struct {
     size_t cycles_found;        // Total cycles detected
     size_t objects_collected;   // Total objects freed by cycle collector
     size_t bytes_collected;     // Total bytes freed
+    size_t nodes_visited;       // Graph nodes visited across phases
+    size_t edges_traversed;     // Managed edges scanned across phases
 } CycleGCStats;
 
 // Cycle collector context
@@ -44,6 +46,8 @@ typedef struct CycleCollector {
     void** suspects;            // Buffer of suspect object pointers (user data ptrs)
     int suspect_count;          // Current number of suspects
     int suspect_capacity;       // Buffer capacity
+    int effective_threshold;    // Adaptive threshold (backs off on fruitless runs)
+    int fruitless_streak;       // Consecutive collections reclaiming 0 objects
     CycleGCConfig config;       // Configuration
     CycleGCStats stats;         // Statistics
     bool collecting;            // Guard against re-entrant collection

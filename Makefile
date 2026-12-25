@@ -108,8 +108,9 @@ INCLUDES = -I$(SRC_DIR) -I$(INCLUDE_DIR)
 # Output artefacts
 # ============================================================================
 
-TARGET      = $(BIN_DIR)/casprix$(EXE_EXT)
-RUNTIME_LIB = $(BIN_DIR)/libcasprix_runtime.a
+TARGET         = $(BIN_DIR)/casprix$(EXE_EXT)
+RUNTIME_LIB    = $(BIN_DIR)/libcasprix_runtime.a
+MANAGED_RT_LIB = $(BIN_DIR)/libcasprix_managed_rt.a
 
 # ============================================================================
 # Compiler sources
@@ -132,6 +133,7 @@ FRONTEND_SOURCES = \
 # Semantic analysis
 SEMA_SOURCES = \
     $(SRC_DIR)/compiler/sema/semantic.c \
+    $(SRC_DIR)/compiler/sema/sema_strbuf.c \
     $(SRC_DIR)/compiler/sema/symtable.c \
     $(SRC_DIR)/compiler/sema/ownership_check.c \
     $(SRC_DIR)/compiler/sema/escape_analysis.c \
@@ -155,13 +157,23 @@ MIR_SOURCES = \
     $(SRC_DIR)/compiler/ir/mir_builder.c \
     $(SRC_DIR)/compiler/ir/mir_printer.c \
     $(SRC_DIR)/compiler/ir/mir_lower.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_ownership.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_abi.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_strbuf.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_closure.c \
     $(SRC_DIR)/compiler/ir/mir_opt.c \
     $(SRC_DIR)/compiler/ir/mir_consteval.c \
     $(SRC_DIR)/compiler/ir/mir_borrow.c \
     $(SRC_DIR)/compiler/ir/mir_backend.c \
+    $(SRC_DIR)/compiler/ir/mir_backend_caps.c \
+    $(SRC_DIR)/compiler/ir/mir_liveness.c \
+    $(SRC_DIR)/compiler/ir/mir_regalloc.c \
+    $(SRC_DIR)/compiler/ir/mir_x86_64_direct.c \
+    $(SRC_DIR)/compiler/ir/mir_x86_64_direct_frame.c \
     $(SRC_DIR)/compiler/ir/mir_c_backend.c \
     $(SRC_DIR)/compiler/ir/mir_mem2reg.c \
     $(SRC_DIR)/compiler/ir/mir_inline.c \
+    $(SRC_DIR)/compiler/ir/mir_pipeline.c \
     $(SRC_DIR)/compiler/ir/mir_async.c \
     $(SRC_DIR)/compiler/ir/mir_regex.c
 
@@ -211,7 +223,14 @@ CVM_EXEC_SOURCES = \
     $(RUNTIME_DIR)/vm/cvm_engine.c \
     $(RUNTIME_DIR)/vm/jit_bridge.c \
     $(RUNTIME_DIR)/io/direct_io.c \
-    $(RUNTIME_DIR)/io/fast_format.c
+    $(RUNTIME_DIR)/io/fast_format.c \
+    $(RUNTIME_DIR)/memory/arc.c \
+    $(RUNTIME_DIR)/memory/cycle_gc.c \
+    $(RUNTIME_DIR)/memory/memory.c \
+    $(RUNTIME_DIR)/memory/ownership.c \
+    $(RUNTIME_DIR)/memory/tlocal_heap.c \
+    $(RUNTIME_DIR)/memory/native_string.c \
+    $(RUNTIME_DIR)/memory/native_strbuf.c
 CVM_EXEC_OBJECTS = $(patsubst $(RUNTIME_DIR)/%.c,$(OBJ_DIR)/runtime/%.o,$(CVM_EXEC_SOURCES))
 
 # ============================================================================
@@ -231,7 +250,27 @@ RUNTIME_MEMORY = \
     $(RUNTIME_DIR)/memory/gc.c \
     $(RUNTIME_DIR)/memory/region.c \
     $(RUNTIME_DIR)/memory/refcount.c \
-    $(RUNTIME_DIR)/memory/tlocal_heap.c
+    $(RUNTIME_DIR)/memory/tlocal_heap.c \
+    $(RUNTIME_DIR)/memory/native_class.c \
+    $(RUNTIME_DIR)/memory/native_string.c \
+    $(RUNTIME_DIR)/memory/native_strbuf.c \
+    $(RUNTIME_DIR)/memory/native_array.c
+
+MANAGED_RT_RUNTIME_SOURCES = \
+    $(RUNTIME_DIR)/memory/arc.c \
+    $(RUNTIME_DIR)/memory/cycle_gc.c \
+    $(RUNTIME_DIR)/memory/ownership.c \
+    $(RUNTIME_DIR)/memory/memory.c \
+    $(RUNTIME_DIR)/memory/tlocal_heap.c \
+    $(RUNTIME_DIR)/memory/native_class.c \
+    $(RUNTIME_DIR)/memory/native_string.c \
+    $(RUNTIME_DIR)/memory/native_strbuf.c \
+    $(RUNTIME_DIR)/memory/native_array.c \
+    $(RUNTIME_DIR)/object.c \
+    $(RUNTIME_DIR)/stdlib/string_ops.c
+MANAGED_RT_OBJECTS = \
+    $(patsubst $(RUNTIME_DIR)/%.c,$(OBJ_DIR)/runtime/%.o,$(MANAGED_RT_RUNTIME_SOURCES)) \
+    $(OBJ_DIR)/compiler/support/arena.o
 
 ifeq ($(OS),Windows_NT)
     COROUTINE_SRC = $(wildcard $(RUNTIME_DIR)/async/coroutine_win32.c)
@@ -277,9 +316,9 @@ endif
 
 all: $(TARGET)
 
-runtime: $(RUNTIME_LIB)
+runtime: $(RUNTIME_LIB) $(MANAGED_RT_LIB)
 
-all-libs: $(TARGET) $(RUNTIME_LIB)
+all-libs: $(TARGET) $(RUNTIME_LIB) $(MANAGED_RT_LIB)
 
 # ============================================================================
 # Link
@@ -295,6 +334,12 @@ $(RUNTIME_LIB): $(ALL_RUNTIME_OBJECTS) | $(BIN_DIR)
 	$(AR) rcs $@ $(ALL_RUNTIME_OBJECTS)
 	$(RANLIB) $@
 	@echo "Runtime library: $@"
+
+$(MANAGED_RT_LIB): $(MANAGED_RT_OBJECTS) | $(BIN_DIR)
+	@echo "[AR]   $@"
+	$(AR) rcs $@ $(MANAGED_RT_OBJECTS)
+	$(RANLIB) $@
+	@echo "Managed runtime library: $@"
 
 # ============================================================================
 # Compiler object rules
