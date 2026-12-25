@@ -356,27 +356,26 @@ static MirValueId lower_literal(MirLowerCtx* ctx, Expr* expr) {
     }
 }
 
+/* Address of a local or module-level variable; MIR_VALUE_NONE if neither. */
+static MirValueId variable_slot(MirLowerCtx* ctx, const char* name, MirType** type) {
+    MirValueId slot = mir_lower_var_get(ctx, name, type);
+    Symbol* symbol;
+    if (slot != MIR_VALUE_NONE || !ctx->symtable) return slot;
+    symbol = lookup_symbol(ctx->symtable, name);
+    if (!symbol_is_global_variable(symbol)) return MIR_VALUE_NONE;
+    *type = lower_symbol_storage_type(ctx, symbol);
+    return lower_global_addr(ctx, name, *type, symbol->is_const);
+}
+
 static MirValueId lower_variable(MirLowerCtx* ctx, Expr* expr) {
     VariableExpr* var = &expr->as.variable;
     MirType* var_type = NULL;
-    MirValueId alloca_id = mir_lower_var_get(ctx, var->name, &var_type);
-    Symbol* symbol = NULL;
+    MirValueId alloca_id = variable_slot(ctx, var->name, &var_type);
 
     if (alloca_id == MIR_VALUE_NONE) {
-        if (ctx->symtable) {
-            symbol = lookup_symbol(ctx->symtable, var->name);
-            if (symbol && symbol->kind == SYMBOL_FUNCTION)
-                return mir_lower_function_reference(ctx, expr);
-            if (symbol_is_global_variable(symbol)) {
-                MirType* global_type = lower_symbol_storage_type(ctx, symbol);
-                MirValueId global_ptr = lower_global_addr(ctx, var->name,
-                                                          global_type,
-                                                          symbol->is_const);
-                return mir_build_load(&ctx->builder, global_ptr,
-                                      global_type ? global_type : mir_type_i64(ctx->module));
-            }
-        }
-
+        Symbol* symbol = ctx->symtable ? lookup_symbol(ctx->symtable, var->name) : NULL;
+        if (symbol && symbol->kind == SYMBOL_FUNCTION)
+            return mir_lower_function_reference(ctx, expr);
         mir_lower_error(ctx, "'%s' is not reachable from this function", var->name);
         return mir_build_const_int(&ctx->builder, 0, mir_type_i64(ctx->module));
     }
@@ -626,8 +625,10 @@ static MirValueId lower_call(MirLowerCtx* ctx, Expr* expr) {
             call->arguments[0]->as.variable.name) {
             const char* name = call->arguments[0]->as.variable.name;
             MirType* vt = NULL;
-            MirValueId aid = mir_lower_var_get(ctx, name, &vt);
-            if (aid != MIR_VALUE_NONE) {
+            MirValueId aid = variable_slot(ctx, name, &vt);
+            if (aid == MIR_VALUE_NONE) {
+                mir_lower_error(ctx, "'%s' is not reachable from this function", name);
+            } else {
                 MirValueId cur = mir_build_load(&ctx->builder, aid,
                     vt ? vt : mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
                 MirValueId nul = mir_build_const_null(&ctx->builder,
