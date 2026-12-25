@@ -459,9 +459,9 @@ static int run_rescued_suspect(void) {
     cycle_gc_collect(cc);
     if (casprix_native_live_objects() != baseline + 2) return 1;
 
+    /* loop may be gone after this: nothing below touches it. */
     store_managed(owner, 8, NULL);
-    cycle_gc_add_suspect(cc, loop);
-    cycle_gc_collect(cc);
+    casprix_native_collect_cycles();
     left = casprix_native_live_objects() - baseline;
     casprix_native_arc_release(owner);
     cycle_gc_destroy(cc);
