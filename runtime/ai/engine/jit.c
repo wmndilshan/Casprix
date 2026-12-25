@@ -9,7 +9,9 @@
  *   Linux:   mmap(PROT_READ | PROT_WRITE | PROT_EXEC)
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "jit.h"
 #include <stdlib.h>
 #include <string.h>
