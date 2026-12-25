@@ -331,3 +331,84 @@ func main() -> int {
 "signature|type")
 
 message("managed closures cross-backend regression passed")
+
+# The legacy backend keeps closures in the frame that creates them. Everything
+# that would let one leave the frame, or outlive what it captured, is refused.
+managed_reject_legacy(legacy_return_closure
+"func mk(n: int) -> lambda(int) -> int { let k: int = n * 10
+ return |x: int| => x + k }
+func main() -> int { let f: lambda(int) -> int = mk(3)
+ return f(4) }"
+"Returning a capturing closure is not supported by the legacy backend")
+managed_reject_legacy(legacy_return_closure_variable
+"func mk(n: int) -> lambda(int) -> int { let k: int = n * 10
+ let g: lambda(int) -> int = |x: int| => x + k
+ return g }
+func main() -> int { let f: lambda(int) -> int = mk(3)
+ return f(4) }"
+"Returning a capturing closure is not supported by the legacy backend")
+managed_reject_legacy(legacy_store_closure_in_module_variable
+"let z: int = 1
+mut g: lambda(int) -> int = |x: int| => x + z
+func st() { let k: int = 30
+ g = |x: int| => x + k }
+func main() -> int { st()
+ return g(4) }"
+"would outlive a variable captured by the closure")
+managed_reject_legacy(legacy_closure_outlives_loop_variable
+"func main() -> int {
+ let z: int = 1
+ mut g: lambda(int) -> int = |x: int| => x + z
+ mut t: int = 0
+ for i in 0..3 { let k: int = i * 10
+  g = |x: int| => x + k
+  t = t + g(1) }
+ let q: int = 5
+ return g(4) + t }"
+"would outlive a variable captured by the closure")
+managed_reject_legacy(legacy_store_closure_in_field
+"class Hold { mut f: lambda(int) -> int }
+func main() -> int {
+    let k: int = 3
+    let h: Hold = new Hold()
+    h.f = |x: int| => x + k
+    let g: lambda(int) -> int = h.f
+    return g(1)
+}"
+"Storing a capturing closure is not supported by the legacy backend")
+managed_reject_legacy(legacy_pass_closure
+"func apply(f: lambda(int) -> int) -> int { return f(1) }
+func main() -> int {
+    let k: int = 3
+    return apply(|x: int| => x + k)
+}"
+"Passing a capturing closure as an argument is not supported by the legacy backend")
+managed_reject_legacy(legacy_switch_capture_count
+"func main() -> int {
+    let k: int = 3
+    mut f: lambda(int) -> int = |x: int| => x
+    if k > 2 { f = |x: int| => x + k }
+    return f(1)
+}"
+"cannot switch between closures")
+managed_case(legacy_supported_closures
+"class Counter {
+    mut n: int
+    func bump(d: int) -> int {
+        let f = |x: int| => this.n + x
+        this.n = this.n + d
+        return f(1)
+    }
+}
+let base: int = 2
+func twice(f: lambda(int) -> int) -> int { return f(f(1)) }
+func pick() -> lambda(int) -> int { return |x: int| => x + base }
+func main() -> int {
+    let c: Counter = new Counter()
+    let k: int = 4
+    let f = |x: int| => x + k
+    let g = |x: int| => f(x) * 2
+    let p: lambda(int) -> int = pick()
+    return c.bump(6) + g(f(1)) + twice(|x: int| => x * 3 + base) + p(1)
+}"
+45 NO_DIRECT LEGACY)

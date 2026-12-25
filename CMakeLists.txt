@@ -187,6 +187,7 @@ set(FRONTEND_SOURCES
 
 set(SEMA_SOURCES
     src/compiler/sema/semantic.c
+    src/compiler/sema/sema_closures.c
     src/compiler/sema/sema_strbuf.c
     src/compiler/sema/symtable.c
     src/compiler/sema/ownership_check.c

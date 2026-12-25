@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "compiler/sema/semantic.h"
+#include "compiler/sema/sema_closures.h"
 #include "compiler/sema/sema_strbuf.h"
 #include "compiler/sema/escape_analysis.h"
 #include "compiler/sema/drop_planner.h"
@@ -426,82 +427,6 @@ static bool declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param
     return true;
 }
 
-static void clear_symbol_closure_info(Symbol* symbol) {
-    if (!symbol) return;
-    symbol->is_closure_value = false;
-    symbol->closure_capture_count = 0;
-    symbol->closure_lambda_id = -1;
-    if (symbol->closure_capture_types) {
-        free(symbol->closure_capture_types);
-        symbol->closure_capture_types = NULL;
-    }
-}
-
-static void set_symbol_closure_info(Symbol* symbol, LambdaExpr* lambda) {
-    if (!symbol) return;
-
-    clear_symbol_closure_info(symbol);
-    if (!lambda || lambda->capture_count <= 0) {
-        return;
-    }
-
-    symbol->is_closure_value = true;
-    symbol->closure_capture_count = lambda->capture_count;
-    symbol->closure_lambda_id = lambda->closure_id;
-    if (lambda->capture_count > 0) {
-        symbol->closure_capture_types = ALLOCATE(DataType, lambda->capture_count);
-        for (int i = 0; i < lambda->capture_count; i++) {
-            symbol->closure_capture_types[i] = lambda->captured_types
-                ? lambda->captured_types[i]
-                : TYPE_I64;
-        }
-    }
-}
-
-static void copy_symbol_closure_info(Symbol* dst, Symbol* src) {
-    if (!dst) return;
-
-    clear_symbol_closure_info(dst);
-    if (!src || !src->is_closure_value) {
-        return;
-    }
-
-    dst->is_closure_value = true;
-    dst->closure_capture_count = src->closure_capture_count;
-    dst->closure_lambda_id = src->closure_lambda_id;
-    if (src->closure_capture_count > 0 && src->closure_capture_types) {
-        dst->closure_capture_types = ALLOCATE(DataType, src->closure_capture_count);
-        memcpy(dst->closure_capture_types, src->closure_capture_types,
-               sizeof(DataType) * src->closure_capture_count);
-    }
-}
-
-static bool expr_is_stack_closure_value(SemanticAnalyzer* analyzer, Expr* expr) {
-    Symbol* symbol;
-
-    if (!expr) return false;
-
-    if (expr->type == EXPR_LAMBDA) {
-        return expr->as.lambda.capture_count > 0;
-    }
-
-    if (expr->type != EXPR_VARIABLE || !expr->as.variable.name) {
-        return false;
-    }
-
-    symbol = lookup_symbol(analyzer->symbols, expr->as.variable.name);
-    if (symbol && symbol->is_closure_value) {
-        VariableExpr* var = &expr->as.variable;
-        var->is_closure_value = true;
-        var->closure_capture_count = symbol->closure_capture_count;
-        var->closure_lambda_id = symbol->closure_lambda_id;
-        if (symbol->closure_capture_types && symbol->closure_capture_count > 0 && !var->closure_capture_types) {
-            var->closure_capture_types = ALLOCATE(DataType, symbol->closure_capture_count);
-            memcpy(var->closure_capture_types, symbol->closure_capture_types, sizeof(DataType) * symbol->closure_capture_count);
-        }
-    }
-    return symbol && symbol->is_closure_value;
-}
 
 // Check if access to a member is allowed based on access modifier
 static bool can_access_member(SemanticAnalyzer* analyzer, ClassSymbol* target_class,
@@ -974,6 +899,9 @@ static bool check_method_argument_ownership(SemanticAnalyzer* analyzer, Expr** a
     bool ok = true;
     for (int i = 0; i < count; i++) {
         if (!args[i] || args[i]->data_type == TYPE_ERROR) continue;
+        if (!sema_check_closure_stays(analyzer, args[i],
+                                      "Passing a capturing closure as an argument"))
+            ok = false;
         if (method->fn_type &&
             !check_value_type(analyzer, args[i], method->fn_type->param_types[i]))
             ok = false;
@@ -1136,8 +1064,8 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
          * visible to the enclosing scope. UNCHECKED SAFETY (v1): the borrow
          * checker does not yet reason about a closure aliasing the variables
          * it captures by reference, nor about two such closures aliasing the
-         * same variable. Returning such a closure is still rejected below
-         * (see the "Returning capturing closure values" gate). */
+         * same variable. The legacy backend refuses to let such a closure
+         * leave its frame (sema_closures.c). */
         supported_callable = true;
     }
 
@@ -1215,24 +1143,14 @@ static void analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             has_error = true;
         }
 
-        /* Plain function references and non-capturing lambdas may be passed as
-         * function-typed arguments (the ABI is a bare code pointer). A
-         * *capturing* closure value cannot yet: the AST backend does not
-         * marshal the closure handle (code ptr + captured environment) across a
-         * call boundary, so the callee would invoke a bare pointer and crash.
-         * Reject it here with a clear message rather than miscompiling.
-         * (Direct calls of capturing closures, and binding/reassigning them,
-         * are supported — see the mutable-capture work.) */
+        /* Plain functions and non-capturing lambdas are bare code pointers in
+         * the legacy backend; a capturing closure is not. */
         if (signature->param_types &&
             !check_value_type(analyzer, call->arguments[i], signature->param_types[i]))
             has_error = true;
-        if (!analyzer->mir_backend && expected_type == TYPE_FUNC &&
-            expr_is_stack_closure_value(analyzer, call->arguments[i])) {
-            report_semantic_error(call->arguments[i]->line, call->arguments[i]->column,
-                "Passing a capturing closure value as a function argument is not "
-                "supported yet (pass a plain function or a non-capturing lambda)");
+        if (!sema_check_closure_stays(analyzer, call->arguments[i],
+                                      "Passing a capturing closure as an argument"))
             has_error = true;
-        }
     }
     for (int i = 0; i < call->arg_count; i++) {
         const char* name = temporary_borrow_name(call->arguments[i]);
@@ -1700,6 +1618,8 @@ static void analyze_array_literal_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     DataType element_type = TYPE_I32;  // Default element type
     for (int i = 0; i < array_literal->element_count; i++) {
         analyze_expr(analyzer, array_literal->elements[i]);
+        sema_check_closure_stays(analyzer, array_literal->elements[i],
+                                 "Storing a capturing closure");
         if (i == 0) {
             element_type = array_literal->elements[i]->data_type;
         } else if (array_literal->elements[i]->data_type != TYPE_ERROR &&
@@ -2191,10 +2111,41 @@ static void check_capture_owned(const Expr* expr, const Symbol* symbol) {
     report_semantic_error(expr->line, expr->column, msg);
 }
 
+/* Module variables have one fixed address that every lambda can use, so the
+ * legacy backend does not pass them as captures. */
+static void drop_module_captures(SemanticAnalyzer* analyzer, ClosureMeta* meta) {
+    int kept = 0;
+    for (int i = 0; i < meta->count; i++) {
+        CapturedVar* var = &meta->variables[i];
+        const Symbol* symbol = lookup_symbol(analyzer->symbols, var->var_name);
+        if (symbol && symbol->scope_depth == 0) {
+            free(var->var_name);
+            free(var->class_name);
+        } else {
+            meta->variables[kept++] = *var;
+        }
+    }
+    meta->count = kept;
+}
+
+static void add_receiver_capture(SemanticAnalyzer* analyzer, LambdaExpr* lambda) {
+    int n = lambda->capture_count++;
+    lambda->captured_vars = GROW_ARRAY(char*, lambda->captured_vars, n, n + 1);
+    lambda->captured_class_names = GROW_ARRAY(char*, lambda->captured_class_names, n, n + 1);
+    lambda->captured_types = GROW_ARRAY(DataType, lambda->captured_types, n, n + 1);
+    lambda->captured_is_mutable = GROW_ARRAY(bool, lambda->captured_is_mutable, n, n + 1);
+    lambda->captured_vars[n] = strdup("this");
+    lambda->captured_class_names[n] = analyzer->current_class
+        ? strdup(analyzer->current_class->name) : NULL;
+    lambda->captured_types[n] = TYPE_CLASS;
+    lambda->captured_is_mutable[n] = false;
+}
+
 /* Fill in the capture list and tell each captured binding who captured it. */
 static void record_lambda_captures(SemanticAnalyzer* analyzer, Expr* expr) {
     LambdaExpr* lambda = &expr->as.lambda;
     ClosureMeta* meta = analyze_closure(lambda, analyzer->symbols);
+    if (!analyzer->mir_backend) drop_module_captures(analyzer, meta);
 
     clear_lambda_captures(lambda);
     lambda->closure_id = meta->lambda_id;
@@ -2224,6 +2175,8 @@ static void record_lambda_captures(SemanticAnalyzer* analyzer, Expr* expr) {
             if (analyzer->mir_backend) check_capture_owned(expr, symbol);
         }
     }
+    /* The legacy backend passes captures as parameters, the receiver too. */
+    if (meta->captures_this && !analyzer->mir_backend) add_receiver_capture(analyzer, lambda);
     free_closure_meta(meta);
 }
 
@@ -2274,6 +2227,7 @@ static void analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     if (lambda->is_expression) {
         analyze_expr(analyzer, lambda->expr_body);
         result = lambda->expr_body;
+        sema_check_closure_stays(analyzer, lambda->expr_body, "Returning a capturing closure");
         if (lambda->return_type == TYPE_ERROR && result &&
             result->data_type != TYPE_ERROR)
             lambda->return_type = result->data_type;
@@ -2768,17 +2722,7 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 TypeInfo* fn_info = decl->type_info ? decl->type_info : decl->initializer->type_info;
                 apply_fn_signature_to_symbol(symbol, fn_info);
 
-                if (decl->initializer && decl->initializer->type == EXPR_LAMBDA) {
-                    set_symbol_closure_info(symbol, &decl->initializer->as.lambda);
-                } else if (decl->initializer &&
-                           decl->initializer->type == EXPR_VARIABLE &&
-                           decl->initializer->as.variable.name) {
-                    Symbol* init_symbol = lookup_symbol(analyzer->symbols,
-                                                       decl->initializer->as.variable.name);
-                    copy_symbol_closure_info(symbol, init_symbol);
-                } else {
-                    clear_symbol_closure_info(symbol);
-                }
+                sema_bind_function_value(analyzer, symbol, decl->initializer);
             }
 
             /* ── Linear Type System: register String / StringView ────────
@@ -2897,6 +2841,10 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 
     check_assigned_type(analyzer, assign->target, assign->value);
+
+    if (assign->target->type != EXPR_VARIABLE &&
+        !sema_check_closure_stays(analyzer, assign->value, "Storing a capturing closure"))
+        return;
 
     if (assign->value->data_type == TYPE_SLICE &&
         assign->target->type == EXPR_MEMBER_ACCESS) {
@@ -3046,21 +2994,8 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 bind_array_element(analyzer, symbol, assign->value);
 
             if (symbol->type == TYPE_FUNC) {
-                if (assign->value->type == EXPR_LAMBDA) {
-                    LambdaExpr* lambda = &assign->value->as.lambda;
-                    /* Reassigning a func-typed binding to a capturing lambda
-                     * with mutable captures is supported (by-reference capture
-                     * codegen). UNCHECKED SAFETY (v1): no alias/lifetime
-                     * verification for the captured variables. */
-                    set_symbol_closure_info(symbol, lambda);
-                } else if (assign->value->type == EXPR_VARIABLE &&
-                           assign->value->as.variable.name) {
-                    Symbol* value_symbol = lookup_symbol(analyzer->symbols,
-                                                         assign->value->as.variable.name);
-                    copy_symbol_closure_info(symbol, value_symbol);
-                } else {
-                    clear_symbol_closure_info(symbol);
-                }
+                if (!sema_check_closure_assignment(analyzer, symbol, assign->value)) return;
+                sema_bind_function_value(analyzer, symbol, assign->value);
             }
         }
     }
@@ -3966,13 +3901,8 @@ static void analyze_return_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             analyzer->current_function_return_type = ret->value->data_type;
         }
 
-        /*
-        if (expr_is_stack_closure_value(analyzer, ret->value)) {
-            report_semantic_error(stmt->line, stmt->column,
-                "Returning capturing closure values is not implemented yet");
+        if (!sema_check_closure_stays(analyzer, ret->value, "Returning a capturing closure"))
             return;
-        }
-        */
 
         /* ── Memory model safety: prevent returning references to local stack-allocated variables ── */
         if (ret->value->data_type == TYPE_SLICE) {
