@@ -210,6 +210,19 @@ func main() -> int { mut n: int = 1
  return a.k(&mut n) }"
 4 LEGACY)
 
+managed_case(super_returns_closure
+"class Animal {
+ mut v: int
+ func handler() -> lambda(int) -> int { return |x: int| => x + this.v } }
+class Dog extends Animal {
+ func handler() -> lambda(int) -> int { let inner = super.handler()
+ return |x: int| => inner(x) * 2 } }
+func main() -> int { let a: Animal = new Dog()
+ a.v = 3
+ let f = a.handler()
+ return f(4) }"
+14)
+
 managed_reject_lowering(static_field
 "class Tally { static mut count: int = 4
  func n() -> int { return 1 } }
@@ -272,3 +285,15 @@ managed_reject(duplicate_method
  func f() -> int { return 2 } }
 func main() -> int { return 0 }"
 "is declared twice")
+
+managed_reject(super_argument_type
+"class Animal { func eat(n: int) -> int { return n } }
+class Dog extends Animal { func eat(n: int) -> int { return super.eat(\"bone\") } }
+func main() -> int { return 0 }"
+"Argument 1 type mismatch")
+
+managed_reject(super_private_method
+"class Animal { private func secret() -> int { return 1 } }
+class Dog extends Animal { func eat() -> int { return super.secret() } }
+func main() -> int { return 0 }"
+"Cannot access private member")

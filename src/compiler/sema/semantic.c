@@ -1182,6 +1182,67 @@ static void analyze_this_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     expr->data_type = TYPE_CLASS;
 }
 
+/* A call of `method`, found in `cls`: checks access and arguments, and gives
+ * `expr` the type of the result. */
+static void analyze_method_call(SemanticAnalyzer* analyzer, Expr* expr, ClassSymbol* cls,
+                                const MethodSymbol* method, Expr** arguments, int arg_count) {
+    char msg[256];
+    if (!can_access_member(analyzer, cls, method->access, expr->line, expr->column,
+                           method->name)) {
+        expr->data_type = TYPE_ERROR;
+        return;
+    }
+    if (arg_count != method->param_count) {
+        snprintf(msg, sizeof(msg), "Method '%s' expects %d arguments but got %d",
+                 method->name, method->param_count, arg_count);
+        report_semantic_error(expr->line, expr->column, msg);
+        expr->data_type = TYPE_ERROR;
+        return;
+    }
+    for (int i = 0; i < arg_count; i++) {
+        analyze_expr(analyzer, arguments[i]);
+        if (arguments[i]->data_type != TYPE_ERROR &&
+            !types_compatible(arguments[i]->data_type, method->param_types[i])) {
+            snprintf(msg, sizeof(msg), "Argument %d type mismatch (expected %s, got %s)",
+                     i + 1, type_to_string(method->param_types[i]),
+                     type_to_string(arguments[i]->data_type));
+            report_type_error(arguments[i]->line, arguments[i]->column, msg);
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
+    }
+    if (!check_method_argument_ownership(analyzer, arguments, arg_count, method)) {
+        expr->data_type = TYPE_ERROR;
+        return;
+    }
+    expr->data_type = method->return_type;
+    set_function_result_type(expr, method);
+    if (method->return_type == TYPE_CLASS) {
+        free(expr->class_name);
+        expr->class_name = strdup(method->return_class_name ? method->return_class_name
+                                                            : cls->name);
+    }
+}
+
+static void set_field_type(SemanticAnalyzer* analyzer, Expr* expr, ClassSymbol* cls,
+                           const FieldSymbol* field) {
+    if (!can_access_member(analyzer, cls, field->access, expr->line, expr->column,
+                           field->name)) {
+        expr->data_type = TYPE_ERROR;
+        return;
+    }
+    expr->data_type = field->type;
+    if (field->type_info &&
+        (field->type_info->base == TYPE_FUNC || is_array_type(field->type_info))) {
+        if (expr->type_info) free_type_info(expr->type_info);
+        expr->type_info = clone_type_info(field->type_info);
+    }
+    if (field->type == TYPE_CLASS && field->class_name) {
+        free(expr->class_name);
+        expr->class_name = strdup(field->class_name);
+    }
+}
+
 static void analyze_super_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     SuperExpr* super_expr = &expr->as.super_expr;
     
@@ -1239,28 +1300,8 @@ static void analyze_super_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             return;
         }
         
-        // Type check arguments
-        if (super_expr->arg_count != method->param_count) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "Method '%s' expects %d arguments, got %d",
-                    super_expr->member_name, method->param_count, super_expr->arg_count);
-            report_semantic_error(expr->line, expr->column, msg);
-            expr->data_type = TYPE_ERROR;
-            return;
-        }
-        
-        // Analyze arguments
-        for (int i = 0; i < super_expr->arg_count; i++) {
-            analyze_expr(analyzer, super_expr->arguments[i]);
-        }
-        if (!check_method_argument_ownership(analyzer, super_expr->arguments,
-                                             super_expr->arg_count, method)) {
-            expr->data_type = TYPE_ERROR;
-            return;
-        }
-        
-        expr->data_type = method->return_type;
-        expr->class_name = method->return_class_name ? strdup(method->return_class_name) : NULL;
+        analyze_method_call(analyzer, expr, parent_class, method, super_expr->arguments,
+                            super_expr->arg_count);
     } else {
         // Look for field in parent class
         FieldSymbol* field = find_field(parent_class, super_expr->member_name);
@@ -1273,8 +1314,7 @@ static void analyze_super_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             return;
         }
         
-        expr->data_type = field->type;
-        expr->class_name = field->class_name ? strdup(field->class_name) : NULL;
+        set_field_type(analyzer, expr, parent_class, field);
     }
 }
 
@@ -1823,53 +1863,8 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             return;
         }
 
-        // Check access permissions
-        if (!can_access_member(analyzer, class_sym, method->access, expr->line, expr->column, member->member_name)) {
-            expr->data_type = TYPE_ERROR;
-            return;
-        }
-
-        // Validate argument count
-        if (member->arg_count != method->param_count) {
-            char msg[256];
-            snprintf(msg, sizeof(msg),
-                    "Method '%s' expects %d arguments but got %d",
-                    member->member_name, method->param_count, member->arg_count);
-            report_semantic_error(expr->line, expr->column, msg);
-            expr->data_type = TYPE_ERROR;
-            return;
-        }
-
-        // Analyze arguments and check types
-        for (int i = 0; i < member->arg_count; i++) {
-            analyze_expr(analyzer, member->arguments[i]);
-            if (!types_compatible(member->arguments[i]->data_type, method->param_types[i])) {
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                        "Argument %d type mismatch (expected %s, got %s)",
-                        i + 1,
-                        type_to_string(method->param_types[i]),
-                        type_to_string(member->arguments[i]->data_type));
-                report_type_error(member->arguments[i]->line, member->arguments[i]->column, msg);
-                expr->data_type = TYPE_ERROR;
-                return;
-            }
-        }
-        if (!check_method_argument_ownership(analyzer, member->arguments,
-                                             member->arg_count, method)) {
-            expr->data_type = TYPE_ERROR;
-            return;
-        }
-
-        expr->data_type = method->return_type;
-        set_function_result_type(expr, method);
-
-        if (method->return_type == TYPE_CLASS) {
-            free(expr->class_name);
-            expr->class_name = strdup(method->return_class_name
-                                      ? method->return_class_name
-                                      : class_sym->name);
-        }
+        analyze_method_call(analyzer, expr, class_sym, method, member->arguments,
+                            member->arg_count);
     } else {
         // Field access
         FieldSymbol* field = find_field(class_sym, member->member_name);
@@ -1882,23 +1877,7 @@ static void analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             return;
         }
 
-        // Check access permissions
-        if (!can_access_member(analyzer, class_sym, field->access, expr->line, expr->column, member->member_name)) {
-            expr->data_type = TYPE_ERROR;
-            return;
-        }
-
-        expr->data_type = field->type;
-        if (field->type_info &&
-            (field->type_info->base == TYPE_FUNC || is_array_type(field->type_info))) {
-            if (expr->type_info) free_type_info(expr->type_info);
-            expr->type_info = clone_type_info(field->type_info);
-        }
-        // If field is a class type, propagate the class name
-        if (field->type == TYPE_CLASS && field->class_name) {
-            free(expr->class_name);
-            expr->class_name = strdup(field->class_name);
-        }
+        set_field_type(analyzer, expr, class_sym, field);
     }
 }
 
@@ -1962,51 +1941,8 @@ static void analyze_static_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             return;
         }
 
-        // Check access permissions
-        if (!can_access_member(analyzer, class_sym, method->access, expr->line, expr->column, static_access->member_name)) {
-            expr->data_type = TYPE_ERROR;
-            return;
-        }
-
-        // Validate argument count
-        if (static_access->arg_count != method->param_count) {
-            char msg[256];
-            snprintf(msg, sizeof(msg),
-                    "Method '%s' expects %d arguments but got %d",
-                    static_access->member_name, method->param_count, static_access->arg_count);
-            report_semantic_error(expr->line, expr->column, msg);
-            expr->data_type = TYPE_ERROR;
-            return;
-        }
-
-        // Analyze arguments
-        for (int i = 0; i < static_access->arg_count; i++) {
-            Expr* arg = static_access->arguments[i];
-            analyze_expr(analyzer, arg);
-            if (arg->data_type != TYPE_ERROR &&
-                !types_compatible(arg->data_type, method->param_types[i])) {
-                char msg[256];
-                snprintf(msg, sizeof(msg), "Argument %d type mismatch (expected %s, got %s)",
-                         i + 1, type_to_string(method->param_types[i]),
-                         type_to_string(arg->data_type));
-                report_type_error(arg->line, arg->column, msg);
-                expr->data_type = TYPE_ERROR;
-                return;
-            }
-        }
-        if (!check_method_argument_ownership(analyzer, static_access->arguments,
-                                             static_access->arg_count, method)) {
-            expr->data_type = TYPE_ERROR;
-            return;
-        }
-
-        expr->data_type = method->return_type;
-        set_function_result_type(expr, method);
-        if (method->return_type == TYPE_CLASS) {
-            free(expr->class_name);
-            expr->class_name = strdup(method->return_class_name ? method->return_class_name
-                                                                : class_sym->name);
-        }
+        analyze_method_call(analyzer, expr, class_sym, method, static_access->arguments,
+                            static_access->arg_count);
     } else {
         // Static field access
         FieldSymbol* field = find_field(class_sym, static_access->member_name);
@@ -2029,17 +1965,7 @@ static void analyze_static_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             return;
         }
 
-        // Check access permissions
-        if (!can_access_member(analyzer, class_sym, field->access, expr->line, expr->column, static_access->member_name)) {
-            expr->data_type = TYPE_ERROR;
-            return;
-        }
-
-        expr->data_type = field->type;
-        if (field->type == TYPE_CLASS && field->class_name) {
-            free(expr->class_name);
-            expr->class_name = strdup(field->class_name);
-        }
+        set_field_type(analyzer, expr, class_sym, field);
     }
 }
 
