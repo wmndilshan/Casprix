@@ -209,18 +209,6 @@ static void emit_load_var_addr(AssemblyGenerator* gen, const char* name, const c
     }
 }
 
-static DataType closure_call_arg_type(const Symbol* symbol, int arg_index) {
-    if (!symbol) return TYPE_I64;
-    if (arg_index < symbol->closure_capture_count) {
-        return TYPE_PTR;
-    }
-    arg_index -= symbol->closure_capture_count;
-    if (symbol->param_types && arg_index >= 0 && arg_index < symbol->param_count) {
-        return symbol->param_types[arg_index];
-    }
-    return TYPE_I64;
-}
-
 static void emit_lambda_call_arg(AssemblyGenerator* gen, const LambdaExpr* lambda,
                                  Expr** call_args, int call_arg_count, int arg_index,
                                  const char* reg, SymbolTable* symbols) {
@@ -256,26 +244,6 @@ static void emit_closure_call_arg_from_var(AssemblyGenerator* gen, const Variabl
 
     if (var) {
         arg_index -= var->closure_capture_count;
-    }
-
-    if (arg_index >= 0 && arg_index < call_arg_count) {
-        generate_asm_expr(gen, call_args[arg_index], reg, symbols);
-        return;
-    }
-
-    emit_asm(gen, "    xor %s, %s\n", reg, reg);
-}
-
-static void emit_closure_call_arg(AssemblyGenerator* gen, const Symbol* symbol,
-                                  Expr** call_args, int call_arg_count, int arg_index,
-                                  const char* reg, SymbolTable* symbols) {
-    if (symbol && arg_index < symbol->closure_capture_count) {
-        emit_asm(gen, "    mov %s, [r12 + %d]\n", reg, 8 * (arg_index + 1));
-        return;
-    }
-
-    if (symbol) {
-        arg_index -= symbol->closure_capture_count;
     }
 
     if (arg_index >= 0 && arg_index < call_arg_count) {
@@ -1215,6 +1183,19 @@ static void generate_asm_binary(AssemblyGenerator* gen, Expr* expr, const char* 
     
     // Generate left operand into reg
     generate_asm_expr(gen, binary->left, reg, symbols);
+
+    /* The right side of && and || runs only when the left does not decide. */
+    if (binary->operator == TOKEN_AND || binary->operator == TOKEN_OR) {
+        unsigned label = asm_new_arithmetic_label();
+        asm_normalize_reg(gen, reg, binary->left->data_type);
+        emit_asm(gen, "    test %s, %s\n", reg, reg);
+        emit_asm(gen, "    %s near .Llogic_end_%u\n",
+                 binary->operator == TOKEN_AND ? "jz" : "jnz", label);
+        generate_asm_expr(gen, binary->right, reg, symbols);
+        asm_normalize_reg(gen, reg, binary->right->data_type);
+        emit_asm(gen, ".Llogic_end_%u:\n", label);
+        return;
+    }
     
     // Save left operand
     emit_asm(gen, "    push %s\n", reg);
@@ -1385,12 +1366,6 @@ static void generate_asm_binary(AssemblyGenerator* gen, Expr* expr, const char* 
             emit_asm(gen, type_is_unsigned(binary->left->data_type)
                          ? "    setae al\n" : "    setge al\n");
             emit_asm(gen, "    movzx %s, al\n", reg);
-            break;
-        case TOKEN_AND:
-            emit_asm(gen, "    and %s, rbx\n", reg);
-            break;
-        case TOKEN_OR:
-            emit_asm(gen, "    or %s, rbx\n", reg);
             break;
         /* ── Bitwise operators ── */
         case TOKEN_BITAND:
