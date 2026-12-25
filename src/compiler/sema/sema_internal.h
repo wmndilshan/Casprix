@@ -84,9 +84,17 @@ void sema_analyze_method_call(SemanticAnalyzer* analyzer, Expr* expr, ClassSymbo
                               const MethodSymbol* method, Expr** arguments, int arg_count);
 void sema_analyze_new_expr(SemanticAnalyzer* analyzer, Expr* expr);
 
-/* semantic.c */
+/* sema_members.c */
+bool sema_is_module_alias(const SemanticAnalyzer* analyzer, const char* name);
 bool sema_can_access_member(SemanticAnalyzer* analyzer, ClassSymbol* target_class,
                             AccessModifier access, int line, int col, const char* member_name);
+void sema_analyze_this_expr(SemanticAnalyzer* analyzer, Expr* expr);
+void sema_analyze_super_expr(SemanticAnalyzer* analyzer, Expr* expr);
+void sema_analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr);
+void sema_analyze_static_access_expr(SemanticAnalyzer* analyzer, Expr* expr);
+void sema_validate_assignment_target_mutability(SemanticAnalyzer* analyzer, Stmt* stmt);
+
+/* semantic.c */
 void sema_analyze_expr(SemanticAnalyzer* analyzer, Expr* expr);
 
 #endif
