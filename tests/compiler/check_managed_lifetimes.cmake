@@ -489,26 +489,3 @@ func main() -> int {
     endif()
 endfunction()
 check_cvm_extern()
-
-# Overridden methods need virtual dispatch, which MIR does not have.
-managed_reject_lowering(neg_virtual_dispatch
-"class Shape {
-    mut n: int
-    func area() -> int {
-        return 1
-    }
-}
-class Sq extends Shape {
-    func area() -> int {
-        return this.n * this.n
-    }
-}
-func f(s: Shape) -> int {
-    return s.area()
-}
-func main() -> int {
-    let q: Sq = new Sq()
-    q.n = 5
-    return f(q)
-}"
-"virtual dispatch is not supported")

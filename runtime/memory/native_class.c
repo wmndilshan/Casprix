@@ -98,13 +98,14 @@ static CasprixNativeClassInfo* class_info_get(const char* name, int size,
     info->n_managed = n_managed;
     info->refs = 1;
     if (n_managed > 0) {
-        info->offsets = (int*)malloc((size_t)n_managed * sizeof(int));
-        if (!info->offsets) {
-            free(info->name);
+        int* fields = (int*)malloc((size_t)n_managed * sizeof(int));
+        if (!fields) {
+            free(copy);
             free(info);
             return NULL;
         }
-        for (int i = 0; i < n_managed; i++) info->offsets[i] = offsets[i];
+        for (int i = 0; i < n_managed; i++) fields[i] = offsets[i];
+        info->offsets = fields;
     }
     info->next = g_native_classes;
     g_native_classes = info;
@@ -118,8 +119,8 @@ static void class_info_release(CasprixNativeClassInfo* info) {
     for (link = &g_native_classes; *link; link = &(*link)->next) {
         if (*link == info) {
             *link = info->next;
-            free(info->offsets);
-            free(info->name);
+            free((void*)info->offsets);
+            free((void*)info->name);
             free(info);
             return;
         }
@@ -191,29 +192,39 @@ static void native_dtor(void* obj) {
     class_info_release(info);
 }
 
+static void* object_new(const CasprixNativeClassInfo* info) {
+    size_t size = (size_t)info->size;
+    void* mem;
+
+    if (info->n_managed > 0) {
+        mem = arc_alloc_full(size, native_dtor, native_scan);
+        if (mem) arc_set_cycle_clear(mem, native_cycle_clear);
+    } else {
+        mem = arc_alloc_full(size, native_dtor, NULL);
+        if (mem) arc_mark_acyclic(mem);
+    }
+    if (!mem) native_abort("class allocation failed");
+    *(const CasprixNativeClassInfo**)mem = info;
+    return mem;
+}
+
 void* casprix_native_obj_alloc(int32_t size, int32_t n_managed,
                                const int32_t* offsets, const char* name) {
     CasprixNativeClassInfo* info;
-    void* mem;
 
     (void)native_mm();
     if (size < 16) size = 16;
     info = class_info_get(name, size, offsets, n_managed);
     if (!info) native_abort("invalid managed class layout");
+    return object_new(info);
+}
 
-    if (info->n_managed > 0) {
-        mem = arc_alloc_full((size_t)size, native_dtor, native_scan);
-        if (mem) arc_set_cycle_clear(mem, native_cycle_clear);
-    } else {
-        mem = arc_alloc_full((size_t)size, native_dtor, NULL);
-        if (mem) arc_mark_acyclic(mem);
-    }
-    if (!mem) {
-        class_info_release(info);
-        native_abort("class allocation failed");
-    }
-    *(CasprixNativeClassInfo**)mem = info;
-    return mem;
+void* casprix_native_class_new(const CasprixNativeClassInfo* type) {
+    (void)native_mm();
+    if (!type || type->refs != 0 || type->size < 16 || type->n_managed < 0 ||
+        (type->n_managed > 0 && !type->offsets))
+        native_abort("invalid class descriptor");
+    return object_new(type);
 }
 
 void casprix_native_arc_retain(void* obj) {

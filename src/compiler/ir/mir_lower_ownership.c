@@ -90,6 +90,9 @@ bool mir_lower_expr_transfers_fresh_arc(MirLowerCtx* ctx, Expr* expr) {
             return mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name) &&
                    (expr->as.member.is_method_call ||
                     mir_lower_expr_transfers_fresh_arc(ctx, expr->as.member.object));
+        case EXPR_SUPER:
+            return expr->as.super_expr.is_method_call &&
+                   mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name);
         case EXPR_STATIC_ACCESS:
             return expr->as.static_access.is_method_call &&
                    mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name);

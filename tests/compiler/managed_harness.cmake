@@ -20,6 +20,10 @@ if(NOT DEFINED CASPRIX_EXE OR NOT DEFINED SOURCE_ROOT OR
     message(FATAL_ERROR "missing managed regression arguments")
 endif()
 cmake_policy(SET CMP0057 NEW) # if(IN_LIST)
+# The legacy backend does not release every temporary and replaced array element
+# (docs/development/current-state.md). A sanitizer build still has to report its
+# memory errors, so only leak detection is turned off for these programs.
+set(LEGACY_RUN_ENV "ASAN_OPTIONS=detect_leaks=0")
 if(NOT DEFINED SHARD_COUNT)
     set(SHARD_COUNT 1)
 endif()
@@ -74,7 +78,11 @@ function(managed_native_cell cell base input expect spill)
     if(NOT rc EQUAL 0)
         message(FATAL_ERROR "${cell} failed to compile (${rc}):\n${errv}\n${outv}")
     endif()
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_NATIVE_ARC_STATS=1"
+    set(run_env "CASPRIX_NATIVE_ARC_STATS=1")
+    if("--legacy-backend" IN_LIST ARGN)
+        list(APPEND run_env "${LEGACY_RUN_ENV}")
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${run_env}
             "${base}${EXE_SUFFIX}"
         WORKING_DIRECTORY "${SOURCE_ROOT}"
         RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
@@ -185,6 +193,9 @@ function(managed_print name source expect)
                     message(FATAL_ERROR "${cell} failed to compile (${rc}):\n${errv}\n${outv}")
                 endif()
                 set(command "${base}${EXE_SUFFIX}")
+                if(mode STREQUAL "--legacy-backend")
+                    set(command "${CMAKE_COMMAND}" -E env "${LEGACY_RUN_ENV}" ${command})
+                endif()
             endif()
             execute_process(COMMAND ${command}
                 WORKING_DIRECTORY "${SOURCE_ROOT}"

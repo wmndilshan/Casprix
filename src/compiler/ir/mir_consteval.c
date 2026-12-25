@@ -67,7 +67,7 @@ bool mir_consteval_eligible(MirFunction* func) {
                 case MIR_ARC_RETAIN:
                 case MIR_ARC_RELEASE:
                 case MIR_CALL_INDIRECT:
-                case MIR_CALL_VIRTUAL:
+                case MIR_METHOD_ADDR:
                     return false;
 
                 /* Direct calls: only constexpr-eligible callees allowed */

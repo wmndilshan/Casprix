@@ -248,6 +248,8 @@ bool add_class(SymbolTable* table, const char* name, const char* parent_name, in
     ClassSymbol* cls = ALLOCATE(ClassSymbol, 1);
     cls->name = strdup(name);
     cls->parent = NULL;
+    cls->decl = NULL;
+    cls->return_class_name = NULL;
     cls->is_abstract = false;  //Will be set to true if class has abstract methods
     cls->fields = NULL;
     cls->field_count = 0;
@@ -362,16 +364,6 @@ bool add_method_to_class(ClassSymbol* class_sym, const char* name, DataType retu
     if (!is_constructor && !is_static && class_sym->parent) {
         MethodSymbol* parent_method = find_method(class_sym->parent, name);
         if (parent_method) {
-            // Override: verify signature matches
-            if (parent_method->return_type != return_type ||
-                parent_method->param_count != param_count) {
-                return false; // Signature mismatch
-            }
-            for (int i = 0; i < param_count; i++) {
-                if (parent_method->param_types[i] != param_types[i]) {
-                    return false; // Parameter type mismatch
-                }
-            }
             vtable_index = parent_method->vtable_index; // Use same VTable slot
         }
     }

@@ -303,18 +303,6 @@ static MirInst* clone_inst(MirArena* arena, MirInst* src,
         }
         break;
     }
-    case MIR_CALL_VIRTUAL: {
-        dst->as.vcall.self_obj = remap_get(vr, src->as.vcall.self_obj);
-        if (src->as.vcall.n_args > 0) {
-            MirValueId* new_args = (MirValueId*)mir_arena_alloc(
-                arena, src->as.vcall.n_args * sizeof(MirValueId));
-            for (int i = 0; i < src->as.vcall.n_args; i++) {
-                new_args[i] = remap_get(vr, src->as.vcall.args[i]);
-            }
-            dst->as.vcall.args = new_args;
-        }
-        break;
-    }
 
     case MIR_PHI: {
         if (src->as.phi.n_edges > 0) {
@@ -339,6 +327,7 @@ static MirInst* clone_inst(MirArena* arena, MirInst* src,
         dst->as.refop.ptr = remap_get(vr, src->as.refop.ptr);
         break;
 
+    case MIR_METHOD_ADDR:
     case MIR_GET_FIELD_PTR:
         dst->as.gep.base = remap_get(vr, src->as.gep.base);
         break;

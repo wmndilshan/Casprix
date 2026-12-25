@@ -65,7 +65,7 @@ static bool opcode_supported_emit_c(MirOpcode op) {
         case MIR_BR: case MIR_CONDBR: case MIR_SWITCH:
         case MIR_RET: case MIR_RET_VOID:
         case MIR_UNREACHABLE:
-        case MIR_CALL: case MIR_CALL_INDIRECT:
+        case MIR_CALL: case MIR_CALL_INDIRECT: case MIR_METHOD_ADDR:
         case MIR_PHI:
         case MIR_COPY: case MIR_MOVE: case MIR_BORROW: case MIR_BORROW_MUT:
         case MIR_OBJ_ALLOC:
@@ -73,7 +73,6 @@ static bool opcode_supported_emit_c(MirOpcode op) {
         case MIR_ARC_RELEASE:
         case MIR_DROP:
             return true;
-        case MIR_CALL_VIRTUAL:
         case MIR_SUSPEND:
             return false;
         default:
@@ -83,8 +82,8 @@ static bool opcode_supported_emit_c(MirOpcode op) {
 
 static bool opcode_supported_mir_c_native(MirOpcode op) {
     /* Ordinary class allocation uses the shared native class runtime.
-     * DROP lowers to collector-aware release; virtual calls and suspend remain unsupported. */
-    if (op == MIR_CALL_VIRTUAL || op == MIR_SUSPEND)
+     * DROP lowers to collector-aware release; suspend remains unsupported. */
+    if (op == MIR_SUSPEND)
         return false;
     return opcode_supported_emit_c(op);
 }
@@ -98,7 +97,7 @@ static bool opcode_supported_mir_x86_64_direct(MirOpcode op) {
     switch (op) {
         case MIR_NOP: case MIR_DEBUGLOC:
         case MIR_CONST_INT: case MIR_CONST_BOOL: case MIR_CONST_NULL: case MIR_CONST_STRING: case MIR_COPY:
-        case MIR_CONST_FUNC: case MIR_CALL_INDIRECT:
+        case MIR_CONST_FUNC: case MIR_CALL_INDIRECT: case MIR_METHOD_ADDR:
         case MIR_MOVE: case MIR_BORROW: case MIR_BORROW_MUT:
         case MIR_OBJ_ALLOC: case MIR_ARC_RETAIN: case MIR_ARC_RELEASE: case MIR_DROP:
         case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
@@ -530,6 +529,18 @@ static bool direct_validate_module_body(MirModule* module, FILE* diag) {
             return false;
         }
     }
+    for (int c = 0; c < module->class_count; c++) {
+        const MirClass* type = module->classes[c];
+        for (int m = 0; m < type->method_count; m++) {
+            MirFunction* code = type->methods[m]
+                ? mir_module_find_function(module, type->methods[m]) : NULL;
+            if (type->methods[m] && (!code || code->is_extern)) {
+                fprintf(diag, "MIR_CAPABILITY: direct x86-64 method '%s' of class '%s' has no code\n",
+                        type->methods[m], type->name);
+                return false;
+            }
+        }
+    }
     for (MirFunction* f = module->func_list; f; f = f->next_func) seen++;
     if (seen != module->func_count || seen < 1) {
         fprintf(diag, "MIR_CAPABILITY: direct x86-64 backend requires a defined main function\n");
@@ -884,6 +895,28 @@ static bool direct_arg_retained(MirFunction* callee, int arg_index) {
     return summary->cap[arg_index] != 0;
 }
 
+/* A dispatched call can reach any method in its slot, and only classes the
+ * module allocates have objects to dispatch on. */
+static bool direct_dispatched_arg_retained(MirFunction* func, MirValueId code, int arg_index) {
+    MirModule* module = func->parent;
+    for (MirBlock* block = func->block_list; block; block = block->next_block) {
+        for (MirInst* inst = block->first; inst; inst = inst->next) {
+            if (inst->result != code) continue;
+            if (inst->opcode != MIR_METHOD_ADDR) return true;
+            for (int c = 0; c < module->class_count; c++) {
+                const MirClass* cls = module->classes[c];
+                int slot = inst->as.gep.field_index;
+                if (slot >= cls->method_count || !cls->methods[slot]) continue;
+                if (direct_arg_retained(mir_module_find_function(module, cls->methods[slot]),
+                                        arg_index))
+                    return true;
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool direct_validate_defined(MirFunction* func, FILE* diag) {
     MirBlock* block;
     unsigned char* defined;
@@ -1228,7 +1261,9 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                     MirType* arg_type = mir_function_value_type(func, inst->as.call.args[a]);
                     if (direct_ptr_kind(arg_type) &&
                         direct_pointer_escapes(func, inst->as.call.args[a]) &&
-                        direct_arg_retained(callee, a)) {
+                        (indirect
+                             ? direct_dispatched_arg_retained(func, inst->as.call.callee, a)
+                             : direct_arg_retained(callee, a))) {
                         free(defined);
                         return direct_fail(diag, inst,
                             "call may retain a local address");
@@ -1323,6 +1358,16 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 }
                 break;
             }
+            case MIR_METHOD_ADDR:
+                operands[0] = inst->as.gep.base;
+                operand_count = 1;
+                if (inst->as.gep.field_index < 0 || inst->as.gep.field_index > 4096 ||
+                    !direct_code_type(result_type) ||
+                    !direct_class_pointer(mir_function_value_type(func, inst->as.gep.base))) {
+                    free(defined);
+                    return direct_fail(diag, inst, "method lookup on a value that is not an object");
+                }
+                break;
             case MIR_GET_FIELD_PTR: {
                 MirType* base_type = mir_function_value_type(func, inst->as.gep.base);
                 MirType* st = (base_type && base_type->kind == MIR_TYPE_PTR) ? base_type->as.ptr.pointee : NULL;

@@ -593,7 +593,7 @@ static bool jit_function_is_supported(MirFunction* func) {
                 case MIR_EXTRACT:
                 case MIR_INSERT:
                 case MIR_CALL_INDIRECT:
-                case MIR_CALL_VIRTUAL:
+                case MIR_METHOD_ADDR:
                 case MIR_ARC_RETAIN:
                 case MIR_ARC_RELEASE:
                 case MIR_DROP:

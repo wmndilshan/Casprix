@@ -58,6 +58,7 @@ struct ClassSymbol {
     int field_count;
     MethodSymbol* methods;
     int method_count;
+    const struct Stmt* decl; // The declaration, NULL for types that are not classes
     int instance_size;  // Total size in bytes (VTable pointer + all fields)
     char* return_class_name;  // For methods that return a class type
     bool is_enum;

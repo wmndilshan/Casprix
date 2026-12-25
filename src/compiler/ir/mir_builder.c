@@ -403,20 +403,12 @@ MirValueId mir_build_call_indirect(MirBuilder* b, MirValueId callee,
     return emit(b, inst);
 }
 
-MirValueId mir_build_call_virtual(MirBuilder* b, MirValueId self,
-                                   int vtable_idx, MirValueId* args,
-                                   int n_args, MirType* ret_type) {
-    MirInst* inst = alloc_inst(b, MIR_CALL_VIRTUAL, ret_type);
-    inst->as.vcall.self_obj = self;
-    inst->as.vcall.vtable_index = vtable_idx;
-    inst->as.vcall.n_args = n_args;
-    if (n_args > 0) {
-        inst->as.vcall.args = (MirValueId*)mir_arena_alloc(b->module->arena,
-                               n_args * sizeof(MirValueId));
-        memcpy(inst->as.vcall.args, args, n_args * sizeof(MirValueId));
-    } else {
-        inst->as.vcall.args = NULL;
-    }
+MirValueId mir_build_method_addr(MirBuilder* b, MirValueId object, int slot,
+                                 MirType* code_type) {
+    MirInst* inst = alloc_inst(b, MIR_METHOD_ADDR, code_type);
+    inst->as.gep.base = object;
+    inst->as.gep.field_index = slot;
+    inst->as.gep.index = MIR_VALUE_NONE;
     return emit(b, inst);
 }
 
@@ -550,6 +542,18 @@ MirValueId mir_build_obj_alloc_kind(MirBuilder* b, const char* class_name, int s
             (int*)mir_arena_alloc(b->module->arena, bytes);
         memcpy(inst->as.obj_alloc.managed_offsets, managed_offsets, bytes);
     }
+    return emit(b, inst);
+}
+
+MirValueId mir_build_new(MirBuilder* b, const MirClass* type) {
+    MirInst* inst = alloc_inst(b, MIR_OBJ_ALLOC,
+                               mir_type_ptr(b->module, mir_type_i8(b->module)));
+    inst->as.obj_alloc.class_name = type->name;
+    inst->as.obj_alloc.size = type->size;
+    inst->as.obj_alloc.alloc_kind = MIR_ALLOC_CLASS;
+    inst->as.obj_alloc.managed_field_count = type->managed_count;
+    inst->as.obj_alloc.managed_offsets = type->managed_offsets;
+    inst->as.obj_alloc.type = type;
     return emit(b, inst);
 }
 
@@ -797,7 +801,7 @@ const char* mir_opcode_name(MirOpcode op) {
         case MIR_UNREACHABLE:        return "unreachable";
         case MIR_CALL:               return "call";
         case MIR_CALL_INDIRECT:      return "call.indirect";
-        case MIR_CALL_VIRTUAL:       return "call.virtual";
+        case MIR_METHOD_ADDR:        return "method.addr";
         case MIR_PHI:                return "phi";
         case MIR_COPY:               return "copy";
         case MIR_ARC_RETAIN:         return "arc.retain";

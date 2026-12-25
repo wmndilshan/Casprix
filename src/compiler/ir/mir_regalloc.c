@@ -101,6 +101,7 @@ static void extend_inst_uses(Interval* iv, uint32_t n, MirInst* inst, int pos) {
             extend_use(iv, n, inst->as.gep.base, pos);
             extend_use(iv, n, inst->as.gep.index, pos);
             break;
+        case MIR_METHOD_ADDR:
         case MIR_GET_FIELD_PTR:
             extend_use(iv, n, inst->as.gep.base, pos);
             break;

@@ -732,24 +732,92 @@ static bool declares_method(const ClassSymbol* cls, const char* name) {
     return false;
 }
 
-/* Calls are bound statically to the class that declares the method. When a
- * subclass overrides it the object decides, which these backends cannot do. */
-static const char* method_owner(MirLowerCtx* ctx, ClassSymbol* cls, const Expr* object,
-                                const char* name) {
-    ClassSymbol* owner = cls;
-    for (int i = 0; object->type != EXPR_NEW && i < ctx->symtable->count; i++) {
+/* True if an object seen as a `cls` can have its own version of the method. */
+static bool is_overridden_below(MirLowerCtx* ctx, ClassSymbol* cls, const char* name) {
+    for (int i = 0; i < ctx->symtable->count; i++) {
         const Symbol* symbol = ctx->symtable->symbols[i];
         if (symbol->kind == SYMBOL_CLASS && symbol->class_info &&
             is_subclass_of(symbol->class_info, cls) &&
-            declares_method(symbol->class_info, name)) {
-            mir_lower_error(ctx, "'%s.%s' is overridden in '%s'; virtual dispatch is not "
-                            "supported by the MIR backends", cls->name, name,
-                            symbol->class_info->name);
-            break;
-        }
+            declares_method(symbol->class_info, name))
+            return true;
     }
-    while (owner && !declares_method(owner, name)) owner = owner->parent;
-    return owner ? owner->name : cls->name;
+    return false;
+}
+
+static const char* method_symbol(MirLowerCtx* ctx, const char* class_name, const char* name) {
+    size_t length = strlen(class_name) + strlen(name) + 2;
+    char* symbol = (char*)mir_arena_alloc(ctx->module->arena, length);
+    snprintf(symbol, length, "%s_%s", class_name, name);
+    return symbol;
+}
+
+/* Calls a method on an object that is already evaluated. The receiver is lent
+ * to the method, never transferred. With `dispatch` the object's own class
+ * picks the implementation; otherwise it is the one `cls` has. */
+static MirValueId lower_method_call(MirLowerCtx* ctx, Expr* expr, MirValueId self,
+                                    ClassSymbol* cls, const char* class_name, const char* name,
+                                    Expr** arguments, int arg_count, bool dispatch) {
+    ClassSymbol* owner = NULL;
+    MethodSymbol* method = cls ? find_method_owner(cls, name, &owner) : NULL;
+    MirCallSig sig = method_signature(method);
+    MirType* result = mir_lower_named_type(ctx, expr->data_type, expr->class_name);
+    MirCallArgs args;
+    MirValueId value;
+
+    mir_lower_call_args(ctx, arguments, arg_count, &sig, 1, &args);
+    args.args[0] = self;
+    if (dispatch && method && method->vtable_index >= 0) {
+        MirType** params = (MirType**)mir_arena_alloc(ctx->module->arena,
+                                                      (size_t)args.count * sizeof(MirType*));
+        /* The parameter slots of the declared method; overrides have the same. */
+        for (int i = 0; i < args.count; i++)
+            params[i] = mir_function_value_type(ctx->builder.func, args.args[i]);
+        value = mir_build_call_indirect(&ctx->builder,
+            mir_build_method_addr(&ctx->builder, self, method->vtable_index,
+                                  mir_type_func(ctx->module, result, params, args.count)),
+            args.args, args.count, result);
+    } else {
+        value = mir_build_call(&ctx->builder,
+            method_symbol(ctx, owner ? owner->name : class_name, name),
+            args.args, args.count, result);
+    }
+    mir_lower_release_temps(ctx, &args);
+    return value;
+}
+
+static MirValueId lower_this(MirLowerCtx* ctx) {
+    MirType* type = NULL;
+    MirValueId slot = mir_lower_var_get(ctx, "this", &type);
+    if (slot == MIR_VALUE_NONE) return MIR_VALUE_NONE;
+    return mir_build_load(&ctx->builder, slot,
+        type ? type : mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+}
+
+/* `super` is `this` with members looked up from the parent class. The method is
+ * fixed: calling back through the object would reach the override again. */
+static MirValueId lower_super(MirLowerCtx* ctx, Expr* expr) {
+    SuperExpr* super_expr = &expr->as.super_expr;
+    ClassSymbol* owner = super_expr->owner_class && ctx->symtable
+        ? lookup_class(ctx->symtable, super_expr->owner_class) : NULL;
+    MirValueId self = lower_this(ctx);
+    FieldSymbol* field;
+    if (!owner || self == MIR_VALUE_NONE) {
+        mir_lower_error(ctx, "'super.%s' is not reachable from this function",
+                        super_expr->member_name);
+        return mir_build_const_int(&ctx->builder, 0, mir_type_i64(ctx->module));
+    }
+    if (super_expr->is_method_call)
+        return lower_method_call(ctx, expr, self, owner, owner->name, super_expr->member_name,
+                                 super_expr->arguments, super_expr->arg_count, false);
+    field = find_field(owner, super_expr->member_name);
+    if (!field || field->offset < 0) {
+        mir_lower_error(ctx, "cannot locate field '%s' of '%s'", super_expr->member_name,
+                        owner->name);
+        return self;
+    }
+    return mir_build_load(&ctx->builder,
+        mir_build_get_field_ptr(&ctx->builder, self, field->offset / 8),
+        mir_lower_named_type(ctx, expr->data_type, expr->class_name));
 }
 
 static MirValueId lower_member_access(MirLowerCtx* ctx, Expr* expr) {
@@ -758,25 +826,20 @@ static MirValueId lower_member_access(MirLowerCtx* ctx, Expr* expr) {
     if (ma->object->data_type == TYPE_STRBUF) return mir_lower_strbuf_method(ctx, expr);
 
     if (ma->is_method_call) {
-        const char* resolved_class = lower_object_class_name(ma->object);
-        const char* class_name = resolved_class ? resolved_class : "Object";
-        ClassSymbol* cls = (ctx->symtable && resolved_class)
-            ? lookup_class(ctx->symtable, resolved_class) : NULL;
-        if (cls) class_name = method_owner(ctx, cls, ma->object, ma->member_name);
-        MirCallSig sig = method_signature(cls ? find_method(cls, ma->member_name) : NULL);
-        MirCallArgs args;
+        const char* class_name = lower_object_class_name(ma->object);
+        ClassSymbol* cls = ctx->symtable && class_name
+            ? lookup_class(ctx->symtable, class_name) : NULL;
+        /* The class of a new object is known; nothing else has to be looked up. */
+        bool dispatch = cls && ma->object->type != EXPR_NEW &&
+                        is_overridden_below(ctx, cls, ma->member_name);
+        MirValueId self;
         MirValueId result;
-        char mangled[256];
-
-        /* The receiver is lent to the method, never transferred. */
-        MirValueId self = mir_lower_expr(ctx, ma->object);
-        bool held = mir_lower_hold(ctx, ma->object, self);
-        mir_lower_call_args(ctx, ma->arguments, ma->arg_count, &sig, 1, &args);
-        args.args[0] = self;
-        snprintf(mangled, sizeof(mangled), "%s_%s", class_name, ma->member_name);
-        result = mir_build_call(&ctx->builder, mangled, args.args, args.count,
-                                mir_lower_named_type(ctx, expr->data_type, expr->class_name));
-        mir_lower_release_temps(ctx, &args);
+        bool held;
+        if (!class_name) class_name = "Object";
+        self = mir_lower_expr(ctx, ma->object);
+        held = mir_lower_hold(ctx, ma->object, self);
+        result = lower_method_call(ctx, expr, self, cls, class_name, ma->member_name,
+                                   ma->arguments, ma->arg_count, dispatch);
         if (held) mir_build_arc_release(&ctx->builder, self);
         return result;
     } else {
@@ -1261,26 +1324,52 @@ static int* class_managed_offsets(MirLowerCtx* ctx, const char* class_name, int*
     return offsets;
 }
 
+static bool has_subclass(MirLowerCtx* ctx, ClassSymbol* cls) {
+    for (int i = 0; i < ctx->symtable->count; i++) {
+        const Symbol* symbol = ctx->symtable->symbols[i];
+        if (symbol->kind == SYMBOL_CLASS && symbol->class_info &&
+            symbol->class_info->parent == cls)
+            return true;
+    }
+    return false;
+}
+
+/* The module's description of a class: object layout and method table. A class
+ * outside any hierarchy is only ever called directly and needs no table. */
+static const MirClass* class_type(MirLowerCtx* ctx, const char* name) {
+    ClassSymbol* cls = ctx->symtable && name ? lookup_class(ctx->symtable, name) : NULL;
+    MirClass* type;
+    bool is_new;
+    if (!cls || cls->instance_size <= 0) return NULL;
+    type = mir_module_class(ctx->module, name, &is_new);
+    if (!type || !is_new) return type;
+
+    type->size = cls->instance_size < 16 ? 16 : cls->instance_size;
+    type->managed_offsets = class_managed_offsets(ctx, name, &type->managed_count);
+    if (!cls->parent && !has_subclass(ctx, cls)) return type;
+    type->method_count = class_vtable_size(cls);
+    type->methods = (const char**)mir_arena_alloc(ctx->module->arena,
+        (size_t)(type->method_count + 1) * sizeof(const char*));
+    for (int slot = 0; slot < type->method_count; slot++) {
+        ClassSymbol* owner = NULL;
+        MethodSymbol* method = class_vtable_method(cls, slot, &owner);
+        type->methods[slot] = method && !method->is_abstract
+            ? method_symbol(ctx, owner->name, method->name) : NULL;
+    }
+    return type;
+}
+
 static MirValueId lower_new(MirLowerCtx* ctx, Expr* expr) {
     NewExpr* ne = &expr->as.new_expr;
 
-    /* Use the real instance size from the class layout (8-byte object header
-     * + 8 bytes per field, per add_class/add_field_to_class). Falling back to
-     * a fixed 64 bytes silently corrupted memory for classes with 8+ fields;
-     * keep 64 only as a floor when the class symbol is unavailable. */
-    int obj_size = 64;
-    if (ctx->symtable) {
-        ClassSymbol* cs = lookup_class(ctx->symtable, ne->class_name);
-        if (cs && cs->instance_size > 0) {
-            obj_size = cs->instance_size < 16 ? 16 : cs->instance_size;
-        }
+    const MirClass* type = class_type(ctx, ne->class_name);
+    MirValueId obj;
+    if (!type) {
+        mir_lower_error(ctx, "class '%s' has no known layout", ne->class_name);
+        return mir_build_const_null(&ctx->builder,
+                                    mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
     }
-
-    int managed_count = 0;
-    int* managed_offsets = class_managed_offsets(ctx, ne->class_name, &managed_count);
-
-    MirValueId obj = mir_build_obj_alloc_ex(&ctx->builder, ne->class_name, obj_size,
-                                            managed_offsets, managed_count);
+    obj = mir_build_new(&ctx->builder, type);
     const char* ctor_method_name = find_constructor_method_name(ctx, ne->class_name);
 
     /* Call constructor if args present */
@@ -1319,28 +1408,27 @@ MirValueId mir_lower_expr(MirLowerCtx* ctx, Expr* expr) {
         case EXPR_NEW:           return lower_new(ctx, expr);
         case EXPR_LAMBDA:        return mir_lower_lambda(ctx, expr);
         case EXPR_ARRAY_LITERAL: return lower_array_literal(ctx, expr);
-        case EXPR_THIS: {
-            MirType* this_type = NULL;
-            MirValueId this_alloca = mir_lower_var_get(ctx, "this", &this_type);
-            if (this_alloca == MIR_VALUE_NONE) {
-                return MIR_VALUE_NONE;
-            }
-            return mir_build_load(&ctx->builder, this_alloca,
-                                  this_type ? this_type : mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
-        }
+        case EXPR_THIS:  return lower_this(ctx);
+        case EXPR_SUPER: return lower_super(ctx, expr);
         case EXPR_STATIC_ACCESS: {
             StaticAccessExpr* sa = &expr->as.static_access;
             if (sa->is_method_call) {
                 ClassSymbol* cls = ctx->symtable
                     ? lookup_class(ctx->symtable, sa->class_name) : NULL;
-                MirCallSig sig = method_signature(cls ? find_method(cls, sa->member_name) : NULL);
+                ClassSymbol* owner = NULL;
+                MethodSymbol* method = cls
+                    ? find_method_owner(cls, sa->member_name, &owner) : NULL;
+                MirCallSig sig = method_signature(method);
                 MirCallArgs args;
-                char mangled[256];
                 mir_lower_call_args(ctx, sa->arguments, sa->arg_count, &sig, 0, &args);
-                snprintf(mangled, sizeof(mangled), "%s_%s", sa->class_name, sa->member_name);
-                return mir_build_call(&ctx->builder, mangled, args.args, args.count,
-                                     mir_lower_named_type(ctx, expr->data_type, expr->class_name));
+                MirValueId value = mir_build_call(&ctx->builder,
+                    method_symbol(ctx, owner ? owner->name : sa->class_name, sa->member_name),
+                    args.args, args.count,
+                    mir_lower_named_type(ctx, expr->data_type, expr->class_name));
+                mir_lower_release_temps(ctx, &args);
+                return value;
             }
+            mir_lower_error(ctx, "static fields are not supported by the MIR backends");
             return mir_build_const_int(&ctx->builder, 0, mir_type_i64(ctx->module));
         }
         case EXPR_AWAIT: {
@@ -1351,8 +1439,7 @@ MirValueId mir_lower_expr(MirLowerCtx* ctx, Expr* expr) {
             return result;
         }
         default:
-            mir_lower_error(ctx, "%s is not supported by the MIR backends",
-                            expr->type == EXPR_SUPER ? "'super'" : "this expression");
+            mir_lower_error(ctx, "this expression is not supported by the MIR backends");
             return mir_build_const_int(&ctx->builder, 0, mir_type_i64(ctx->module));
     }
 }

@@ -1099,6 +1099,7 @@ static Expr* primary(Parser* parser) {
         expr->class_name = NULL;
         expr->type_info = NULL;
         
+        expr->as.super_expr.owner_class = NULL;
         // Copy member name
         expr->as.super_expr.member_name = ALLOCATE(char, member.length + 1);
         memcpy(expr->as.super_expr.member_name, member.start, member.length);

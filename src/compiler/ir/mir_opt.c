@@ -59,6 +59,7 @@ bool value_used_in_inst(MirInst* inst, MirValueId val) {
             return inst->as.mem.ptr == val;
         case MIR_STORE:
             return inst->as.mem.ptr == val || inst->as.mem.value == val;
+        case MIR_METHOD_ADDR:
         case MIR_GET_FIELD_PTR:
         case MIR_GET_ELEM_PTR:
             return inst->as.gep.base == val || inst->as.gep.index == val;
@@ -75,12 +76,6 @@ bool value_used_in_inst(MirInst* inst, MirValueId val) {
             if (inst->as.call.callee == val) return true;
             for (int i = 0; i < inst->as.call.n_args; i++)
                 if (inst->as.call.args[i] == val) return true;
-            return false;
-
-        case MIR_CALL_VIRTUAL:
-            if (inst->as.vcall.self_obj == val) return true;
-            for (int i = 0; i < inst->as.vcall.n_args; i++)
-                if (inst->as.vcall.args[i] == val) return true;
             return false;
 
         case MIR_PHI:
@@ -164,6 +159,7 @@ static void replace_value_in_inst(MirInst* inst, MirValueId old_val, MirValueId 
             if (inst->as.mem.ptr == old_val) inst->as.mem.ptr = new_val;
             if (inst->as.mem.value == old_val) inst->as.mem.value = new_val;
             break;
+        case MIR_METHOD_ADDR:
         case MIR_GET_FIELD_PTR:
         case MIR_GET_ELEM_PTR:
             if (inst->as.gep.base == old_val) inst->as.gep.base = new_val;
@@ -460,7 +456,7 @@ int mir_pass_copy_propagate(MirFunction* func) {
 static bool has_side_effects(MirOpcode op) {
     switch (op) {
         case MIR_STORE:
-        case MIR_CALL: case MIR_CALL_INDIRECT: case MIR_CALL_VIRTUAL:
+        case MIR_CALL: case MIR_CALL_INDIRECT:
         case MIR_BR: case MIR_CONDBR: case MIR_SWITCH:
         case MIR_RET: case MIR_RET_VOID: case MIR_UNREACHABLE:
         case MIR_ARC_RETAIN: case MIR_ARC_RELEASE:
@@ -731,7 +727,6 @@ int mir_pass_arc_elision(MirFunction* func) {
                             mid->opcode == MIR_STORE ||
                             mid->opcode == MIR_CALL ||
                             mid->opcode == MIR_CALL_INDIRECT ||
-                            mid->opcode == MIR_CALL_VIRTUAL ||
                             mid->opcode == MIR_OBJ_ALLOC) {
                             intervening_use = true;
                             break;

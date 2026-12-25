@@ -272,6 +272,7 @@ typedef struct {
 
 typedef struct {
     char* member_name;         // Parent class member name
+    char* owner_class;         // Parent class to look in, set by semantic analysis
     bool is_method_call;       // True if followed by ()
     Expr** arguments;          // For method calls
     int arg_count;

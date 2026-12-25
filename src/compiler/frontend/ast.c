@@ -447,6 +447,7 @@ void free_expr(Expr* expr) {
             }
             break;
         case EXPR_SUPER:
+            free(expr->as.super_expr.owner_class);
             if (expr->as.super_expr.member_name) {
                 free(expr->as.super_expr.member_name);
             }
@@ -618,6 +619,7 @@ Expr* clone_expr(const Expr* expr) {
             break;
         case EXPR_SUPER:
             clone->as.super_expr.member_name = expr->as.super_expr.member_name ? strdup(expr->as.super_expr.member_name) : NULL;
+            clone->as.super_expr.owner_class = NULL; /* depends on where the clone is used */
             clone->as.super_expr.is_method_call = expr->as.super_expr.is_method_call;
             clone->as.super_expr.arg_count = expr->as.super_expr.arg_count;
             if (expr->as.super_expr.arguments) {

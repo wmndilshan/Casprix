@@ -1,7 +1,7 @@
 /* Native class objects for generated code.
  *
  * Payload layout:
- *   offset 0: pointer to an interned CasprixNativeClassInfo
+ *   offset 0: pointer to a CasprixNativeClassInfo, static or interned
  *   later offsets: 8-byte field slots
  *
  * The ArcHeader stays in front of the payload. Generated code must not
@@ -22,12 +22,16 @@
 extern "C" {
 #endif
 
+/* Direct native code and generated C write this layout out themselves (see
+ * emit_classes in mir_x86_64_direct.c and c_emit_classes in mir_c_backend.c).
+ * `methods` is first because a virtual call reads it through the object. */
 typedef struct CasprixNativeClassInfo {
-    char* name;
+    void (*const* methods)(void); /* one entry per method slot, may be NULL */
+    const char* name;
     int size;
     int n_managed;
-    int* offsets;
-    size_t refs;
+    const int* offsets;
+    size_t refs;                  /* 0 for a descriptor in the program image */
     struct CasprixNativeClassInfo* next;
 } CasprixNativeClassInfo;
 
@@ -36,6 +40,10 @@ typedef struct CasprixNativeClassInfo {
  * allocation failure. */
 void* casprix_native_obj_alloc(int32_t size, int32_t n_managed,
                                const int32_t* offsets, const char* name);
+
+/* Allocates an instance of a class the program describes statically. `type`
+ * must stay valid as long as any instance does. */
+void* casprix_native_class_new(const CasprixNativeClassInfo* type);
 
 void casprix_native_arc_retain(void* obj);
 void casprix_native_arc_release(void* obj);

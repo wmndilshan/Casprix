@@ -50,7 +50,7 @@ static inline bool mir_cvm_opcode_supported(MirOpcode op) {
         case MIR_GET_FIELD_PTR: case MIR_GET_ELEM_PTR:
         case MIR_BR: case MIR_CONDBR: case MIR_SWITCH:
         case MIR_RET: case MIR_RET_VOID: case MIR_UNREACHABLE:
-        case MIR_CALL: case MIR_CALL_INDIRECT: case MIR_PHI: case MIR_COPY:
+        case MIR_CALL: case MIR_CALL_INDIRECT: case MIR_METHOD_ADDR: case MIR_PHI: case MIR_COPY:
         case MIR_ARC_RETAIN: case MIR_ARC_RELEASE: case MIR_OBJ_ALLOC:
         case MIR_BORROW: case MIR_BORROW_MUT: case MIR_MOVE: case MIR_DROP:
         case MIR_NOP: case MIR_DEBUGLOC:

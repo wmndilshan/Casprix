@@ -391,6 +391,36 @@ static void c_emit_phi_assignments(CBackendData* data, MirBlock* block) {
     }
 }
 
+/* One CasprixNativeClassInfo per class (see native_class.h). */
+static void c_emit_classes(FILE* out, const MirModule* module) {
+    for (int c = 0; c < module->class_count; c++) {
+        const MirClass* type = module->classes[c];
+        if (type->method_count > 0) {
+            fprintf(out, "static void (*const cpx_methods_%d[])(void) = {", c);
+            for (int m = 0; m < type->method_count; m++) {
+                if (type->methods[m]) fprintf(out, "%s(void (*)(void))%s", m ? ", " : "",
+                                              type->methods[m]);
+                else fprintf(out, "%sNULL", m ? ", " : "");
+            }
+            fprintf(out, "};\n");
+        }
+        if (type->managed_count > 0) {
+            fprintf(out, "static const int cpx_fields_%d[] = {", c);
+            for (int i = 0; i < type->managed_count; i++)
+                fprintf(out, "%s%d", i ? ", " : "", type->managed_offsets[i]);
+            fprintf(out, "};\n");
+        }
+        fprintf(out, "static const CasprixNativeClassInfo cpx_class_%d = {", c);
+        if (type->method_count > 0) fprintf(out, "cpx_methods_%d", c);
+        else fprintf(out, "NULL");
+        fprintf(out, ", \"%s\", %d, %d, ", type->name, type->size, type->managed_count);
+        if (type->managed_count > 0) fprintf(out, "cpx_fields_%d", c);
+        else fprintf(out, "NULL");
+        fprintf(out, ", 0, NULL};\n");
+    }
+    if (module->class_count > 0) fprintf(out, "\n");
+}
+
 static bool c_begin_module(MirBackend* self, MirModule* module) {
     CBackendData* data = (CBackendData*)self->data;
     data->module = module;
@@ -441,6 +471,11 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
      * Scalar programs must not require that runtime: emit-c integer tests
      * compile generated C with only a print shim. */
     if (data->uses_managed) {
+        fprintf(data->out,
+                "typedef struct CasprixNativeClassInfo { void (*const* methods)(void); "
+                "const char* name; int size; int n_managed; const int* offsets; size_t refs; "
+                "struct CasprixNativeClassInfo* next; } CasprixNativeClassInfo;\n"
+                "void* casprix_native_class_new(const CasprixNativeClassInfo* type);\n");
         fprintf(data->out, "void* casprix_native_obj_alloc(int32_t size, int32_t n_managed, const int32_t* offsets, const char* name);\n");
         fprintf(data->out, "void* casprix_native_array_alloc(int64_t length, int32_t elem_size, int32_t managed_elems);\n");
         fprintf(data->out, "void casprix_native_arc_retain(void* obj);\n");
@@ -457,6 +492,7 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
         if (strcmp(func->name, "__casprix_entry") == 0) data->has_entry = true;
     }
     fprintf(data->out, "\n");
+    c_emit_classes(data->out, module);
     return true;
 }
 
@@ -569,6 +605,12 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             fprintf(data->out, "    cpx_v%u = (void*)casprix_native_str_from_cstr(", inst->result);
             c_emit_escaped_string(data->out, inst->as.imm_string);
             fprintf(data->out, ");\n");
+            break;
+        case MIR_METHOD_ADDR:
+            fprintf(data->out, "    cpx_v%u = (void*)(*(const CasprixNativeClassInfo* const*)",
+                    inst->result);
+            c_emit_value(data->out, func, inst->as.gep.base, NULL);
+            fprintf(data->out, ")->methods[%d];\n", inst->as.gep.field_index);
             break;
         case MIR_CONST_FUNC:
             fprintf(data->out, "    cpx_v%u = (void*)&%s;\n", inst->result,
@@ -715,6 +757,11 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
                         (long long)inst->as.obj_alloc.array_length,
                         inst->as.obj_alloc.array_elem_size,
                         inst->as.obj_alloc.managed_elements ? 1 : 0);
+                break;
+            }
+            if (inst->as.obj_alloc.type) {
+                fprintf(data->out, "    cpx_v%u = casprix_native_class_new(&cpx_class_%d);\n",
+                        inst->result, inst->as.obj_alloc.type->id);
                 break;
             }
             const char* cls = inst->as.obj_alloc.class_name

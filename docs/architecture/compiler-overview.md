@@ -119,10 +119,10 @@ Capability validation lives in `src/compiler/ir/mir_backend_caps.c`.
 
 | Backend | Flag | Capability profile | Ordinary classes | Cycles | Unsupported / Rejected |
 | --- | --- | --- | --- | --- | --- |
-| CVM | `--execute` | `MIR_CAP_CVM` | Yes | Yes (`mem_arc_release`) | Virtual dispatch; certain unsupported opcodes trap cleanly; closures, `strbuf`, heap arrays & managed strings supported |
-| Direct x86-64 | `--mir-native-direct` | `MIR_CAP_MIR_X86_64_DIRECT` | Yes (`casprix_native_*`) | Yes | Floats, virtual dispatch, `$`/`_`-prefixed class names, frames > 4080 bytes; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays (`MIR_ALLOC_ARRAY`) & managed strings (`MIR_CONST_STRING`) supported |
+| CVM | `--execute` | `MIR_CAP_CVM` | Yes | Yes (`mem_arc_release`) | Unsupported opcodes, unresolved functions and extern calls trap (exit 70); closures, `strbuf`, heap arrays & managed strings supported |
+| Direct x86-64 | `--mir-native-direct` | `MIR_CAP_MIR_X86_64_DIRECT` | Yes (`casprix_native_*`) | Yes | Floats, `$`/`_`-prefixed class names, frames > 4080 bytes; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays (`MIR_ALLOC_ARRAY`) & managed strings (`MIR_CONST_STRING`) supported |
 | Generated C | `--emit-c` | `MIR_CAP_EMIT_C` | Yes (`casprix_native_*`) | Yes when linked to runtime | `$`/`_`-prefixed class names, non-pointer refops; heap arrays & managed strings supported |
-| MIR→C→native | `--native` | `MIR_CAP_MIR_C_NATIVE` | Yes (`casprix_native_*`) | Yes | `MIR_CALL_VIRTUAL`, `MIR_SUSPEND`, `$`/`_`-prefixed class names; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays & managed strings supported |
+| MIR→C→native | `--native` | `MIR_CAP_MIR_C_NATIVE` | Yes (`casprix_native_*`) | Yes | `MIR_SUSPEND`, `$`/`_`-prefixed class names; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays & managed strings supported |
 | Legacy native | `--legacy-backend` | N/A (AST codegen) | Yes (scanner + cycle-clear attached) | Yes for ordinary class cycles | Static arrays rejected; string concat emits `nuwan_string_concat` (unresolved on minimal link) |
 
 ## 4. Platform ABI Differences

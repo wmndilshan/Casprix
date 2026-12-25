@@ -133,6 +133,7 @@ FRONTEND_SOURCES = \
 # Semantic analysis
 SEMA_SOURCES = \
     $(SRC_DIR)/compiler/sema/semantic.c \
+    $(SRC_DIR)/compiler/sema/sema_classes.c \
     $(SRC_DIR)/compiler/sema/sema_closures.c \
     $(SRC_DIR)/compiler/sema/sema_strbuf.c \
     $(SRC_DIR)/compiler/sema/symtable.c \

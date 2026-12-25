@@ -2,7 +2,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "compiler/sema/semantic.h"
+#include "compiler/sema/sema_classes.h"
 #include "compiler/sema/sema_closures.h"
+#include "compiler/sema/sema_types.h"
 #include "compiler/sema/sema_strbuf.h"
 #include "compiler/sema/escape_analysis.h"
 #include "compiler/sema/drop_planner.h"
@@ -178,9 +180,7 @@ static TypeInfo* parameter_type_info(const Parameter* param) {
     return create_type_info(param->type);
 }
 
-/* Takes ownership of `return_type`. */
-static TypeInfo* build_function_type_info_from_params(const Parameter* params, int param_count,
-                                                      TypeInfo* return_type) {
+TypeInfo* sema_function_type(const Parameter* params, int param_count, TypeInfo* return_type) {
     TypeInfo* info = create_type_info(TYPE_FUNC);
     info->param_count = param_count;
     if (param_count > 0) {
@@ -227,7 +227,7 @@ static void record_function_signature(Symbol* symbol, const FunctionStmt* func) 
     if (!symbol || symbol->kind != SYMBOL_FUNCTION) return;
     if (func->return_type_info) symbol->return_type_info = func->return_type_info;
     if (!symbol->fn_type)
-        symbol->fn_type = build_function_type_info_from_params(
+        symbol->fn_type = sema_function_type(
             func->parameters, func->param_count,
             func->return_type_info ? clone_type_info(func->return_type_info)
                                    : create_type_info(func->return_type));
@@ -1237,6 +1237,8 @@ static void analyze_super_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     }
     
     // Resolve member in parent class
+    free(super_expr->owner_class);
+    super_expr->owner_class = strdup(parent_class->name);
     if (super_expr->is_method_call) {
         // Look for method in parent class
         MethodSymbol* method = find_method(parent_class, super_expr->member_name);
@@ -2256,7 +2258,7 @@ static void analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         result_type = create_type_info(lambda->return_type);
 
     if (expr->type_info) free_type_info(expr->type_info);
-    expr->type_info = build_function_type_info_from_params(lambda->parameters,
+    expr->type_info = sema_function_type(lambda->parameters,
                                                            lambda->param_count, result_type);
     expr->data_type = TYPE_FUNC;
 }
@@ -4025,17 +4027,13 @@ static void analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     // Class was already registered in pre-pass; just look it up
     ClassSymbol* class_sym = lookup_class(analyzer->symbols, class_stmt->name);
-    if (!class_sym) {
-        // Not pre-registered — register now (shouldn't happen with two-pass, but be safe)
-        if (!add_class(analyzer->symbols, class_stmt->name, class_stmt->parent_name, analyzer->scope_depth)) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "Class '%s' already declared", class_stmt->name);
-            report_type_error(stmt->line, stmt->column, msg);
-            return;
-        }
+    if (!class_sym && analyzer->scope_depth > 0) {
+        /* Not a top-level declaration, so the pre-pass has not seen it. */
+        sema_register_class(analyzer, &stmt, 1, 0);
         class_sym = lookup_class(analyzer->symbols, class_stmt->name);
-        if (!class_sym) return;
     }
+    if (!class_sym || class_sym->decl != stmt) return; /* already reported */
+    sema_check_overrides(analyzer->symbols, class_sym, stmt);
 
     // Analyze default values for fields
     for (int i = 0; i < class_stmt->field_count; i++) {
@@ -4751,95 +4749,6 @@ static void analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 }
 
-/* Pre-register a class declaration (fields, methods, constructor) without
-   analyzing method bodies.  This allows forward references between modules. */
-static void preregister_class(SemanticAnalyzer* analyzer, Stmt* stmt) {
-    ClassStmt* class_stmt = &stmt->as.class_stmt;
-
-    if (!add_class(analyzer->symbols, class_stmt->name, class_stmt->parent_name, analyzer->scope_depth)) {
-        /* Name already claimed by another type (class/struct/enum) in this
-         * scope. Pass 1 runs in source order, so the first declaration wins
-         * and this one is the conflict. (A genuine class/class redeclaration
-         * is also reported here.) */
-        if (lookup_class(analyzer->symbols, class_stmt->name)) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "Class '%s' already declared", class_stmt->name);
-            report_type_error(stmt->line, stmt->column, msg);
-        }
-        return;
-    }
-
-    ClassSymbol* class_sym = lookup_class(analyzer->symbols, class_stmt->name);
-    if (!class_sym) return;
-
-    /* Add fields */
-    for (int i = 0; i < class_stmt->field_count; i++) {
-        FieldDecl* field = &class_stmt->fields[i];
-        add_field_to_class(class_sym, field->name, field->type,
-                           field->class_name, field->is_static, field->access,
-                           field->is_const, field->is_mutable);
-        FieldSymbol* added = find_field(class_sym, field->name);
-        if (added) added->type_info = field->type_info;
-    }
-
-    /* Propagate abstract class flag from AST to symbol table */
-    if (class_stmt->is_abstract) {
-        class_sym->is_abstract = true;
-    }
-
-    /* Add methods (signatures only, no body analysis) */
-    for (int i = 0; i < class_stmt->method_count; i++) {
-        MethodDecl* method = &class_stmt->methods[i];
-
-        DataType* param_types = NULL;
-        OwnershipMode* param_ownerships = NULL;
-        if (method->param_count > 0) {
-            param_types = ALLOCATE(DataType, method->param_count);
-            param_ownerships = ALLOCATE(OwnershipMode, method->param_count);
-            for (int j = 0; j < method->param_count; j++) {
-                param_types[j] = method->parameters[j].type;
-                param_ownerships[j] = method->parameters[j].ownership;
-            }
-        }
-
-        add_method_to_class(class_sym, method->name, method->return_type,
-                            param_types, param_ownerships, method->param_count,
-                            method->is_constructor, method->is_static, method->access);
-
-        if (class_sym->method_count > 0) {
-            MethodSymbol* added = &class_sym->methods[class_sym->method_count - 1];
-            if (!added->fn_type && strcmp(added->name, method->name) == 0) {
-                TypeInfo* result = method->return_type_info
-                    ? clone_type_info(method->return_type_info)
-                    : method->return_class_name
-                        ? create_named_type(method->return_type, method->return_class_name)
-                        : create_type_info(method->return_type);
-                added->fn_type = build_function_type_info_from_params(
-                    method->parameters, method->param_count, result);
-            }
-        }
-
-        MethodSymbol* registered_method = find_method(class_sym, method->name);
-        if (registered_method && method->return_type == TYPE_CLASS &&
-            method->return_class_name) {
-            free(registered_method->return_class_name);
-            registered_method->return_class_name = strdup(method->return_class_name);
-        }
-
-        /* Propagate abstract method flag */
-        if (method->is_abstract) {
-            MethodSymbol* msym = find_method(class_sym, method->name);
-            if (msym) {
-                msym->is_abstract = true;
-            }
-            class_sym->is_abstract = true;  /* containing class must also be abstract */
-        }
-
-        if (param_types) free(param_types);
-        free(param_ownerships);
-    }
-}
-
 bool analyze_program(SemanticAnalyzer* analyzer, Stmt** statements, int count) {
     if (!analyzer || !statements) {
         return false;
@@ -4871,7 +4780,7 @@ bool analyze_program(SemanticAnalyzer* analyzer, Stmt** statements, int count) {
                 analyze_extern_stmt(analyzer, statements[i]);
                 break;
             case STMT_CLASS:
-                preregister_class(analyzer, statements[i]);
+                sema_register_class(analyzer, statements, count, i);
                 break;
             case STMT_STRUCT:
                 preregister_struct(analyzer, statements[i]);

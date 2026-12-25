@@ -31,6 +31,7 @@ typedef struct MirModule    MirModule;
 typedef struct MirFunction  MirFunction;
 typedef struct MirBlock     MirBlock;
 typedef struct MirInst      MirInst;
+typedef struct MirClass     MirClass;
 typedef struct MirValue     MirValue;
 typedef struct MirType      MirType;
 typedef struct MirArena     MirArena;
@@ -186,7 +187,7 @@ typedef enum {
     /* Function calls */
     MIR_CALL,               /* result = func(args...)              */
     MIR_CALL_INDIRECT,      /* result = (*fptr)(args...)           */
-    MIR_CALL_VIRTUAL,       /* result = vtable[idx](self, args...) */
+    MIR_METHOD_ADDR,        /* result = class_of(gep.base)->methods[gep.field_index] */
 
     /* SSA control */
     MIR_PHI,                /* result = phi(block1:val1, block2:val2, ...) */
@@ -330,10 +331,6 @@ struct MirInst {
         struct { const char* func_name; MirValueId* args;
                  int n_args; MirValueId callee; /* for indirect */ } call;
 
-        /* Virtual call */
-        struct { MirValueId self_obj; int vtable_index;
-                 MirValueId* args; int n_args; } vcall;
-
         /* Phi node */
         struct { MirPhiEdge* edges; int n_edges; } phi;
 
@@ -353,6 +350,7 @@ struct MirInst {
             int64_t array_length;
             int32_t array_elem_size;
             bool managed_elements;
+            const MirClass* type;   /* NULL for objects without a class entry */
         } obj_alloc;
 
         /* Struct init */
@@ -454,6 +452,19 @@ struct MirFunction {
     MirFunction*    next_func;      /* linked list within module */
 };
 
+/* A class the program instantiates: everything a backend needs to know about
+ * its objects. methods[slot] is the function that implements the slot for this
+ * exact class; an override shares the slot of the method it replaces. */
+struct MirClass {
+    int             id;             /* index in MirModule.classes */
+    const char*     name;
+    int             size;           /* bytes, header included */
+    int             managed_count;  /* inherited fields included */
+    int*            managed_offsets;
+    int             method_count;
+    const char**    methods;
+};
+
 /* ────────────────────────────────────────────────────────────
  * Module — top-level IR container
  * ──────────────────────────────────────────────────────────── */
@@ -473,6 +484,9 @@ struct MirModule {
     }*              globals;
     int             global_count;
     int             global_capacity;
+
+    MirClass**      classes;
+    int             class_count;
 
     /* Type interning table */
     MirType**       type_cache;
@@ -496,6 +510,8 @@ MirFunction*  mir_module_find_function(MirModule* module, const char* name);
 int           mir_module_add_global(MirModule* module, const char* name,
                                     MirType* type, bool is_const);
 int           mir_module_find_global(MirModule* module, const char* name);
+/* The entry for `name`, created with only its name filled in if missing. */
+MirClass*     mir_module_class(MirModule* module, const char* name, bool* is_new);
 int           mir_module_add_string(MirModule* module, const char* str);
 
 /* Type constructors (interned) */
@@ -630,9 +646,10 @@ MirValueId mir_build_call(MirBuilder* b, const char* func_name,
                            MirValueId* args, int n_args, MirType* ret_type);
 MirValueId mir_build_call_indirect(MirBuilder* b, MirValueId callee,
                                     MirValueId* args, int n_args, MirType* ret_type);
-MirValueId mir_build_call_virtual(MirBuilder* b, MirValueId self,
-                                   int vtable_idx, MirValueId* args,
-                                   int n_args, MirType* ret_type);
+/* The code a method slot has for the class of `object`, whatever its static
+ * type. Call it with mir_build_call_indirect. */
+MirValueId mir_build_method_addr(MirBuilder* b, MirValueId object, int slot,
+                                 MirType* code_type);
 
 /* Phi */
 MirValueId mir_build_phi(MirBuilder* b, MirType* type);
@@ -659,6 +676,7 @@ void       mir_build_arc_release(MirBuilder* b, MirValueId ptr);
 MirValueId mir_build_obj_alloc(MirBuilder* b, const char* class_name, int size);
 MirValueId mir_build_obj_alloc_ex(MirBuilder* b, const char* class_name, int size,
                                   const int* managed_offsets, int managed_field_count);
+MirValueId mir_build_new(MirBuilder* b, const MirClass* type);
 MirValueId mir_build_array_alloc(MirBuilder* b, int64_t length, int32_t elem_size,
                                  bool managed_elements);
 MirValueId mir_build_obj_alloc_kind(MirBuilder* b, const char* class_name, int size,
