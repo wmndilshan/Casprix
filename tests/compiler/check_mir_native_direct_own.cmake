@@ -80,7 +80,7 @@ function(run_own name source expect)
         if(NOT "${rc}" STREQUAL "${expect}")
             message(FATAL_ERROR "${name} CVM O${level} returned ${rc}, expected ${expect}:\n${errv}")
         endif()
-        if(NOT errv MATCHES "CVM_ARC_STATS live_objects=0")
+        if(NOT errv MATCHES "CVM_ARC_STATS live_objects=0 .*unreclaimed=0")
             message(FATAL_ERROR "${name} CVM O${level} did not report zero live objects:\n${errv}")
         endif()
         math(EXPR VALID_CELLS "${VALID_CELLS} + 1")
@@ -446,9 +446,9 @@ run_observe(ret_obj 11 1)
 run_observe(fields 12 2)
 run_observe(ctor 6 1)
 
-run_reject(string_lit
+run_reject(float_local
 "func main() -> int {
-    let s = \"hi\"
+    let s: float = 1.5
     return 0
 }"
 "MIR_CAPABILITY")

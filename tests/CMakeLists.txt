@@ -15,6 +15,7 @@ set(RUNTIME_TEST_SRCS
     runtime/test_arc_gc.c
     runtime/test_native_class.c
     runtime/test_native_string.c
+    runtime/test_native_strbuf.c
     runtime/test_native_array.c
     runtime/test_array_layout_oracle.c
     runtime/test_managed_graph.c
@@ -786,6 +787,18 @@ if(BUILD_COMPILER AND TARGET casprix)
                     --compare-runtime $<TARGET_FILE:test_managed_graph>)
             set_tests_properties(compiler_managed_graph_runtime PROPERTIES
                 TIMEOUT 30 LABELS "compiler;runtime")
+            # Random object graphs of every managed kind, "trials:seed".
+            foreach(_fuzz IN ITEMS 50:1 500:2 2500:3)
+                string(REPLACE ":" ";" _fuzz "${_fuzz}")
+                list(GET _fuzz 0 _trials)
+                list(GET _fuzz 1 _seed)
+                add_test(NAME compiler_managed_graph_fuzz_${_trials}
+                    COMMAND ${CASPRIX_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/compiler/managed_graph_oracle.py
+                        --fuzz-runtime $<TARGET_FILE:test_managed_graph>
+                        --random-trials ${_trials} --seed ${_seed})
+                set_tests_properties(compiler_managed_graph_fuzz_${_trials} PROPERTIES
+                    TIMEOUT 300 LABELS "compiler;runtime;managed")
+            endforeach()
         endif()
     endif()
 
@@ -884,45 +897,56 @@ if(BUILD_COMPILER AND TARGET casprix)
             -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_ownership_negative.cmake
     )
 
-    add_test(NAME compiler_managed_arrays
-        COMMAND ${CMAKE_COMMAND}
-            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
-            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
-            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/managed_arrays
-            -DHOST_WINDOWS=${WIN32}
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_managed_arrays.cmake)
-    set_tests_properties(compiler_managed_arrays PROPERTIES
-        TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend")
+    # Table-driven managed-type regressions. Each script is registered as
+    # independent shards (see compiler/case_shard.cmake) with separate output
+    # directories, so `ctest -j` can run them concurrently. All shards
+    # together execute every case.
+    function(add_managed_regression name script shards)
+        math(EXPR last "${shards} - 1")
+        foreach(index RANGE ${last})
+            add_test(NAME compiler_${name}.${index}
+                COMMAND ${CMAKE_COMMAND}
+                    -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+                    -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
+                    -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/${name}_${index}
+                    -DHOST_WINDOWS=${WIN32}
+                    -DSHARD_INDEX=${index}
+                    -DSHARD_COUNT=${shards}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/${script})
+            set_tests_properties(compiler_${name}.${index} PROPERTIES
+                TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend;ownership;managed")
+        endforeach()
+    endfunction()
 
-    add_test(NAME compiler_managed_strings
-        COMMAND ${CMAKE_COMMAND}
-            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
-            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
-            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/managed_strings
-            -DHOST_WINDOWS=${WIN32}
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_managed_strings.cmake)
-    set_tests_properties(compiler_managed_strings PROPERTIES
-        TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend")
+    add_managed_regression(managed_arrays     check_managed_arrays.cmake     4)
+    add_managed_regression(managed_strings    check_managed_strings.cmake    2)
+    add_managed_regression(managed_strbuf     check_managed_strbuf.cmake     3)
+    add_managed_regression(managed_closures   check_managed_closures.cmake   7)
+    add_managed_regression(managed_lifetimes  check_managed_lifetimes.cmake  6)
+    add_managed_regression(slice_lifetime     check_slice_lifetime.cmake     5)
+    add_managed_regression(explicit_ownership check_explicit_ownership.cmake 4)
 
-    add_test(NAME compiler_slice_lifetime
-        COMMAND ${CMAKE_COMMAND}
-            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
-            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
-            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/slice_lifetime
-            -DHOST_WINDOWS=${WIN32}
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_slice_lifetime.cmake)
-    set_tests_properties(compiler_slice_lifetime PROPERTIES
-        TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend;ownership")
-
-    add_test(NAME compiler_explicit_ownership
-        COMMAND ${CMAKE_COMMAND}
-            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
-            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
-            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/explicit_ownership
-            -DHOST_WINDOWS=${WIN32}
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_explicit_ownership.cmake)
-    set_tests_properties(compiler_explicit_ownership PROPERTIES
-        TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend;ownership")
+    # Random whole programs against a Python model of the language, at -O0 and
+    # -O2: "modes:programs:seeds" runs that many programs for each seed.
+    if(CASPRIX_PYTHON)
+        foreach(_run IN ITEMS "cvm:100:1 101" "direct:8:1 9" "spill:8:1 9" "native:8:1 9")
+            string(REPLACE ":" ";" _run "${_run}")
+            list(GET _run 0 _mode)
+            list(GET _run 1 _programs)
+            list(GET _run 2 _seeds)
+            separate_arguments(_seeds)
+            foreach(_seed IN LISTS _seeds)
+                add_test(NAME compiler_managed_program_fuzz_${_mode}.${_seed}
+                    COMMAND ${CASPRIX_PYTHON}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/compiler/managed_program_fuzz.py
+                        $<TARGET_FILE:casprix> --modes ${_mode} --seed ${_seed}
+                        --programs ${_programs}
+                        --output ${CMAKE_BINARY_DIR}/ctest/program_fuzz_${_mode}_${_seed})
+                set_tests_properties(compiler_managed_program_fuzz_${_mode}.${_seed} PROPERTIES
+                    TIMEOUT 900 LABELS "compiler;native;mir;cvm;backend;ownership;managed")
+            endforeach()
+        endforeach()
+    endif()
 
     if(BUILD_RUNTIME AND TARGET casprix_runtime)
         add_test(NAME compiler_runtime_packaging

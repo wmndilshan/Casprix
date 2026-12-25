@@ -1,0 +1,177 @@
+# Shared runner for the managed-memory regression scripts.
+#
+#   managed_case(name source exit_code)   positive program, every MIR backend
+#   managed_legacy(name source exit_code) positive program, legacy AST backend
+#   managed_reject(name source regex)     must fail semantic analysis
+#   managed_reject_lowering(name source regex)  must fail in every MIR backend
+#   managed_trap(name source regex)       must abort at run time with a message
+#
+# A positive program runs on CVM, direct native (register allocated and
+# spill-all) and MIR-to-C, each at -O0 and -O2. Every cell checks the exit
+# code and that the program released everything it allocated: `unreclaimed` is
+# counted before runtime teardown, so a missing release cannot hide there.
+#
+# Sharding: case i runs in shard i % SHARD_COUNT, so one script can be split
+# into independent CTest entries. Without SHARD_COUNT every case runs.
+if(NOT DEFINED CASPRIX_EXE OR NOT DEFINED SOURCE_ROOT OR
+   NOT DEFINED OUTPUT_DIR OR NOT DEFINED HOST_WINDOWS)
+    message(FATAL_ERROR "missing managed regression arguments")
+endif()
+if(NOT DEFINED SHARD_COUNT)
+    set(SHARD_COUNT 1)
+endif()
+if(NOT DEFINED SHARD_INDEX)
+    set(SHARD_INDEX 0)
+endif()
+if(SHARD_COUNT LESS 1 OR SHARD_INDEX LESS 0 OR NOT SHARD_INDEX LESS SHARD_COUNT)
+    message(FATAL_ERROR "invalid shard ${SHARD_INDEX}/${SHARD_COUNT}")
+endif()
+file(MAKE_DIRECTORY "${OUTPUT_DIR}")
+if(HOST_WINDOWS)
+    set(EXE_SUFFIX ".exe")
+else()
+    set(EXE_SUFFIX "")
+endif()
+set_property(GLOBAL PROPERTY CASPRIX_CASE_INDEX 0)
+
+# A macro, so return() leaves the calling function.
+macro(managed_shard_gate)
+    get_property(_case_index GLOBAL PROPERTY CASPRIX_CASE_INDEX)
+    math(EXPR _case_next "${_case_index} + 1")
+    set_property(GLOBAL PROPERTY CASPRIX_CASE_INDEX ${_case_next})
+    math(EXPR _case_shard "${_case_index} % ${SHARD_COUNT}")
+    if(NOT _case_shard EQUAL SHARD_INDEX)
+        return()
+    endif()
+endmacro()
+
+# Checks one finished run. `tag` names the statistics line of the runtime.
+function(managed_check_run cell tag rc expect errv)
+    if(NOT "${rc}" STREQUAL "${expect}")
+        message(FATAL_ERROR "${cell} returned ${rc}, expected ${expect}:\n${errv}")
+    endif()
+    if(errv MATCHES "unreclaimed=[1-9]")
+        message(FATAL_ERROR "${cell} leaked managed objects:\n${errv}")
+    endif()
+    if(tag STREQUAL "CVM_ARC_STATS" AND
+       NOT errv MATCHES "CVM_ARC_STATS live_objects=0 .*unreclaimed=0")
+        message(FATAL_ERROR "${cell} reported no clean statistics:\n${errv}")
+    endif()
+    if(errv MATCHES "LeakSanitizer|detected memory leaks|AddressSanitizer")
+        message(FATAL_ERROR "${cell} reported a sanitizer error:\n${errv}")
+    endif()
+endfunction()
+
+# Compiles with the given compiler flags (ARGN), runs, and checks one native cell.
+function(managed_native_cell cell base input expect spill)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_DIRECT_SPILL_ALL=${spill}"
+            "${CASPRIX_EXE}" ${ARGN} -o "${base}" "${input}"
+        WORKING_DIRECTORY "${SOURCE_ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
+    if(NOT rc EQUAL 0)
+        message(FATAL_ERROR "${cell} failed to compile (${rc}):\n${errv}\n${outv}")
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_NATIVE_ARC_STATS=1"
+            "${base}${EXE_SUFFIX}"
+        WORKING_DIRECTORY "${SOURCE_ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
+    managed_check_run("${cell}" NATIVE_ARC_STATS "${rc}" "${expect}" "${errv}")
+endfunction()
+
+function(managed_case name source expect)
+    managed_shard_gate()
+    set(input "${OUTPUT_DIR}/${name}.cpx")
+    file(WRITE "${input}" "${source}\n")
+    foreach(level IN ITEMS 0 2)
+        set(opt "--opt-level=${level}")
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_CVM_ARC_STATS=1"
+                "${CASPRIX_EXE}" --execute ${opt} "${input}"
+            WORKING_DIRECTORY "${SOURCE_ROOT}"
+            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+        managed_check_run("${name} CVM O${level}" CVM_ARC_STATS "${rc}" "${expect}" "${errv}")
+
+        set(base "${OUTPUT_DIR}/${name}_o${level}")
+        managed_native_cell("${name} direct O${level}" "${base}_direct" "${input}"
+            "${expect}" 0 --mir-native-direct ${opt})
+        managed_native_cell("${name} spill-all O${level}" "${base}_spill" "${input}"
+            "${expect}" 1 --mir-native-direct ${opt})
+        managed_native_cell("${name} --native O${level}" "${base}_native" "${input}"
+            "${expect}" 0 --native ${opt})
+    endforeach()
+endfunction()
+
+# The legacy backend reports no statistics, so only the result is checked.
+function(managed_legacy name source expect)
+    managed_shard_gate()
+    set(input "${OUTPUT_DIR}/${name}.cpx")
+    file(WRITE "${input}" "${source}\n")
+    foreach(level IN ITEMS 0 2)
+        managed_native_cell("${name} legacy O${level}" "${OUTPUT_DIR}/${name}_o${level}"
+            "${input}" "${expect}" 0 --legacy-backend --opt-level=${level})
+    endforeach()
+endfunction()
+
+function(managed_reject name source expect_regex)
+    managed_shard_gate()
+    set(input "${OUTPUT_DIR}/${name}.cpx")
+    file(WRITE "${input}" "${source}\n")
+    execute_process(COMMAND "${CASPRIX_EXE}" --check-only "${input}"
+        WORKING_DIRECTORY "${SOURCE_ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
+    if(rc EQUAL 0)
+        message(FATAL_ERROR "${name} unexpectedly passed semantic analysis")
+    endif()
+    if(NOT "${outv}${errv}" MATCHES "${expect_regex}")
+        message(FATAL_ERROR "${name} missing diagnostic '${expect_regex}':\n${errv}\n${outv}")
+    endif()
+endfunction()
+
+# For forms the front end accepts but MIR lowering refuses. The default native
+# compiler is not consulted: it may support the form in its own way.
+function(managed_reject_lowering name source expect_regex)
+    managed_shard_gate()
+    set(input "${OUTPUT_DIR}/${name}.cpx")
+    file(WRITE "${input}" "${source}\n")
+    foreach(mode IN ITEMS --execute --mir-native-direct --native)
+        set(output "${OUTPUT_DIR}/${name}${mode}")
+        file(REMOVE "${output}${EXE_SUFFIX}")
+        set(output_args -o "${output}")
+        if(mode STREQUAL "--execute")
+            set(output_args)
+        endif()
+        execute_process(COMMAND "${CASPRIX_EXE}" ${mode} ${output_args} "${input}"
+            WORKING_DIRECTORY "${SOURCE_ROOT}"
+            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+        if(rc EQUAL 0 OR EXISTS "${output}${EXE_SUFFIX}")
+            message(FATAL_ERROR "${name} was accepted by ${mode}")
+        endif()
+        if(NOT "${outv}${errv}" MATCHES "${expect_regex}")
+            message(FATAL_ERROR "${name} ${mode} missing '${expect_regex}':\n${errv}\n${outv}")
+        endif()
+    endforeach()
+endfunction()
+
+function(managed_trap name source expect_regex)
+    managed_shard_gate()
+    set(input "${OUTPUT_DIR}/${name}.cpx")
+    file(WRITE "${input}" "${source}\n")
+    execute_process(COMMAND "${CASPRIX_EXE}" --execute -O0 "${input}"
+        WORKING_DIRECTORY "${SOURCE_ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+    if(NOT errv MATCHES "${expect_regex}")
+        message(FATAL_ERROR "${name} CVM did not report '${expect_regex}' (rc=${rc}):\n${errv}\n${outv}")
+    endif()
+    set(base "${OUTPUT_DIR}/${name}_direct")
+    execute_process(COMMAND "${CASPRIX_EXE}" --mir-native-direct -O0 -o "${base}" "${input}"
+        WORKING_DIRECTORY "${SOURCE_ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 120)
+    if(NOT rc EQUAL 0)
+        message(FATAL_ERROR "${name} direct compile failed (${rc}):\n${errv}\n${outv}")
+    endif()
+    execute_process(COMMAND "${base}${EXE_SUFFIX}"
+        WORKING_DIRECTORY "${SOURCE_ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
+    if(rc EQUAL 0 OR NOT errv MATCHES "${expect_regex}")
+        message(FATAL_ERROR "${name} direct did not abort with '${expect_regex}' (rc=${rc}):\n${errv}\n${outv}")
+    endif()
+endfunction()

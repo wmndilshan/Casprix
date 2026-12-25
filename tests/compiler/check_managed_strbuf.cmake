@@ -1,105 +1,12 @@
 # Cross-backend regression for ARC-managed mutable strbuf.
 # Verifies creation, append, growth, clear, to_string snapshot independence,
 # function args/returns, class fields, aliasing, cyclic leaf cleanup, drop(sb),
-# and compile-time safety rejections across CVM (live_objects=0), direct native
+# and compile-time safety rejections across CVM (no unreclaimed objects), direct native
 # (regalloc + spill-all), and --native at O0 and O2.
 
-if(NOT DEFINED CASPRIX_EXE OR NOT DEFINED SOURCE_ROOT OR
-   NOT DEFINED OUTPUT_DIR OR NOT DEFINED HOST_WINDOWS)
-    message(FATAL_ERROR "missing managed strbuf test arguments")
-endif()
+include("${CMAKE_CURRENT_LIST_DIR}/managed_harness.cmake")
 
-file(MAKE_DIRECTORY "${OUTPUT_DIR}")
-if(HOST_WINDOWS)
-    set(EXE_SUFFIX ".exe")
-else()
-    set(EXE_SUFFIX "")
-endif()
-
-function(run_strbuf_case name source expect)
-    set(input "${OUTPUT_DIR}/${name}.cpx")
-    file(WRITE "${input}" "${source}\n")
-    foreach(level IN ITEMS 0 2)
-        if(level EQUAL 0)
-            set(opt_flag -O0)
-        else()
-            set(opt_flag --opt-level=2)
-        endif()
-
-        execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_CVM_ARC_STATS=1"
-                "${CASPRIX_EXE}" --execute ${opt_flag} "${input}"
-            WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
-        if(NOT "${rc}" STREQUAL "${expect}")
-            message(FATAL_ERROR "${name} CVM O${level} returned ${rc}, expected ${expect}:\n${errv}\n${outv}")
-        endif()
-        if(NOT errv MATCHES "CVM_ARC_STATS live_objects=0")
-            message(FATAL_ERROR "${name} CVM O${level} leaked objects:\n${errv}")
-        endif()
-        if(errv MATCHES "LeakSanitizer" OR errv MATCHES "detected memory leaks")
-            message(FATAL_ERROR "${name} CVM O${level} reported sanitizer leak:\n${errv}")
-        endif()
-
-        set(direct_base "${OUTPUT_DIR}/${name}_direct_o${level}")
-        execute_process(COMMAND "${CASPRIX_EXE}" --keep-asm --mir-native-direct ${opt_flag}
-                -o "${direct_base}" "${input}"
-            WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
-        if(NOT rc EQUAL 0)
-            message(FATAL_ERROR "${name} direct O${level} failed (${rc}):\n${errv}\n${outv}")
-        endif()
-        execute_process(COMMAND "${direct_base}${EXE_SUFFIX}"
-            WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc TIMEOUT 30)
-        if(NOT "${rc}" STREQUAL "${expect}")
-            message(FATAL_ERROR "${name} direct O${level} returned ${rc}, expected ${expect}")
-        endif()
-
-        set(spill_base "${OUTPUT_DIR}/${name}_spill_o${level}")
-        execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_DIRECT_SPILL_ALL=1"
-                "${CASPRIX_EXE}" --mir-native-direct ${opt_flag}
-                -o "${spill_base}" "${input}"
-            WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
-        if(NOT rc EQUAL 0)
-            message(FATAL_ERROR "${name} spill-all O${level} failed (${rc}):\n${errv}\n${outv}")
-        endif()
-        execute_process(COMMAND "${spill_base}${EXE_SUFFIX}"
-            WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc TIMEOUT 30)
-        if(NOT "${rc}" STREQUAL "${expect}")
-            message(FATAL_ERROR "${name} spill-all O${level} returned ${rc}, expected ${expect}")
-        endif()
-
-        set(native_base "${OUTPUT_DIR}/${name}_native_o${level}")
-        execute_process(COMMAND "${CASPRIX_EXE}" --native ${opt_flag}
-                -o "${native_base}" "${input}"
-            WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
-        if(NOT rc EQUAL 0)
-            message(FATAL_ERROR "${name} --native O${level} failed (${rc}):\n${errv}\n${outv}")
-        endif()
-        execute_process(COMMAND "${native_base}${EXE_SUFFIX}"
-            WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc TIMEOUT 30)
-        if(NOT "${rc}" STREQUAL "${expect}")
-            message(FATAL_ERROR "${name} --native O${level} returned ${rc}, expected ${expect}")
-        endif()
-    endforeach()
-endfunction()
-
-function(run_strbuf_neg name source needle)
-    set(input "${OUTPUT_DIR}/${name}.cpx")
-    file(WRITE "${input}" "${source}\n")
-    execute_process(COMMAND "${CASPRIX_EXE}" --execute -O0 "${input}"
-        WORKING_DIRECTORY "${SOURCE_ROOT}"
-        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
-    if(rc EQUAL 0)
-        message(FATAL_ERROR "${name} unexpectedly succeeded:\n${outv}\n${errv}")
-    endif()
-    if(NOT "${errv}\n${outv}" MATCHES "${needle}")
-        message(FATAL_ERROR "${name} missing diagnostic '${needle}':\n${errv}\n${outv}")
-    endif()
-endfunction()
-
-run_strbuf_case(strbuf_basic_growth
+managed_case(strbuf_basic_growth
 "func main() -> int {
     mut sb: strbuf = strbuf_new()
     sb.append(\"hello \")
@@ -119,7 +26,7 @@ run_strbuf_case(strbuf_basic_growth
 }"
 7)
 
-run_strbuf_case(strbuf_with_cap_and_from
+managed_case(strbuf_with_cap_and_from
 "func make_buf() -> strbuf {
     mut b: strbuf = strbuf_from(\"ab\")
     b.append(\"cd\")
@@ -141,7 +48,7 @@ func main() -> int {
 }"
 11)
 
-run_strbuf_case(strbuf_in_cycle_and_field
+managed_case(strbuf_in_cycle_and_field
 "class Node {
     mut next: Node
     mut buf: strbuf
@@ -160,7 +67,7 @@ func main() -> int {
 }"
 13)
 
-run_strbuf_case(strbuf_drop_and_reinit
+managed_case(strbuf_drop_and_reinit
 "func main() -> int {
     mut sb: strbuf = strbuf_from(\"first\")
     drop(sb)
@@ -172,7 +79,7 @@ run_strbuf_case(strbuf_drop_and_reinit
 }"
 17)
 
-run_strbuf_neg(neg_strbuf_slice
+managed_reject(neg_strbuf_slice
 "func main() -> int {
     mut sb: strbuf = strbuf_from(\"abc\")
     let s = sb[0..2]
@@ -180,7 +87,7 @@ run_strbuf_neg(neg_strbuf_slice
 }"
 "Cannot index or slice mutable strbuf")
 
-run_strbuf_neg(neg_strbuf_index
+managed_reject(neg_strbuf_index
 "func main() -> int {
     mut sb: strbuf = strbuf_from(\"abc\")
     let c = sb[0]
@@ -188,7 +95,7 @@ run_strbuf_neg(neg_strbuf_index
 }"
 "Cannot index or slice mutable strbuf")
 
-run_strbuf_neg(neg_strbuf_mutate_immutable
+managed_reject(neg_strbuf_mutate_immutable
 "func main() -> int {
     let sb: strbuf = strbuf_from(\"abc\")
     sb.append(\"x\")
@@ -196,7 +103,7 @@ run_strbuf_neg(neg_strbuf_mutate_immutable
 }"
 "Cannot mutate immutable strbuf")
 
-run_strbuf_neg(neg_strbuf_mutate_borrowed
+managed_reject(neg_strbuf_mutate_borrowed
 "func main() -> int {
     mut sb: strbuf = strbuf_from(\"abc\")
     let r = &sb
@@ -205,7 +112,7 @@ run_strbuf_neg(neg_strbuf_mutate_borrowed
 }"
 "Cannot mutate strbuf .* while borrowed")
 
-run_strbuf_neg(neg_strbuf_implicit_from_string
+managed_reject(neg_strbuf_implicit_from_string
 "func main() -> int {
     let sb: strbuf = \"abc\"
     return 0
