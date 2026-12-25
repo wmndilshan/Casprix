@@ -189,6 +189,7 @@ set(SEMA_SOURCES
     src/compiler/sema/semantic.c
     src/compiler/sema/sema_classes.c
     src/compiler/sema/sema_calls.c
+    src/compiler/sema/sema_exprs.c
     src/compiler/sema/sema_flow.c
     src/compiler/sema/sema_lambda.c
     src/compiler/sema/sema_members.c
