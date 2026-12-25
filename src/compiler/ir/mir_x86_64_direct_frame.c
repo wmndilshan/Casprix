@@ -78,26 +78,11 @@ size_t mir_x86_64_direct_outgoing_bytes(const MirFunction* func) {
     for (const MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
         for (const MirInst* inst = bb->first; inst; inst = inst->next) {
             int stack;
-            if (inst->opcode == MIR_OBJ_ALLOC || inst->opcode == MIR_CONST_STRING ||
-                inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE ||
-                inst->opcode == MIR_DROP) {
-                user_call = true;
-                continue;
-            }
-            if (inst->opcode != MIR_CALL || inst->as.call.n_args <= abi->reg_arg_count)
-                continue;
+            if (!mir_regalloc_is_call(inst->opcode)) continue;
             user_call = true;
+            if (inst->opcode != MIR_CALL && inst->opcode != MIR_CALL_INDIRECT) continue;
             stack = inst->as.call.n_args - abi->reg_arg_count;
             if (stack > max_stack) max_stack = stack;
-        }
-    }
-    for (const MirBlock* bb = func->block_list; bb && !user_call; bb = bb->next_block) {
-        for (const MirInst* inst = bb->first; inst; inst = inst->next) {
-            if (inst->opcode == MIR_CALL || inst->opcode == MIR_OBJ_ALLOC ||
-                inst->opcode == MIR_CONST_STRING ||
-                inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE ||
-                inst->opcode == MIR_DROP)
-                user_call = true;
         }
     }
     if (!user_call && !failure) return 0;
@@ -198,12 +183,10 @@ int mir_direct_call_marshal_slots(const MirFunction* func) {
     for (const MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
         for (const MirInst* inst = bb->first; inst; inst = inst->next) {
             int regs;
+            if (!mir_regalloc_is_call(inst->opcode)) continue;
             if (inst->opcode == MIR_OBJ_ALLOC) regs = 4;
-            else if (inst->opcode == MIR_CONST_STRING ||
-                     inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE ||
-                     inst->opcode == MIR_DROP)
+            else if (inst->opcode != MIR_CALL && inst->opcode != MIR_CALL_INDIRECT)
                 regs = 1;
-            else if (inst->opcode != MIR_CALL) continue;
             else regs = inst->as.call.n_args < abi->reg_arg_count
                 ? inst->as.call.n_args : abi->reg_arg_count;
             if (regs > max_regs) max_regs = regs;

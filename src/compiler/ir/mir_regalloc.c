@@ -57,6 +57,17 @@ const MirLoc* mir_regalloc_loc(const MirRegAlloc* alloc, MirValueId value) {
     return &alloc->loc[value];
 }
 
+bool mir_regalloc_is_call(MirOpcode op) {
+    switch (op) {
+        case MIR_CALL: case MIR_CALL_INDIRECT:
+        case MIR_OBJ_ALLOC: case MIR_CONST_STRING:
+        case MIR_ARC_RETAIN: case MIR_ARC_RELEASE: case MIR_DROP:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void extend_use(Interval* iv, uint32_t n, MirValueId id, int pos) {
     if (!iv || id == MIR_VALUE_NONE || id >= n) return;
     if (iv[id].start == 0x3fffffff) iv[id].start = pos;
@@ -72,6 +83,9 @@ static void extend_inst_uses(Interval* iv, uint32_t n, MirInst* inst, int pos) {
         case MIR_RET:
             extend_use(iv, n, inst->as.ret.value, pos);
             break;
+        case MIR_CALL_INDIRECT:
+            extend_use(iv, n, inst->as.call.callee, pos);
+            /* fallthrough */
         case MIR_CALL:
             for (int i = 0; i < inst->as.call.n_args; i++)
                 extend_use(iv, n, inst->as.call.args[i], pos);
@@ -157,10 +171,7 @@ static bool build_intervals(MirFunction* func, const MirLiveness* live,
             }
         }
         for (MirInst* inst = bb->first; inst; inst = inst->next) {
-            if (inst->opcode == MIR_CALL || inst->opcode == MIR_OBJ_ALLOC ||
-                inst->opcode == MIR_CONST_STRING ||
-                inst->opcode == MIR_ARC_RETAIN || inst->opcode == MIR_ARC_RELEASE ||
-                inst->opcode == MIR_DROP) {
+            if (mir_regalloc_is_call(inst->opcode)) {
                 if (calls == call_cap) {
                     int* grown = (int*)realloc(calls_at, (size_t)(call_cap + 8) * sizeof(int));
                     if (!grown) {

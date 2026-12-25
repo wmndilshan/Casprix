@@ -24,6 +24,7 @@ struct FieldSymbol {
     char* name;
     DataType type;
     char* class_name;  // For TYPE_CLASS fields, the specific class name
+    struct TypeInfo* type_info; // Full declared type; borrowed from the AST, may be NULL
     int offset;  // Byte offset from object base (after VTable pointer)
     bool is_const;     // True for const/read-only fields
     bool is_mutable;   // True for mut fields and legacy mutable fields
@@ -37,6 +38,8 @@ struct MethodSymbol {
     DataType return_type;
     char* return_class_name;  // For return_type == TYPE_CLASS, the specific class name
     DataType* param_types;
+    OwnershipMode* param_ownerships;  // Parallel to param_types
+    struct TypeInfo* fn_type;  // Complete signature. Owned, may be NULL
     int param_count;
     bool is_constructor;
     bool is_static;    // True for static methods (no 'this' parameter)
@@ -107,6 +110,12 @@ typedef struct {
      * lambda-typed parameter), this holds the full function TypeInfo. Owned by
      * the AST (a borrowed pointer into a Stmt/Parameter); not freed here. */
     struct TypeInfo* return_type_info;
+    /* Complete signature of a function or function-typed binding. Owned. */
+    struct TypeInfo* fn_type;
+    /* Lambdas that captured this binding by value. A later assignment would
+     * not reach them, so it is recorded on the lambda. Borrowed from the AST. */
+    struct Expr** captured_by;
+    int captured_by_count;
     bool is_extern;
     bool is_async;         // True for async functions
     bool is_closure_value; // Function-valued binding backed by a closure handle
@@ -116,6 +125,9 @@ typedef struct {
     bool is_heap_allocated;
     bool has_heap_array_elem_type;
     DataType heap_array_elem_type;
+    /* Full element type of a heap array or slice binding: carries the class
+     * name or function signature that heap_array_elem_type cannot. Owned. */
+    struct TypeInfo* heap_elem_info;
     bool is_enum_variant;
     int64_t const_int_value;
     char* enum_name;
@@ -160,7 +172,8 @@ bool add_field_to_class(ClassSymbol* class_sym, const char* name, DataType type,
                         const char* class_name, bool is_static, AccessModifier access,
                         bool is_const, bool is_mutable);
 bool add_method_to_class(ClassSymbol* class_sym, const char* name, DataType return_type,
-                         DataType* param_types, int param_count, bool is_constructor, bool is_static, AccessModifier access);
+                         DataType* param_types, const OwnershipMode* param_ownerships,
+                         int param_count, bool is_constructor, bool is_static, AccessModifier access);
 FieldSymbol* find_field(ClassSymbol* class_sym, const char* name);
 MethodSymbol* find_method(ClassSymbol* class_sym, const char* name);
 bool is_subclass_of(ClassSymbol* child, ClassSymbol* parent);

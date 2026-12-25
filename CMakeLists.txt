@@ -187,6 +187,7 @@ set(FRONTEND_SOURCES
 
 set(SEMA_SOURCES
     src/compiler/sema/semantic.c
+    src/compiler/sema/sema_strbuf.c
     src/compiler/sema/symtable.c
     src/compiler/sema/ownership_check.c
     src/compiler/sema/escape_analysis.c
@@ -212,6 +213,9 @@ set(MIR_SOURCES
     src/compiler/ir/mir_printer.c
     src/compiler/ir/mir_lower.c
     src/compiler/ir/mir_lower_ownership.c
+    src/compiler/ir/mir_lower_abi.c
+    src/compiler/ir/mir_lower_strbuf.c
+    src/compiler/ir/mir_lower_closure.c
     src/compiler/ir/mir_opt.c
     src/compiler/ir/mir_consteval.c
     src/compiler/ir/mir_borrow.c

@@ -35,7 +35,6 @@ typedef struct {
         MirValueId   alloca_id;
         MirValueId   slice_len_id;     /* companion i64 length slot for TYPE_SLICE */
         MirType*     type;
-        bool         arc_owned;        /* strong ARC ref stored in this slot */
         bool         has_array_elem_dt;
         DataType     array_elem_dt;    /* element type for packed heap array / slice */
     }*              var_map;
@@ -46,7 +45,6 @@ typedef struct {
     struct {
         MirValueId   alloca_id;
         int          scope_depth;
-        bool         moved;     /* ownership transferred (skip drop) */
     }*              arc_owned;
     int             arc_owned_count;
     int             arc_owned_capacity;
@@ -56,11 +54,9 @@ typedef struct {
     struct {
         MirBlock*   break_bb;
         MirBlock*   continue_bb;
+        int         arc_depth;    /* ownership scope outside the loop body */
     }               loop_stack[32];
     int             loop_depth;
-
-    /* Lambda/closure counter */
-    int             lambda_counter;
 
     /* True while lowering synthetic top-level entry statements. */
     bool            lowering_toplevel;

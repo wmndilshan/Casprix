@@ -483,7 +483,10 @@ void free_expr(Expr* expr) {
             // Free captured variables
             for (int i = 0; i < expr->as.lambda.capture_count; i++) {
                 free(expr->as.lambda.captured_vars[i]);
+                free(expr->as.lambda.captured_class_names[i]);
             }
+            free(expr->as.lambda.captured_class_names);
+            free(expr->as.lambda.reassigned_capture);
             if (expr->as.lambda.captured_vars) {
                 free(expr->as.lambda.captured_vars);
             }
@@ -1256,4 +1259,14 @@ Stmt* create_union_stmt(char* name, UnionField* fields, int field_count, int lin
     stmt->as.union_stmt.fields = fields;
     stmt->as.union_stmt.field_count = field_count;
     return stmt;
+}
+
+bool is_array_type(const TypeInfo* type) {
+    return type && (type->base == TYPE_ARRAY ||
+                    (type->base == TYPE_CLASS && type->type_name &&
+                     strcmp(type->type_name, "Array") == 0));
+}
+
+const TypeInfo* array_type_element(const TypeInfo* type) {
+    return is_array_type(type) ? type->element_type : NULL;
 }

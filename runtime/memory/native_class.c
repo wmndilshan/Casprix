@@ -19,7 +19,20 @@ static void native_abort(const char* message) {
     abort();
 }
 
+/* Opt-in leak report for compiled programs (CASPRIX_NATIVE_ARC_STATS=1). */
+static void native_report_arc_stats(void) {
+    ArcStats stats;
+    (void)casprix_native_collect_cycles();
+    stats = arc_get_stats();
+    fprintf(stderr,
+            "NATIVE_ARC_STATS unreclaimed=%llu live_bytes=%llu allocations=%llu\n",
+            (unsigned long long)stats.current_objects,
+            (unsigned long long)stats.current_bytes,
+            (unsigned long long)stats.total_allocations);
+}
+
 static MemoryManager* native_mm(void) {
+    const char* report;
     CycleGCConfig config;
     if (g_native_mm) return g_native_mm;
     /* Threshold 1 collects as soon as a surviving managed object is
@@ -31,6 +44,8 @@ static MemoryManager* native_mm(void) {
     config.enabled = true;
     g_native_mm = mem_init_with_config(config);
     if (!g_native_mm) native_abort("memory manager initialization failed");
+    report = getenv("CASPRIX_NATIVE_ARC_STATS");
+    if (report && report[0] && report[0] != '0') (void)atexit(native_report_arc_stats);
     return g_native_mm;
 }
 

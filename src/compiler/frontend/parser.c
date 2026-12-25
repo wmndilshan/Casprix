@@ -325,12 +325,15 @@ static FieldDecl* append_class_field_slot(FieldDecl** fields, int* field_count, 
     return &(*fields)[(*field_count)++];
 }
 
+static TypeInfo* take_pending_fn_type_info(void);
+
 static void init_class_field_decl(FieldDecl* field, Token* name_token, DataType type,
                                   char* class_name, bool is_static, AccessModifier access,
                                   ClassFieldBindingKind binding_kind) {
     field->name = copy_identifier(name_token);
     field->type = type;
     field->class_name = class_name;
+    field->type_info = take_pending_fn_type_info();
     field->default_value = NULL;
     field->is_const = binding_kind == CLASS_FIELD_BINDING_CONST;
     field->is_mutable = binding_kind == CLASS_FIELD_BINDING_MUT ||
@@ -371,8 +374,18 @@ static TypeInfo* take_pending_fn_type_info(void) {
 
 /* Build a TypeInfo for a `lambda(P0, P1, ...) -> R` type. The opening `lambda`
  * identifier has already been consumed; parses `( ... )` and an optional
- * `-> R`. Parameter/return class names are not retained (only base DataTypes),
- * matching how the rest of the type system treats function types. */
+ * `-> R`. Class names and nested signatures are kept, so a call through the
+ * type knows what it returns. */
+static TypeInfo* parse_signature_type(Parser* parser) {
+    char* class_name = NULL;
+    DataType base = parse_type_with_class(parser, &class_name);
+    TypeInfo* info = take_pending_fn_type_info();
+    if (!info) info = create_type_info(base);
+    if (class_name && !info->type_name) info->type_name = class_name;
+    else free(class_name);
+    return info;
+}
+
 static TypeInfo* parse_lambda_type_info(Parser* parser) {
     TypeInfo* info = create_type_info(TYPE_FUNC);
     int cap = 4;
@@ -381,25 +394,20 @@ static TypeInfo* parse_lambda_type_info(Parser* parser) {
 
     if (match(parser, TOKEN_LPAREN)) {
         while (!check(parser, TOKEN_RPAREN) && !check(parser, TOKEN_EOF)) {
-            char* pcn = NULL;
-            DataType pt = parse_type_with_class(parser, &pcn);
-            free(pcn);
+            TypeInfo* param = parse_signature_type(parser);
             if (info->param_count >= cap) {
                 cap *= 2;
                 info->param_types = GROW_ARRAY(TypeInfo*, info->param_types,
                                                info->param_count, cap);
             }
-            info->param_types[info->param_count++] = create_type_info(pt);
+            info->param_types[info->param_count++] = param;
             if (!match(parser, TOKEN_COMMA)) break;
         }
         consume(parser, TOKEN_RPAREN, "Expected ')' after lambda type parameters");
     }
 
     if (match(parser, TOKEN_ARROW)) {
-        char* rcn = NULL;
-        DataType rt = parse_type_with_class(parser, &rcn);
-        free(rcn);
-        info->return_type = create_type_info(rt);
+        info->return_type = parse_signature_type(parser);
     } else {
         info->return_type = create_type_info(TYPE_VOID);
     }
@@ -456,9 +464,10 @@ static DataType parse_type(Parser* parser) {
         if (check(parser, TOKEN_LESS)) {
             char* inner_class = NULL;
             DataType inner = parse_inner_type_param(parser, &inner_class);
-            if (inner_class) free(inner_class);
             TypeInfo* inner_info = take_pending_fn_type_info();
             if (!inner_info) inner_info = create_type_info(inner);
+            if (inner_class && !inner_info->type_name) inner_info->type_name = inner_class;
+            else free(inner_class);
             DataType base = parameterized_type_base(param_token);
             if (base != TYPE_ERROR)
                 g_pending_fn_type_info = create_parameterized_type(base, inner_info);
@@ -622,9 +631,10 @@ static DataType parse_type_with_class(Parser* parser, char** out_class_name) {
         if (check(parser, TOKEN_LESS)) {
             char* inner_class = NULL;
             DataType inner = parse_inner_type_param(parser, &inner_class);
-            if (inner_class) free(inner_class);
             TypeInfo* inner_info = take_pending_fn_type_info();
             if (!inner_info) inner_info = create_type_info(inner);
+            if (inner_class && !inner_info->type_name) inner_info->type_name = inner_class;
+            else free(inner_class);
             DataType base = parameterized_type_base(param_token);
             if (base != TYPE_ERROR)
                 g_pending_fn_type_info = create_parameterized_type(base, inner_info);
@@ -741,12 +751,21 @@ static DataType parse_type_with_class(Parser* parser, char** out_class_name) {
         advance(parser);
         *out_class_name = copy_identifier(&parser->previous);
         if (check(parser, TOKEN_LESS)) {
+            TypeInfo* element = NULL;
             advance(parser);
-            do {
+            if (strcmp(*out_class_name, "Array") == 0) element = parse_signature_type(parser);
+            while (element ? match(parser, TOKEN_COMMA) : true) {
                 char* generic_arg_class = NULL;
                 parse_type_with_class(parser, &generic_arg_class);
                 free(generic_arg_class);
-            } while (match(parser, TOKEN_COMMA));
+                if (!element && !match(parser, TOKEN_COMMA)) break;
+            }
+            /* Array<T> also says what the packed elements are. */
+            g_pending_fn_type_info = NULL;
+            if (element) {
+                g_pending_fn_type_info = create_named_type(TYPE_CLASS, *out_class_name);
+                g_pending_fn_type_info->element_type = element;
+            }
             consume_generic_close(parser, "Expected '>' after generic type arguments");
         }
         return TYPE_CLASS;
@@ -903,6 +922,9 @@ static Expr* lambda_expression(Parser* parser) {
     expr->as.lambda.captured_types = NULL;
     expr->as.lambda.captured_is_mutable = NULL;
     expr->as.lambda.has_mutable_capture = false;
+    expr->as.lambda.captured_class_names = NULL;
+    expr->as.lambda.captures_this = false;
+    expr->as.lambda.reassigned_capture = NULL;
     expr->as.lambda.capture_count = 0;
     expr->as.lambda.capture_mode = capture_mode;
     expr->as.lambda.closure_id = 0;  // Will be assigned during semantic analysis
@@ -2389,10 +2411,12 @@ static Stmt* class_declaration(Parser* parser) {
 
             methods[method_count].return_type = TYPE_VOID;
             methods[method_count].return_class_name = NULL;
+            methods[method_count].return_type_info = NULL;
             if (match(parser, TOKEN_ARROW)) {
                 char* method_return_class = NULL;
                 methods[method_count].return_type = parse_type_with_class(parser, &method_return_class);
                 methods[method_count].return_class_name = method_return_class;
+                methods[method_count].return_type_info = take_pending_fn_type_info();
             }
             methods[method_count].parameters = params;
             methods[method_count].param_count = param_count;

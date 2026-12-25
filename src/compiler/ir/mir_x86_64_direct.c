@@ -353,7 +353,7 @@ static bool class_rodata(DirectEmit* em, MirInst* inst, char* name_label, size_t
     if (!inst || !name_label || !off_label) return false;
     cls = inst->as.obj_alloc.class_name ? inst->as.obj_alloc.class_name : "Object";
     count = inst->as.obj_alloc.managed_field_count;
-    if (count < 0 || count > 64) return false;
+    if (count < 0) return false;
     id = em->seq++;
     if ((int)snprintf(name_label, name_n, "cpx_cls_name_%u", id) < 0) return false;
     if ((int)snprintf(off_label, off_n, "cpx_cls_off_%u", id) < 0) return false;
@@ -442,6 +442,10 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
         case MIR_CONST_NULL:
             if (fprintf(em->out, "    xor eax, eax\n") < 0) return false;
             return emit_store_id(em->out, inst->result);
+        case MIR_CONST_FUNC:
+            if (fprintf(em->out, "    lea rax, [rel %s]\n", inst->as.imm_string) < 0)
+                return false;
+            return emit_store_id(em->out, inst->result);
         case MIR_CONST_STRING: {
             char str_label[40];
             char line[96];
@@ -513,6 +517,7 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             if (!emit_restore_saved(em->out, em->alloc)) return false;
             return fprintf(em->out, "    mov rsp, rbp\n    pop rbp\n    ret\n") >= 0;
         case MIR_CALL:
+        case MIR_CALL_INDIRECT:
             return emit_call(em, func, inst);
         case MIR_ALLOCA: {
             size_t disp;
@@ -542,6 +547,7 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             } else if (loaded && loaded->kind == MIR_TYPE_U32) {
                 if (fprintf(em->out, "    mov eax, dword [rax]\n") < 0) return false;
             } else if (loaded && (loaded->kind == MIR_TYPE_I64 || loaded->kind == MIR_TYPE_U64 ||
+                                  loaded->kind == MIR_TYPE_FUNC ||
                                   mir_x86_64_direct_supported_pointer(loaded))) {
                 if (fprintf(em->out, "    mov rax, qword [rax]\n") < 0) return false;
             } else {
@@ -564,6 +570,7 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             else if (stored->kind == MIR_TYPE_I16 || stored->kind == MIR_TYPE_U16) width = "word";
             else if (stored->kind == MIR_TYPE_I32 || stored->kind == MIR_TYPE_U32) width = "dword";
             else if (stored->kind == MIR_TYPE_I64 || stored->kind == MIR_TYPE_U64 ||
+                     stored->kind == MIR_TYPE_FUNC ||
                      mir_x86_64_direct_supported_pointer(stored)) width = "qword";
             else return false;
             if (stored->kind == MIR_TYPE_I8 || stored->kind == MIR_TYPE_U8) {
@@ -746,14 +753,17 @@ static bool emit_param_spills(FILE* out, MirFunction* func) {
 
 static bool emit_call(DirectEmit* em, MirFunction* func, MirInst* inst) {
     const MirX86_64DirectAbi* abi = mir_x86_64_direct_host_abi();
-    MirFunction* callee;
+    bool indirect = inst->opcode == MIR_CALL_INDIRECT;
+    MirFunction* callee = NULL;
     int n_args = inst->as.call.n_args;
     int regs;
     int stack;
     (void)func;
-    if (!inst->as.call.func_name || !em->module) return false;
-    callee = mir_module_find_function(em->module, inst->as.call.func_name);
-    if (!callee) return false;
+    if (!indirect) {
+        if (!inst->as.call.func_name || !em->module) return false;
+        callee = mir_module_find_function(em->module, inst->as.call.func_name);
+        if (!callee) return false;
+    }
     regs = n_args < abi->reg_arg_count ? n_args : abi->reg_arg_count;
     stack = n_args - regs;
     for (int s = 0; s < stack; s++) {
@@ -770,12 +780,15 @@ static bool emit_call(DirectEmit* em, MirFunction* func, MirInst* inst) {
         if (fprintf(em->out, "    mov qword [rbp - %u], rax\n",
                     em->marshal_base + (uint32_t)r * 8u) < 0) return false;
     }
+    /* The target may live in an argument register, so read it first. rax is
+     * neither allocatable nor an argument register. */
+    if (indirect && !emit_load(em->out, "rax", inst->as.call.callee)) return false;
     for (int r = 0; r < regs; r++) {
         if (fprintf(em->out, "    mov %s, qword [rbp - %u]\n",
                     abi->arg_reg[r],
                     em->marshal_base + (uint32_t)r * 8u) < 0) return false;
     }
-    if (callee->is_extern) {
+    if (callee && callee->is_extern) {
         int seen = 0;
         for (int i = 0; i < em->n_externs; i++) {
             if (strcmp(em->externs[i], callee->name) == 0) seen = 1;
@@ -785,7 +798,7 @@ static bool emit_call(DirectEmit* em, MirFunction* func, MirInst* inst) {
             em->externs[em->n_externs++] = callee->name;
         }
     }
-    if (fprintf(em->out, "    call %s\n", callee->name) < 0) return false;
+    if (fprintf(em->out, "    call %s\n", indirect ? "rax" : callee->name) < 0) return false;
     if (inst->result == MIR_VALUE_NONE) return true;
     return emit_store_normalized(em, inst->result, inst->type);
 }

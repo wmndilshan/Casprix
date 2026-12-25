@@ -728,7 +728,8 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             MirAllocKind kind = inst->as.obj_alloc.alloc_kind;
             unsigned id = data->alloc_seq++;
             int i;
-            if ((kind != MIR_ALLOC_CLASS && kind != MIR_ALLOC_ARRAY) ||
+            if ((kind != MIR_ALLOC_CLASS && kind != MIR_ALLOC_ARRAY &&
+                 kind != MIR_ALLOC_CLOSURE) ||
                 (kind == MIR_ALLOC_CLASS && (!cls[0] || cls[0] == '$' || cls[0] == '_')) ||
                 count < 0 || count > 64) {
                 data->had_error = true;

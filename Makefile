@@ -133,6 +133,7 @@ FRONTEND_SOURCES = \
 # Semantic analysis
 SEMA_SOURCES = \
     $(SRC_DIR)/compiler/sema/semantic.c \
+    $(SRC_DIR)/compiler/sema/sema_strbuf.c \
     $(SRC_DIR)/compiler/sema/symtable.c \
     $(SRC_DIR)/compiler/sema/ownership_check.c \
     $(SRC_DIR)/compiler/sema/escape_analysis.c \
@@ -157,6 +158,9 @@ MIR_SOURCES = \
     $(SRC_DIR)/compiler/ir/mir_printer.c \
     $(SRC_DIR)/compiler/ir/mir_lower.c \
     $(SRC_DIR)/compiler/ir/mir_lower_ownership.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_abi.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_strbuf.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_closure.c \
     $(SRC_DIR)/compiler/ir/mir_opt.c \
     $(SRC_DIR)/compiler/ir/mir_consteval.c \
     $(SRC_DIR)/compiler/ir/mir_borrow.c \

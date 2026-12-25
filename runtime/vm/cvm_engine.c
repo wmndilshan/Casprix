@@ -754,7 +754,7 @@ static CvmReg cvm_exec_function(CvmState* vm, MirFunction* func,
         /* [MIR_CONST_FLOAT]  */ &&op_const_float,
         /* [MIR_CONST_BOOL]   */ &&op_const_bool,
         /* [MIR_CONST_STRING] */ &&op_const_string,
-        /* [MIR_CONST_FUNC]   */ &&op_unsupported,
+        /* [MIR_CONST_FUNC]   */ &&op_const_func,
         /* [MIR_CONST_NULL]   */ &&op_const_null,
         /* [MIR_GLOBAL_ADDR]  */ &&op_global_addr,
         /* [MIR_ADD]          */ &&op_add,
@@ -803,7 +803,7 @@ static CvmReg cvm_exec_function(CvmState* vm, MirFunction* func,
         /* [MIR_RET_VOID]     */ &&op_ret_void,
         /* [MIR_UNREACHABLE]  */ &&op_unreachable,
         /* [MIR_CALL]         */ &&op_call,
-        /* [MIR_CALL_INDIRECT]*/ &&op_unsupported,
+        /* [MIR_CALL_INDIRECT]*/ &&op_call_indirect,
         /* [MIR_CALL_VIRTUAL] */ &&op_unsupported,
         /* [MIR_PHI]          */ &&op_phi,
         /* [MIR_COPY]         */ &&op_copy,
@@ -900,6 +900,10 @@ op_const_string: {
     SET(inst->result, (CvmReg)(uintptr_t)s);
     NEXT_INST();
 }
+
+op_const_func:
+    SET(inst->result, (CvmReg)(uintptr_t)inst->as.imm_string);
+    NEXT_INST();
 
 op_const_null:
     SET(inst->result, 0);
@@ -1197,6 +1201,20 @@ op_call: {
     NEXT_INST();
 }
 
+op_call_indirect: {
+    const char* fn = (const char*)(uintptr_t)REG(inst->as.call.callee);
+    if (CVM_UNLIKELY(!fn)) {
+        cvm_diag(vm, "[CVM] null indirect call target\n");
+        vm->trap_code = 6;
+        goto done;
+    }
+    CvmReg result = cvm_dispatch_call(vm, frame, fn,
+                                      inst->as.call.args,
+                                      inst->as.call.n_args);
+    if (inst->result != MIR_VALUE_NONE) SET(inst->result, result);
+    NEXT_INST();
+}
+
 op_phi: {
     /* Predecessor-aware PHI: pick the incoming value on the edge whose
      * source block is the one we actually transitioned from (prev_block),
@@ -1239,10 +1257,8 @@ op_borrow:
 
 op_move:
     SET(inst->result, REG(inst->as.transfer.source));
-    /* The source is "moved" — in the VM we zero it to detect use-after-move. */
-    if (inst->as.transfer.source != MIR_VALUE_NONE &&
-        (int)inst->as.transfer.source < frame->reg_count)
-        frame->regs[inst->as.transfer.source] = 0;
+    /* Lowering clears the moved variable's slot. The source register must stay:
+     * after SSA promotion other variables may hold the same value. */
     NEXT_INST();
 
 op_arc_retain: {
@@ -1298,6 +1314,9 @@ done:
                     SET(inst->result, (CvmReg)(uintptr_t)s);
                     break;
                 }
+                case MIR_CONST_FUNC:
+                    SET(inst->result, (CvmReg)(uintptr_t)inst->as.imm_string);
+                    break;
                 case MIR_CONST_NULL:  SET(inst->result, 0); break;
                 case MIR_ADD: case MIR_SUB: case MIR_MUL: {
                     MirType* t = mir_function_value_type(func, inst->as.binary.lhs);
@@ -1413,9 +1432,6 @@ done:
                 case MIR_BORROW_MUT:SET(inst->result, REG(inst->as.transfer.source)); break;
                 case MIR_MOVE:
                     SET(inst->result, REG(inst->as.transfer.source));
-                    if (inst->as.transfer.source != MIR_VALUE_NONE)
-                        if ((int)inst->as.transfer.source < frame->reg_count)
-                            frame->regs[inst->as.transfer.source] = 0;
                     break;
                 case MIR_ARC_RETAIN: {
                     void* obj = (void*)(uintptr_t)REG(inst->as.refop.ptr);
@@ -1432,6 +1448,20 @@ done:
                 {
                     CvmReg r = cvm_dispatch_call(vm, frame,
                                                  inst->as.call.func_name,
+                                                 inst->as.call.args,
+                                                 inst->as.call.n_args);
+                    if (inst->result != MIR_VALUE_NONE) SET(inst->result, r);
+                    break;
+                }
+                case MIR_CALL_INDIRECT:
+                {
+                    const char* fn = (const char*)(uintptr_t)REG(inst->as.call.callee);
+                    if (CVM_UNLIKELY(!fn)) {
+                        cvm_diag(vm, "[CVM] null indirect call target\n");
+                        vm->trap_code = 6;
+                        goto done_sw;
+                    }
+                    CvmReg r = cvm_dispatch_call(vm, frame, fn,
                                                  inst->as.call.args,
                                                  inst->as.call.n_args);
                     if (inst->result != MIR_VALUE_NONE) SET(inst->result, r);
@@ -1861,7 +1891,10 @@ static void cvm_collect_cycles(void) {
         (void)cycle_gc_collect(mm->cycle_collector);
 }
 
-static void cvm_report_arc_stats(void) {
+/* `unreclaimed` is what the program itself failed to release: the objects left
+ * after cycle collection but before teardown reclaims them. live_objects is
+ * read after that reclaim, so on its own it cannot reveal a program leak. */
+static void cvm_report_arc_stats(int unreclaimed) {
     const char* flag = getenv("CASPRIX_CVM_ARC_STATS");
     ArcStats stats;
     CycleGCStats gc;
@@ -1873,14 +1906,15 @@ static void cvm_report_arc_stats(void) {
                                      : (CycleGCStats){0};
     fprintf(stderr,
             "CVM_ARC_STATS live_objects=%llu live_bytes=%llu allocations=%llu "
-            "releases=%llu collections=%llu suspects=%llu collected=%llu\n",
+            "releases=%llu collections=%llu suspects=%llu collected=%llu "
+            "unreclaimed=%d\n",
             (unsigned long long)stats.current_objects,
             (unsigned long long)stats.current_bytes,
             (unsigned long long)stats.total_allocations,
             (unsigned long long)stats.total_releases,
             (unsigned long long)gc.collections_run,
             (unsigned long long)gc.suspects_buffered,
-            (unsigned long long)gc.objects_collected);
+            (unsigned long long)gc.objects_collected, unreclaimed);
 }
 
 CvmState* cvm_state_create(MirModule* module, CvmJitBridge* jit) {
@@ -2003,6 +2037,20 @@ static CvmClassInfo* cvm_obj_info(void* obj) {
     return hdr ? hdr->info : NULL;
 }
 
+static void cvm_class_dtor(void* obj);
+static void cvm_array_dtor(void* obj);
+
+/* Call before releasing a child whose parent dies. Classes and arrays leave
+ * the VM's tracking from their own destructors; strings and strbufs come from
+ * the shared runtime, which does not know about the VM. */
+static void cvm_untrack_dying_leaf(CvmState* vm, void* child) {
+    const ArcHeader* header = arc_get_header(child);
+    if (!vm || arc_strong_count(child) > 1) return;
+    if (header && (header->destructor == cvm_class_dtor || header->destructor == cvm_array_dtor))
+        return;
+    cvm_heap_object_untrack(vm, child);
+}
+
 /* Break managed edges before white-set finalization:
  * WHITE children are collected (not released); surviving children are released. */
 static void cvm_class_cycle_clear(void* obj, void (*collect_white_child)(void* child)) {
@@ -2026,8 +2074,7 @@ static void cvm_class_cycle_clear(void* obj, void (*collect_white_child)(void* c
             continue;
         }
         if (arc_is_deallocating(child) || arc_strong_count(child) <= 0) continue;
-        if (hdr->owner_vm && !ch->destructor && arc_strong_count(child) <= 1)
-            cvm_heap_object_untrack(hdr->owner_vm, child);
+        cvm_untrack_dying_leaf(hdr->owner_vm, child);
         (void)arc_release_survived(child);
     }
 }
@@ -2065,11 +2112,7 @@ static void cvm_class_dtor(void* obj) {
          * cycle. Ordinary destructor releases therefore use the
          * collector-aware contract. Cycle finalization skips children
          * because cycle-clear already broke those edges. */
-        if (owner_vm) {
-            ArcHeader* ch = arc_get_header(child);
-            if ((!ch || !ch->destructor) && arc_strong_count(child) <= 1)
-                cvm_heap_object_untrack(owner_vm, child);
-        }
+        cvm_untrack_dying_leaf(owner_vm, child);
         mem_arc_release(cvm_mm(), child);
     }
     cvm_class_info_release(info);
@@ -2166,8 +2209,7 @@ static void cvm_array_cycle_clear(void* obj, void (*collect_white_child)(void* c
             continue;
         }
         if (arc_is_deallocating(child) || arc_strong_count(child) <= 0) continue;
-        if (hdr->owner_vm && !ch->destructor && arc_strong_count(child) <= 1)
-            cvm_heap_object_untrack(hdr->owner_vm, child);
+        cvm_untrack_dying_leaf(hdr->owner_vm, child);
         (void)arc_release_survived(child);
     }
 }
@@ -2199,11 +2241,7 @@ static void cvm_array_dtor(void* obj) {
             void* child = *slot;
             *slot = NULL;
             if (!child) continue;
-            if (owner_vm) {
-                ArcHeader* ch = arc_get_header(child);
-                if ((!ch || !ch->destructor) && arc_strong_count(child) <= 1)
-                    cvm_heap_object_untrack(owner_vm, child);
-            }
+            cvm_untrack_dying_leaf(owner_vm, child);
             mem_arc_release(cvm_mm(), child);
         }
     }
@@ -2363,6 +2401,7 @@ static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
 }
 
 void cvm_state_destroy(CvmState* vm) {
+    int unreclaimed;
     if (!vm) return;
     /* Collect cycles that became unreachable after MIR releases. Residual
      * objects still owned by this VM remain rooted until the reclaim below.
@@ -2370,6 +2409,7 @@ void cvm_state_destroy(CvmState* vm) {
      * cvm_class_cycle_clear and cvm_class_dtor can untrack freed leaf
      * children (e.g. strings owned solely by a cyclic class) from heap_objs. */
     cvm_collect_cycles();
+    unreclaimed = vm->live_alloc_count;
     /* Emergency reclaim: one residual ownership per MIR-unaccounted object. */
     while (vm->heap_obj_count > 0) {
         void* obj = vm->heap_objs[vm->heap_obj_count - 1];
@@ -2399,7 +2439,7 @@ void cvm_state_destroy(CvmState* vm) {
     free(vm->globals);
     free(vm->profiles);
     free(vm);
-    cvm_report_arc_stats();
+    cvm_report_arc_stats(unreclaimed);
 }
 
 int64_t cvm_run(CvmState* vm, const char* entry, int64_t* args, int n_args) {

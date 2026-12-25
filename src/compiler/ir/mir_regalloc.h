@@ -38,6 +38,9 @@ bool mir_regalloc_run(MirFunction* func, MirRegAlloc* out);
 void mir_regalloc_release(MirRegAlloc* alloc);
 const MirLoc* mir_regalloc_loc(const MirRegAlloc* alloc, MirValueId value);
 
+/* Does this instruction become a call and so clobber caller-saved registers? */
+bool mir_regalloc_is_call(MirOpcode op);
+
 /* Independent checks. Does not rerun allocation. */
 bool mir_regalloc_verify(MirFunction* func, const MirLiveness* live,
                          const MirRegAlloc* alloc, const char** why);

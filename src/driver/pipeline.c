@@ -547,6 +547,7 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
     perf_start(&g_diag.perf, "Semantic Analysis", STAGE_SEMA);
     if (!g_config.compact_output) debug_phase_start("SEMANTIC ANALYSIS");
     init_semantic_analyzer(&ctx.analyzer);
+    ctx.analyzer.mir_backend = g_config.check_only || g_config.execute || !uses_legacy_ast_codegen();
     ctx.analyzer_init = true;
     if (!analyze_program(&ctx.analyzer, ctx.statements, ctx.stmt_count) || had_error) {
         if (!g_config.compact_output) CPX_ERROR("Semantic analysis failed.");

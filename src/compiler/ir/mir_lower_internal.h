@@ -7,28 +7,124 @@
 
 #include "mir_lower.h"
 
+/* ── Shared expression/statement lowering (mir_lower.c) ─────────────── */
+
+MirValueId mir_lower_expr(MirLowerCtx* ctx, Expr* expr);
+void mir_lower_stmt(MirLowerCtx* ctx, Stmt* stmt);
+MirValueId mir_lower_runtime_call(MirLowerCtx* ctx, const char* name, MirType* ret_type,
+                                  MirType** param_types, int n_params, MirValueId* args);
+
+/* mir_lower_closure.c: function values */
+MirValueId mir_lower_lambda(MirLowerCtx* ctx, Expr* expr);
+/* True for a named function used as a value; the value is a fresh object. */
+bool mir_lower_is_function_reference(MirLowerCtx* ctx, const Expr* expr);
+MirValueId mir_lower_function_reference(MirLowerCtx* ctx, const Expr* expr);
+MirValueId mir_lower_closure_call(MirLowerCtx* ctx, Expr* expr);
+
+/* Return `value` (NULL for none) from the current function at +1, releasing
+ * every local first. */
+void mir_lower_return_value(MirLowerCtx* ctx, Expr* value);
+/* Terminate a body that can fall off its end. */
+void mir_lower_finish_function(MirLowerCtx* ctx);
+
+/* mir_lower_strbuf.c */
+bool mir_lower_is_strbuf_constructor(MirLowerCtx* ctx, const Expr* expr);
+MirValueId mir_lower_strbuf_constructor(MirLowerCtx* ctx, Expr* expr);
+MirValueId mir_lower_strbuf_method(MirLowerCtx* ctx, Expr* expr);
+
+void mir_lower_error(MirLowerCtx* ctx, const char* format, ...);
+MirType* mir_lower_type(MirLowerCtx* ctx, DataType dt);
+
+/* True for element types stored inline (packed) in heap arrays. */
+bool mir_lower_scalar_elem_type(DataType dt);
+
+bool mir_lower_expr_is_slice_range(Expr* expr);
+MirValueId mir_lower_slice_expr(MirLowerCtx* ctx, Expr* expr, MirValueId* out_len);
+
+/* Lexical name → storage map. Inner bindings shadow outer ones. */
+void mir_lower_var_set(MirLowerCtx* ctx, const char* name,
+                       MirValueId alloca_id, MirType* type);
+MirValueId mir_lower_var_get(MirLowerCtx* ctx, const char* name, MirType** out_type);
+bool mir_lower_var_get_elem_type(MirLowerCtx* ctx, const char* name, DataType* out_dt);
+void mir_lower_var_set_elem_type(MirLowerCtx* ctx, MirValueId alloca_id, DataType elem_dt);
+void mir_lower_var_set_slice_len(MirLowerCtx* ctx, MirValueId alloca_id,
+                                 MirValueId slice_len_id);
+MirValueId mir_lower_var_get_slice_len(MirLowerCtx* ctx, const char* name);
+
+/* ── Calling convention (mir_lower_abi.c) ───────────────────────────── */
+
+/* What the caller knows about a callee's source-level parameters. Missing
+ * ownership means every parameter is owned. */
+typedef struct {
+    const DataType*      types;
+    const OwnershipMode* owns;
+    int                  count;
+    bool                 is_extern;
+} MirCallSig;
+
+/* args includes any hidden leading arguments. temps are fresh references
+ * that no callee consumed; release them after the call. */
+typedef struct {
+    MirValueId* args;
+    int         count;
+    MirValueId* temps;
+    int         temp_count;
+} MirCallArgs;
+
+int mir_lower_param_slots(const Parameter* params, int count);
+void mir_lower_fill_params(MirLowerCtx* ctx, const Parameter* params, int count,
+                           MirParam* out);
+/* Give each source parameter a local home, starting at func->params[first]. */
+void mir_lower_bind_params(MirLowerCtx* ctx, const Parameter* params, int count,
+                           MirFunction* func, int first);
+
+/* Lower arguments left to right, reserving `hidden` leading slots that the
+ * caller fills in. */
+void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
+                         const MirCallSig* sig, int hidden, MirCallArgs* out);
+void mir_lower_release_temps(MirLowerCtx* ctx, const MirCallArgs* args);
+
+/* Same-signedness integer widening is an implicit language conversion that
+ * canonical MIR has to carry. Narrowing and signedness changes are left
+ * unchanged so the direct backend still rejects them. */
+MirValueId mir_lower_widen_integer(MirLowerCtx* ctx, MirValueId value,
+                                   DataType from, DataType to);
+
+/* ── Ownership (mir_lower_ownership.c) ──────────────────────────────── */
+
 /* Returns true if (dt, class_name) represents an ARC-managed heap slot.
  * Enum classes are excluded. */
 bool mir_lower_type_is_arc_class(MirLowerCtx* ctx, DataType dt,
                                  const char* class_name);
 
-/* Track an owned ARC slot in the current lexical scope for cleanup. */
-void mir_lower_arc_owned_push(MirLowerCtx* ctx, MirValueId alloca_id);
-void mir_lower_arc_owned_mark_moved(MirLowerCtx* ctx, MirValueId alloca_id);
-void mir_lower_arc_owned_mark_unmoved(MirLowerCtx* ctx, MirValueId alloca_id);
+/* Mark a variable slot as holding one strong reference and schedule its
+ * release at the end of the current lexical scope. */
+void mir_lower_own_slot(MirLowerCtx* ctx, MirValueId alloca_id);
+bool mir_lower_slot_is_owned(MirLowerCtx* ctx, MirValueId alloca_id);
 
-/* Release a single owned slot or all unmoved owned slots at scope_depth >= min_depth.
- * skip_alloca is omitted when ownership is transferred (e.g., return). */
-void mir_lower_emit_arc_release_slot(MirLowerCtx* ctx, MirValueId alloca_id);
-void mir_lower_emit_arc_releases_from(MirLowerCtx* ctx, int min_depth,
-                                      MirValueId skip_alloca);
+/* Release every owned slot at scope_depth >= min_depth. Moving out of or
+ * dropping a slot stores null, so the release is a no-op on exactly the
+ * paths where ownership already left; no static "moved" state is needed. */
+void mir_lower_emit_arc_releases_from(MirLowerCtx* ctx, int min_depth);
 
 /* Pop tracked ownership entries deeper than new_depth and update arc_scope_depth. */
 void mir_lower_arc_scope_pop_to(MirLowerCtx* ctx, int new_depth);
 
 /* True when evaluating expr yields a fresh strong reference (+1) without
  * requiring an additional retain at the destination store. */
-bool mir_lower_expr_transfers_fresh_arc(Expr* expr);
+bool mir_lower_expr_transfers_fresh_arc(MirLowerCtx* ctx, Expr* expr);
+
+/* Release value if expr produced a fresh managed reference that nothing
+ * else took ownership of (discarded results, borrowed temporaries). */
+void mir_lower_release_if_fresh(MirLowerCtx* ctx, Expr* expr, MirValueId value);
+
+/* Keep a lent managed value alive while other code runs: a call may overwrite
+ * the field, element or global it was read from. Returns true when the caller
+ * must release it afterwards (it was retained here, or was already fresh). */
+bool mir_lower_hold(MirLowerCtx* ctx, Expr* expr, MirValueId value);
+
+/* True when evaluating expr can run user code. */
+bool mir_lower_expr_may_call(const Expr* expr);
 
 /* Store value into an ARC-managed slot (local or field), retaining first
  * when !value_is_fresh, then releasing the previous occupant. */
