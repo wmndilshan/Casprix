@@ -238,4 +238,34 @@ func main() -> int {
 }"
 "slice index out of bounds")
 
+# A slice may not leave the function whose array it points into.
+managed_reject(slice_from_lambda
+"func main() -> int { let a: Array<int> = [1,2,3]
+ let f = |x: int| => a[0..x]
+ return 0 }"
+"Cannot return borrowed slice")
+
+managed_reject(slice_from_method
+"class Box { mut a: Array<int>
+ func f() -> [int] { return this.a[0..1] } }
+func main() -> int { return 0 }"
+"Cannot return borrowed slice")
+
+managed_reject(slice_in_module_variable
+"mut g: [int] = [1,2][0..1]
+func f() { let a: Array<int> = [1,2,3]
+ g = a[0..2] }
+func main() -> int { f()
+ return g[0] }"
+"Cannot store borrowed slice in a module variable")
+
+# An outer slice keeps the inner array alive.
+managed_case(slice_outlives_block
+"func main() -> int { let o: Array<int> = [9]
+ mut s: [int] = o[0..1]
+ if (o[0] == 9) { let a: Array<int> = [1,2,3]
+ s = a[0..2] }
+ return s[0] }"
+1 LEGACY)
+
 message("slice lifetime safety regression passed")

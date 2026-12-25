@@ -2144,6 +2144,10 @@ static void analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         analyze_expr(analyzer, lambda->expr_body);
         result = lambda->expr_body;
         sema_check_closure_stays(analyzer, lambda->expr_body, "Returning a capturing closure");
+        if (result->data_type == TYPE_SLICE) {
+            report_semantic_error(expr->line, expr->column, "Cannot return borrowed slice");
+            result = NULL;
+        }
         if (lambda->return_type == TYPE_ERROR && result &&
             result->data_type != TYPE_ERROR)
             lambda->return_type = result->data_type;
@@ -2172,8 +2176,7 @@ static void analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         result_type = create_type_info(lambda->return_type);
 
     if (expr->type_info) free_type_info(expr->type_info);
-    expr->type_info = sema_function_type(lambda->parameters,
-                                                           lambda->param_count, result_type);
+    expr->type_info = sema_function_type(lambda->parameters, lambda->param_count, result_type);
     expr->data_type = TYPE_FUNC;
 }
 
@@ -2767,6 +2770,17 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         report_semantic_error(stmt->line, stmt->column,
                               "Cannot store borrowed slice into class field");
         return;
+    }
+    /* The array may be a local one; the variable outlives the function. */
+    if (assign->value->data_type == TYPE_SLICE && analyzer->in_function &&
+        assign->target->type == EXPR_VARIABLE) {
+        const Symbol* target = lookup_symbol(analyzer->symbols,
+                                             assign->target->as.variable.name);
+        if (target && target->scope_depth == 0) {
+            report_semantic_error(stmt->line, stmt->column,
+                                  "Cannot store borrowed slice in a module variable");
+            return;
+        }
     }
 
     if (assign->target->type == EXPR_MEMBER_ACCESS &&
