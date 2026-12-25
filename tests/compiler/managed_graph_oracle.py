@@ -304,14 +304,163 @@ def run_seeded_random_checks(seed: int, trials: int = 25) -> list[str]:
     return failures
 
 
+KINDS = {"n": "class", "a": "array", "f": "closure", "s": "string", "b": "strbuf"}
+LEAVES = "sb"
+
+
+def generate_trial(rng) -> tuple[list[str], list[list[int]]]:
+    """One random mutator run: runtime operations and, for every collection,
+    the objects that reachability says are alive.
+
+    Like a compiled program, it only touches objects it can still reach.
+    """
+    g = Graph()
+    ops: list[str] = []
+    expected: list[list[int]] = []
+    slots: dict[int, int] = {}
+    roots: list[tuple[str, int]] = []
+    next_root = 0
+
+    def add_root(obj: int) -> None:
+        nonlocal next_root
+        name = f"r{next_root}"
+        next_root += 1
+        g.add_root(name, str(obj))
+        roots.append((name, obj))
+
+    def collect() -> None:
+        g.collect()
+        ops.append("c")
+        expected.append(sorted(int(o) for o in g.objects))
+
+    # Few roots and many edges make garbage cycles likely.
+    limit = rng.choice((6, 14, 40))
+    for _ in range(rng.randint(15, 30 + 4 * limit)):
+        choice = rng.random()
+        live = sorted(int(o) for o in g.reachable())
+        if choice < 0.30 and len(slots) < limit:
+            obj = len(slots)
+            kind = rng.choice("nnnaaffsb")
+            slots[obj] = 0 if kind in LEAVES else rng.randint(1, 5)
+            g.allocate(str(obj))
+            ops.append(f"n {obj} {kind} {slots[obj]}")
+            add_root(obj)
+        elif choice < 0.72 and live:
+            owners = [o for o in live if slots[o]]
+            if not owners:
+                continue
+            src = rng.choice(owners)
+            slot = rng.randrange(slots[src])
+            dst = -1 if rng.random() < 0.15 else rng.choice(live)
+            g.set_edge(str(src), str(slot), None if dst < 0 else str(dst))
+            ops.append(f"e {src} {slot} {dst}")
+        elif choice < 0.78 and live:
+            obj = rng.choice(live)
+            ops.append(f"+ {obj}")
+            add_root(obj)
+        elif choice < 0.96 and roots:
+            name, obj = roots.pop(rng.randrange(len(roots)))
+            g.remove_root(name)
+            ops.append(f"- {obj}")
+        else:
+            collect()
+    collect()
+    rng.shuffle(roots)
+    for name, obj in roots:
+        g.remove_root(name)
+        ops.append(f"- {obj}")
+    collect()
+    if expected[-1]:
+        raise ValueError("oracle kept objects without roots")
+    ops.append("t")
+    return ops, expected
+
+
+def compare_replay(expected: list[list[list[int]]], output: str) -> list[str]:
+    """Check the runtime's report against reachability for every collection."""
+    failures: list[str] = []
+    seen: dict[int, list[list[str]]] = defaultdict(list)
+    ended: dict[int, int] = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if fields and fields[0] == "c":
+            seen[int(fields[1])].append(fields[2:])
+        elif fields and fields[0] == "t":
+            ended[int(fields[1])] = int(fields[2])
+    for trial, checkpoints in enumerate(expected):
+        got = seen[trial]
+        if len(got) != len(checkpoints):
+            failures.append(f"trial {trial}: {len(got)} of {len(checkpoints)} collections reported")
+            continue
+        for index, want in enumerate(checkpoints):
+            want_ids = [str(o) for o in want]
+            if got[index] != want_ids:
+                leaked = sorted(set(got[index]) - set(want_ids))
+                lost = sorted(set(want_ids) - set(got[index]))
+                failures.append(f"trial {trial} collection {index}: leaked or corrupt {leaked}, freed early {lost}")
+                break
+        if ended.get(trial) != 0:
+            failures.append(f"trial {trial}: {ended.get(trial)} objects left at the end")
+    return failures
+
+
+def run_fuzz(runtime: str, seed: int, trials: int) -> int:
+    import random
+    import subprocess
+
+    rng = random.Random(seed)
+    script: list[str] = []
+    expected = []
+    for _ in range(trials):
+        ops, checkpoints = generate_trial(rng)
+        script.extend(ops)
+        expected.append(checkpoints)
+    proc = subprocess.run([runtime, "replay"], input="\n".join(script) + "\n",
+                          capture_output=True, text=True)
+    failures = compare_replay(expected, proc.stdout)
+    if proc.returncode != 0:
+        failures.insert(0, f"runtime exited with {proc.returncode}: {proc.stderr[-2000:]}")
+
+    # The comparison itself must notice a leaked, a lost and an unreported object.
+    lines = proc.stdout.splitlines()
+    for name, bad in (("leak", [lines[0] + " 999"] + lines[1:]),
+                      ("missing collection", lines[1:]),
+                      ("end count", lines[:-1] + [f"t {trials - 1} 1"])):
+        if not compare_replay(expected, "\n".join(bad)):
+            failures.append(f"comparison did not detect an injected {name}")
+    live_line = next((i for i, l in enumerate(lines) if l[0] == "c" and len(l.split()) > 2), None)
+    if live_line is None:
+        failures.append("no collection had live objects")
+    else:
+        bad = list(lines)
+        bad[live_line] = " ".join(bad[live_line].split()[:-1])
+        if not compare_replay(expected, "\n".join(bad)):
+            failures.append("comparison did not detect an injected early free")
+
+    collections = sum(len(c) for c in expected)
+    if failures:
+        print(f"seed={seed}: {len(failures)} failure(s)", file=sys.stderr)
+        print("\n".join(failures[:20]), file=sys.stderr)
+        return 1
+    kinds = {k: sum(1 for op in script if op.startswith("n ") and op.split()[2] == k)
+             for k in KINDS}
+    print(f"graph fuzz passed (seed={seed}, trials={trials}, collections={collections}, "
+          f"operations={len(script)}, objects="
+          + ", ".join(f"{KINDS[k]}:{n}" for k, n in kinds.items()) + ")")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--scenario", choices=sorted(SCENARIOS))
     parser.add_argument("--self-check", action="store_true")
     parser.add_argument("--compare-runtime")
+    parser.add_argument("--fuzz-runtime", help="replay random graphs in this test_managed_graph")
     parser.add_argument("--seed", type=int, default=20261221)
     parser.add_argument("--random-trials", type=int, default=25)
     args = parser.parse_args()
+    if args.fuzz_runtime:
+        return run_fuzz(args.fuzz_runtime, args.seed, args.random_trials)
     if args.compare_runtime:
         import subprocess
         expected = {

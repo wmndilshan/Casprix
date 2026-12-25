@@ -247,22 +247,23 @@ void cycle_gc_add_suspect(CycleCollector* cc, void* obj) {
     if (!header->scanner) return;
     if (header->flags & ARC_FLAG_BUFFERED) return;
 
-    header->color = ARC_COLOR_PURPLE;
-    header->flags |= ARC_FLAG_BUFFERED;
-
     if (cc->suspect_count >= cc->suspect_capacity) {
-        cycle_gc_collect(cc);
-        if (cc->suspect_count >= cc->suspect_capacity) {
-            int new_cap = cc->suspect_capacity * 2;
-            void** new_buf = (void**)realloc(cc->suspects, sizeof(void*) * (size_t)new_cap);
-            if (!new_buf) return;
-            cc->suspects = new_buf;
-            cc->suspect_capacity = new_cap;
-        }
+        int new_cap = cc->suspect_capacity * 2;
+        void** new_buf = (void**)realloc(cc->suspects, sizeof(void*) * (size_t)new_cap);
+        if (!new_buf) return;
+        cc->suspects = new_buf;
+        cc->suspect_capacity = new_cap;
     }
 
+    header->color = ARC_COLOR_PURPLE;
+    header->flags |= ARC_FLAG_BUFFERED;
     cc->suspects[cc->suspect_count++] = obj;
     cc->stats.suspects_buffered++;
+
+    /* Collect only once obj is in the buffer. The collection may free obj, and
+     * then the buffer must not keep a pointer to it. */
+    if (cc->config.max_suspects > 0 && cc->suspect_count > cc->config.max_suspects)
+        cycle_gc_collect(cc);
 }
 
 // --- Collection ---
@@ -362,6 +363,11 @@ int cycle_gc_collect(CycleCollector* cc) {
             cc->stats.cycles_found++;
             cc->stats.bytes_collected += header->size;
             cycle_gather_white_iter(obj);
+        } else if (header->color == ARC_COLOR_BLACK) {
+            /* White after its own scan, then rescued by a later suspect that
+             * is alive. It leaves the buffer, so it must say so; otherwise it
+             * could never become a suspect again. */
+            header->flags &= ~ARC_FLAG_BUFFERED;
         }
     }
     for (size_t i = 0; i < g_to_free.count; i++) {
