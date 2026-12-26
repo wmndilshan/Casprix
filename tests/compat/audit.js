@@ -157,7 +157,7 @@ function problem(program, result) {
     if (program.run === false || program.class === 'gui') return null;
     if (program.aborts) return ABORT_CODES.includes(result.exit) ? null : `exit ${result.exit}, expected an abort`;
     if (!sameExit(result, program.exit ?? 0)) return `exit ${result.exit}, expected ${program.exit ?? 0}`;
-    if (result.stdout !== (program.stdout ?? '')) return `printed ${JSON.stringify(result.stdout.slice(0, 160))}`;
+    if (result.stdout !== (program.stdout ?? '')) return `printed ${JSON.stringify(result.stdout.slice(0, 160))} in ${result.ms} ms; errors: ${JSON.stringify(result.stderr.slice(0, 300))}`;
     return null;
 }
 

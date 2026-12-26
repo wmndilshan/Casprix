@@ -55,6 +55,9 @@ interpreter. **Bold**: a defect of the legacy backend that gives no useful error
 | try and throw | refused | refused | refused | refused | refused | **crashes** |
 | async and await | refused | refused | refused | refused | refused | refused |
 
+The table is from Windows. On Linux one cell differs: `try` and `throw` work
+with the legacy backend.
+
 To make the table again, from the repository root:
 
 ```bash
@@ -82,11 +85,11 @@ functions with thousands of statements, deep nesting and many parameters.
 | `--execute`, both forms | VERIFIED_WITH_LIMITATIONS | Cannot call C functions |
 | direct, both forms | VERIFIED_WITH_LIMITATIONS | No floating point; frames up to 4080 bytes |
 | `--emit-c` | VERIFIED through `--native` | The same generated code |
-| legacy | FAILING for structs, fixed arrays, bounds checks and exceptions | Kept working for what it does, not extended; leaks some temporaries |
-| GUI programs | IMPLEMENTED_UNVERIFIED | They compile and link; no test opens a window |
+| legacy | FAILING for structs, fixed arrays, bounds checks and exceptions on Windows | Kept working for what it does, not extended; leaks some temporaries |
+| GUI programs | IMPLEMENTED_UNVERIFIED | Windows only. They compile and link; no test opens a window. Elsewhere the driver reports that there is no GUI runtime |
 | `--jit` | EXPLICITLY_UNSUPPORTED | Reports that it cannot lower the program |
 | `async`, `await` | EXPLICITLY_UNSUPPORTED | Checked by the front end; no backend implements them |
-| `try`, `throw` | EXPLICITLY_UNSUPPORTED on MIR | The legacy backend compiles them, and they crash |
+| `try`, `throw` | EXPLICITLY_UNSUPPORTED on MIR | With the legacy backend they work on Linux and crash on Windows |
 
 ## Whole Programs
 
