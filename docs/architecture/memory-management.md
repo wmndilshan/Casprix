@@ -140,6 +140,10 @@ typedef struct ArcHeader {
   `arc.c:199-208`), the suspect buffer, and class metadata intern lists are
   not locked — the runtime is **not** fully thread-safe.
 
+- Destroying an object can destroy the objects it refers to, and so on. The
+  dead objects wait in a list (`next_dead`, in place of `cycle_clear`) and the
+  outermost release destroys them, so the depth of a structure does not matter.
+
 ### 2.5 Public Release Contract vs. Low-Level Primitive
 
 - **Low-level primitive** (`arc_release` / `arc_release_survived` in
@@ -193,10 +197,11 @@ Synchronous Bacon-Rajan style trial-deletion collector:
    decrement).
 5. **Collect**: white objects (or `strong_count == 0`) run `cycle_clear`
    then `arc_cycle_collect`.
-6. Both CVM and `native_class.c` configure `collection_threshold = 1` so
-   cycles are reclaimed promptly on release. After four fruitless collections
-   in a row the effective threshold grows, and it returns to 1 when a
-   collection frees something. Program exit runs a final collection.
+6. The CVM and compiled programs use the same policy
+   (`cycle_gc_program_config`): one suspect is enough while the graph is small.
+   Program exit runs a final collection. The policies, their costs and
+   `CASPRIX_GC_POLICY` are described in
+   [cycle-collection-policy.md](../research/cycle-collection-policy.md).
 7. Destructors run by a collection can buffer new suspects. `collect_pass`
    handles the entries present at its start, and `cycle_gc_collect` repeats it
    until the buffer is empty.
