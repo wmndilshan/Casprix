@@ -96,8 +96,7 @@ const char* driver_selected_output_name(void) {
         default:
             if (g_config.native_codegen == NATIVE_CODEGEN_MIR_DIRECT)
                 return "native executable (direct MIR→x86-64→NASM)";
-            return (g_config.native_codegen == NATIVE_CODEGEN_MIR &&
-                    !g_config.allow_legacy_backend_fallback)
+            return g_config.native_codegen == NATIVE_CODEGEN_MIR
                    ? "native executable (MIR→C→host-cc)"
                    : "native assembly (legacy backend)";
     }

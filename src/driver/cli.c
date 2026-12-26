@@ -7,6 +7,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The backend for a program compiled without a backend option; chosen by the
+ * CMake setting CASPRIX_DEFAULT_BACKEND. */
+#ifndef CASPRIX_DEFAULT_BACKEND_MIR
+#define CASPRIX_DEFAULT_BACKEND_MIR 0
+#endif
+
 #ifndef CASPRIX_VERSION
 #define CASPRIX_VERSION "development"
 #endif
@@ -32,7 +38,6 @@ CompilerConfig g_config = {
     .use_mir                      = false,
     .output_kind                  = OUTPUT_NATIVE,
     .native_codegen               = NATIVE_CODEGEN_LEGACY_AST,
-    .allow_legacy_backend_fallback= false,
     .codegen_produced_final_artifact = false,
     .opt_level                    = 2,
     .safe_mode                    = false,
@@ -75,15 +80,17 @@ void cli_print_usage(const char* program_name) {
     printf("  --check-only          Stop after semantic analysis\n");
 
     printf("\nBackend Options:\n");
-    printf("  --mir                 Run the MIR middle-end before code generation\n");
-    printf("  --native, --aot       MIR AOT via C backend + host C compiler\n");
-    printf("                        (transitional; not direct MIR→asm)\n");
-    printf("  --mir-native-direct   Direct scalar MIR-to-x86-64 NASM backend\n");
-    printf("  --legacy-backend      After MIR passes, emit via legacy AST asmgen\n");
+    printf("  Choose at most one of the following. Default: %s\n",
+           CASPRIX_DEFAULT_BACKEND_MIR ? "--native" : "--legacy-backend");
+    printf("  --native, --aot       Executable via MIR, generated C and the host C compiler\n");
+    printf("  --mir-native-direct   Executable via MIR and NASM, without a C compiler\n");
+    printf("                        for the program's code (no floating point)\n");
+    printf("  --legacy-backend      Executable from the syntax tree via NASM\n");
     printf("  --vm                  Emit VM bytecode via MIR backend\n");
     printf("  --jit                 Emit a JIT package via MIR backend\n");
     printf("  --emit-c              Emit C source via MIR backend (no host compile)\n");
     printf("  --c-entry <symbol>    Emit a library entry instead of main() (C backend)\n");
+    printf("\n  --mir                 Run the MIR passes also with --legacy-backend\n");
     printf("  --execute             Run the program in-process via the CVM (implies --mir);\n");
     printf("                        main()'s return value becomes the process exit code\n");
     printf("  --opt-level=N         Optimization level 0-3 (default: 2)\n");
@@ -112,7 +119,20 @@ void cli_print_usage(const char* program_name) {
  * Argument parsing
  * ========================================================================== */
 
+/* Two different backends cannot both be meant. A backend is never replaced by
+ * another one silently, neither here nor when it rejects a program. */
+static bool choose_backend(const char** chosen, const char* option) {
+    if (*chosen && strcmp(*chosen, option) != 0) {
+        fprintf(stderr, "Error: %s and %s select different backends; use one of them.\n",
+                *chosen, option);
+        return false;
+    }
+    *chosen = option;
+    return true;
+}
+
 int cli_parse_args(int argc, char* argv[], const char** input_file) {
+    const char* backend = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             cli_print_usage(argv[0]);
@@ -157,32 +177,39 @@ int cli_parse_args(int argc, char* argv[], const char** input_file) {
             g_config.use_mir  = true;
         }
         else if (strcmp(argv[i], "--native") == 0 || strcmp(argv[i], "--aot") == 0) {
+            if (!choose_backend(&backend, "--native")) return 64;
             g_config.output_kind    = OUTPUT_NATIVE;
             g_config.native_codegen = NATIVE_CODEGEN_MIR;
             g_config.use_mir        = true;
         }
         else if (strcmp(argv[i], "--mir-native-direct") == 0) {
+            if (!choose_backend(&backend, "--mir-native-direct")) return 64;
             g_config.output_kind    = OUTPUT_NATIVE;
             g_config.native_codegen = NATIVE_CODEGEN_MIR_DIRECT;
             g_config.use_mir        = true;
-            g_config.allow_legacy_backend_fallback = false;
         }
         else if (strcmp(argv[i], "--legacy-backend") == 0) {
-            g_config.allow_legacy_backend_fallback = true;
+            if (!choose_backend(&backend, "--legacy-backend")) return 64;
+            g_config.output_kind    = OUTPUT_NATIVE;
+            g_config.native_codegen = NATIVE_CODEGEN_LEGACY_AST;
         }
         else if (strcmp(argv[i], "--vm") == 0) {
+            if (!choose_backend(&backend, "--vm")) return 64;
             g_config.output_kind = OUTPUT_VM;
             g_config.use_mir     = true;
         }
         else if (strcmp(argv[i], "--jit") == 0) {
+            if (!choose_backend(&backend, "--jit")) return 64;
             g_config.output_kind = OUTPUT_JIT;
             g_config.use_mir     = true;
         }
         else if (strcmp(argv[i], "--emit-c") == 0) {
+            if (!choose_backend(&backend, "--emit-c")) return 64;
             g_config.output_kind = OUTPUT_C;
             g_config.use_mir     = true;
         }
         else if (strcmp(argv[i], "--c-entry") == 0) {
+            if (!choose_backend(&backend, "--emit-c")) return 64;
             if (i + 1 < argc) {
                 g_config.c_entry_symbol = argv[++i];
                 g_config.output_kind = OUTPUT_C;
@@ -237,6 +264,17 @@ int cli_parse_args(int argc, char* argv[], const char** input_file) {
             fprintf(stderr, "Use -h or --help for usage information.\n");
             return 64;
         }
+    }
+    if (g_config.execute && g_config.output_kind == OUTPUT_NATIVE && backend) {
+        fprintf(stderr, "Error: --execute runs the program in the interpreter; "
+                        "it cannot be combined with %s.\n", backend);
+        return 64;
+    }
+    if (!backend && CASPRIX_DEFAULT_BACKEND_MIR) {
+        g_config.native_codegen = NATIVE_CODEGEN_MIR;
+        /* --check-only asks about the language, not about a backend, unless
+         * one was named. */
+        if (!g_config.check_only) g_config.use_mir = true;
     }
     return 0;
 }

@@ -610,9 +610,17 @@ if(BUILD_COMPILER AND TARGET casprix)
 
     foreach(cpx_test ${CPX_TESTS})
         get_filename_component(test_name ${cpx_test} NAME_WE)
+        # Files without an entry point are not programs, and only the legacy
+        # backend compiles try and throw. Everything else uses the default.
+        set(_mode)
+        if(test_name MATCHES "^test_(array_lower|class|class_semi)$")
+            set(_mode --check-only)
+        elseif(test_name STREQUAL "test_try_catch")
+            set(_mode --legacy-backend)
+        endif()
         add_test(
             NAME compiler_${test_name}
-            COMMAND $<TARGET_FILE:casprix> ${cpx_test} -o ${CMAKE_BINARY_DIR}/ctest/${test_name}
+            COMMAND $<TARGET_FILE:casprix> ${_mode} ${cpx_test} -o ${CMAKE_BINARY_DIR}/ctest/${test_name}
             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         )
         if(BUILD_RUNTIME AND TARGET casprix_runtime)
@@ -981,6 +989,16 @@ if(BUILD_COMPILER AND TARGET casprix)
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_runtime_packaging.cmake)
         set_tests_properties(compiler_runtime_packaging PROPERTIES
             TIMEOUT 300 LABELS "compiler;toolchain;native;packaging")
+
+        add_test(NAME compiler_backend_selection
+            COMMAND ${CMAKE_COMMAND}
+                -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+                -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/backend_selection
+                -DHOST_WINDOWS=${WIN32}
+                -DDEFAULT_BACKEND=${CASPRIX_DEFAULT_BACKEND}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_backend_selection.cmake)
+        set_tests_properties(compiler_backend_selection PROPERTIES
+            TIMEOUT 300 LABELS "compiler;driver;native")
 
         add_test(NAME compiler_native_libraries
             COMMAND ${CMAKE_COMMAND}

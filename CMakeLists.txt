@@ -46,6 +46,12 @@ option(BUILD_PACKAGE_MANAGER "Build casprix-pkg utility"             ON)
 option(BUILD_TESTS           "Build and register the test suite"     ON)
 option(ENABLE_AVX2           "Enable AVX2/FMA SIMD optimizations"    ON)
 option(ENABLE_DEBUG_LOGGING  "Compile with DEBUG_LOGGING defined"    OFF)
+set(CASPRIX_DEFAULT_BACKEND "legacy" CACHE STRING
+    "Backend for programs compiled without a backend option: legacy or mir")
+set_property(CACHE CASPRIX_DEFAULT_BACKEND PROPERTY STRINGS legacy mir)
+if(NOT CASPRIX_DEFAULT_BACKEND MATCHES "^(legacy|mir)$")
+    message(FATAL_ERROR "CASPRIX_DEFAULT_BACKEND must be legacy or mir")
+endif()
 option(ENABLE_SKIA_GUI       "Enable Skia-based GUI framework"       OFF)
 option(SKIA_GUI_ENABLE_ASAN  "Enable AddressSanitizer for skia_gui consumers" OFF)
 option(SKIA_GUI_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer for skia_gui consumers" OFF)
@@ -304,6 +310,7 @@ if(BUILD_COMPILER)
         CASPRIX_EXTERNAL_SANITIZER_FLAGS="${CASPRIX_SANITIZER_FLAGS}"
         CASPRIX_SANITIZER_CONFIG="${CASPRIX_SANITIZERS}"
         CASPRIX_RUNTIME_ABI="${CASPRIX_RUNTIME_ABI}"
+        CASPRIX_DEFAULT_BACKEND_MIR=$<STREQUAL:${CASPRIX_DEFAULT_BACKEND},mir>
     )
     target_link_libraries(casprix_compiler PRIVATE
         casprix_compile_options

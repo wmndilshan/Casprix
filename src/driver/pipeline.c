@@ -95,18 +95,13 @@ static void compile_ctx_destroy(CompileCtx* ctx) {
  * ========================================================================== */
 
 static bool uses_legacy_ast_codegen(void) {
-    if (g_config.output_kind != OUTPUT_NATIVE) return false;
-    if (g_config.native_codegen == NATIVE_CODEGEN_MIR_DIRECT) return false;
-    if (!g_config.use_mir)                     return true;
-    if (g_config.native_codegen == NATIVE_CODEGEN_LEGACY_AST) return true;
-    return g_config.allow_legacy_backend_fallback;
+    /* The interpreter leaves output_kind alone. */
+    return g_config.output_kind == OUTPUT_NATIVE &&
+           g_config.native_codegen == NATIVE_CODEGEN_LEGACY_AST;
 }
 
 static bool uses_mir_codegen_backend(void) {
-    if (g_config.output_kind != OUTPUT_NATIVE) return true;
-    return g_config.native_codegen == NATIVE_CODEGEN_MIR_DIRECT ||
-           (g_config.native_codegen == NATIVE_CODEGEN_MIR &&
-            !g_config.allow_legacy_backend_fallback);
+    return !uses_legacy_ast_codegen();
 }
 
 /* The function a program starts with, or NULL for a file of declarations. */
@@ -498,8 +493,7 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
         char exe_path[1024];
         const char* emit_path = output_file_path;
         bool mir_c_native = (g_config.output_kind == OUTPUT_NATIVE &&
-                             g_config.native_codegen == NATIVE_CODEGEN_MIR &&
-                             !g_config.allow_legacy_backend_fallback);
+                             g_config.native_codegen == NATIVE_CODEGEN_MIR);
         bool mir_x86_direct = (g_config.output_kind == OUTPUT_NATIVE &&
                                g_config.native_codegen == NATIVE_CODEGEN_MIR_DIRECT);
 
@@ -527,7 +521,7 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
             printf("\n  [ERROR] Selected backend '%s' cannot lower this MIR module.\n",
                    mir_capability_profile_name(cap));
             if (mir_c_native) {
-                printf("  Hint: use default native (legacy AST) or --execute (CVM).\n");
+                printf("  Hint: --legacy-backend or --execute may support it.\n");
             }
             result = 65; goto done;
         }
@@ -608,13 +602,7 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
         result = 0; goto done;
     }
 
-    /* Legacy AST → x86-64 code generation (default native path). */
-    if (g_config.use_mir && g_config.output_kind == OUTPUT_NATIVE &&
-        g_config.native_codegen == NATIVE_CODEGEN_MIR &&
-        g_config.allow_legacy_backend_fallback) {
-        printf("  Falling back to legacy AST codegen (--legacy-backend).\n");
-    }
-
+    /* Legacy AST → x86-64 code generation (--legacy-backend). */
     perf_start(&g_diag.perf, "Code Generation", STAGE_CODEGEN);
     if (!g_config.compact_output) debug_phase_start("CODE GENERATION");
     if (!g_config.compact_output) CPX_INFO("Generating x86-64 assembly...");
