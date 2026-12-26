@@ -13,7 +13,7 @@ typedef struct {
     MirFunction* current_func;
     MirBlock* current_block;
     bool had_error;
-    bool has_entry;
+    const char* entry; /* The C function that starts the program, or NULL */
     bool uses_managed;
     unsigned alloc_seq;
 } CBackendData;
@@ -463,7 +463,7 @@ static void c_emit_classes(FILE* out, MirModule* module) {
 static bool c_begin_module(MirBackend* self, MirModule* module) {
     CBackendData* data = (CBackendData*)self->data;
     data->module = module;
-    data->has_entry = false;
+    data->entry = NULL;
     data->had_error = false;
     data->uses_managed = c_module_uses_managed(module);
     data->alloc_seq = 0;
@@ -530,7 +530,10 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
         if (func->in_c_header) continue;
         c_emit_signature(data->out, c_function_linkage(func), func);
         fprintf(data->out, ";\n");
-        if (strcmp(func->name, "__casprix_entry") == 0) data->has_entry = true;
+        /* A main of the program's own takes the module's statements with it. */
+        if (strcmp(func->name, "__casprix_entry") == 0 ||
+            (strcmp(func->name, "main") == 0 && !func->is_extern))
+            data->entry = func->name;
     }
     fprintf(data->out, "\n");
     c_emit_classes(data->out, module);
@@ -541,7 +544,7 @@ static void c_end_module(MirBackend* self) {
     CBackendData* data = (CBackendData*)self->data;
     if (!data->out) return;
 
-    if (data->has_entry) {
+    if (data->entry) {
         const char* entry = self->config.entry_symbol;
         if (entry && entry[0]) {
             const unsigned char* p = (const unsigned char*)entry;
@@ -557,11 +560,11 @@ static void c_end_module(MirBackend* self) {
             }
             fprintf(data->out, "void %s(void* context) {\n", entry);
             fprintf(data->out, "    (void)context;\n");
-            fprintf(data->out, "    __casprix_entry();\n");
+            fprintf(data->out, "    %s();\n", data->entry);
             if (data->uses_managed)
                 fprintf(data->out, "    casprix_native_collect_cycles();\n");
             fprintf(data->out, "}\n");
-        } else {
+        } else if (strcmp(data->entry, "main") != 0) {
             fprintf(data->out, "int main(int argc, char** argv) {\n");
             fprintf(data->out, "    (void)argc;\n");
             fprintf(data->out, "    (void)argv;\n");

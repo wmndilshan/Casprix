@@ -7,10 +7,17 @@
 #include <string.h>
 
 /* Written at once, after whatever C functions the program called have left in
- * stdio's buffer, so that the output keeps the order of the program. */
+ * stdio's buffer, so that the output keeps the order of the program. Output
+ * that is lost (a full disk, a closed pipe) is reported once: otherwise the
+ * program would look as if it had printed nothing and succeeded. */
 static void write_out(const char* text, size_t length) {
-    fflush(stdout);
-    (void)cpx_io_write_all_fd(1, text, length);
+    static bool reported = false;
+    int lost = fflush(stdout) != 0;
+    if (cpx_io_write_all_fd(1, text, length) != 0) lost = 1;
+    if (lost && !reported) {
+        reported = true;
+        fprintf(stderr, "casprix: output could not be written\n");
+    }
 }
 
 void nuwan_print_int(int64_t val) {
