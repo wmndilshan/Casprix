@@ -1000,6 +1000,22 @@ if(BUILD_COMPILER AND TARGET casprix)
         set_tests_properties(compiler_backend_selection PROPERTIES
             TIMEOUT 300 LABELS "compiler;driver;native")
 
+        # One program per language feature on every backend; keeps the table in
+        # docs/architecture/backend-capabilities.md true.
+        find_program(CASPRIX_NODE NAMES node nodejs)
+        if(CASPRIX_NODE)
+            add_test(NAME compiler_backend_capabilities
+                COMMAND ${CASPRIX_NODE} ${CMAKE_SOURCE_DIR}/tests/compat/capabilities.js
+                    --compiler $<TARGET_FILE:casprix>)
+            set_tests_properties(compiler_backend_capabilities PROPERTIES
+                TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend")
+            add_test(NAME compiler_program_compatibility
+                COMMAND ${CASPRIX_NODE} ${CMAKE_SOURCE_DIR}/tests/compat/audit.js
+                    --compiler $<TARGET_FILE:casprix>)
+            set_tests_properties(compiler_program_compatibility PROPERTIES
+                TIMEOUT 3600 LABELS "compiler;native;mir;cvm;backend;compat")
+        endif()
+
         add_test(NAME compiler_native_libraries
             COMMAND ${CMAKE_COMMAND}
                 -DCASPRIX_EXE=$<TARGET_FILE:casprix>

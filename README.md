@@ -138,7 +138,6 @@ casprix example.cpx -o example
 - Fixed-width numeric types, fixed arrays, ranges, slices, and `for-in`.
 - `Result<T, E>` and postfix `?`.
 - Non-capturing lambdas and bounded support for captured closures.
-- `async func` and `await` lowering to state machines.
 - Aliased imports and qualified imported function calls.
 - Ownership and escape analysis, plus MIR borrow checking under `--safe-mode`.
 - Native x86-64, C emission, CVM bytecode/interpreter, and experimental JIT
@@ -165,14 +164,15 @@ the resulting local static library is also ignored.
 
 ## Known limitations
 
-- The MIR native backend and JIT are experimental and do not support every
-  language construct. Default native codegen remains the legacy AST path.
+- The default backend is the legacy one, which lacks several features. `--native`
+  compiles more; see [Backend capabilities](docs/architecture/backend-capabilities.md).
+- `async` and `await` are checked but not compiled by any backend. `try` and
+  `throw` are not supported by the MIR backends.
 - Ownership/borrow checking is enforced in the frontend and under `--safe-mode`;
-  CVM runtime ARC/DROP integration remains incomplete (Phase 2).
-- Escaping captured closures and captured closures passed as plain function
-  values are rejected.
+  the runtime is for one thread.
+- Closures capture by value. The legacy backend rejects capturing closures that
+  leave their function.
 - `spawn`, `where` clauses, and `scope` blocks are not implemented.
-- Generics monomorphization is not yet connected to the production driver.
 - The HTTP server currently focuses on bounded HTTP/1 request handling; TLS,
   persistent connections, and a stable production server API are not provided.
 - Package registry and model-loading paths must not be treated as hardened

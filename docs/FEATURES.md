@@ -49,11 +49,16 @@ casprix --help
 
 Relevant backend / pipeline flags (see `--help` for the full set):
 
-- `--mir` — run MIR middle end before codegen
-- `--native` / `--aot` — MIR native backend (experimental)
-- `--vm` / `--jit` — MIR VM / JIT-oriented emission paths (experimental)
-- `--emit-c` — C emission via MIR
+- `--native` / `--aot` — executable via MIR and generated C
+- `--mir-native-direct` — executable via MIR and NASM, no floating point
+- `--legacy-backend` — executable from the syntax tree; the current default
+- `--execute` — run in the bytecode interpreter
+- `--emit-c`, `--vm` — write the generated C or the bytecode
+- `--mir` — run the MIR passes also with the legacy backend
 - `--safe-mode` — borrow checking (implies `--mir`)
+
+At most one backend can be chosen. What each one supports is in
+[Backend capabilities](architecture/backend-capabilities.md).
 
 Flags such as `-mavx2` or `-fno-vectorize` on the **compiler executable** are not the primary knobs; vectorization of **generated** code is driven by the optimizer and target options in your build.
 

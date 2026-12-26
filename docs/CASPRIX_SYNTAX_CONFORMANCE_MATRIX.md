@@ -26,7 +26,7 @@ This matrix defines parser/type-checker acceptance criteria for core syntax gove
 |---|---|---|---|
 | Block function | `func add(a: int, b: int) -> int { return a+b; }` | A | Canonical |
 | Short function | `func add(a: int, b: int) -> int => a+b;` | A | Desugared to a return block |
-| Async function | `async func f() -> i64 { ... }` | A | Parsed and lowered to a state machine |
+| Async function | `async func f() -> i64 { ... }` | D | Parsed and checked; compiling it is an error, because no backend implements it |
 | Missing return path | `func f() -> int { }` | D | Non-void must return |
 | Comptime async | `comptime async func f() -> int { ... }` | C | `comptime` not implemented |
 
@@ -99,7 +99,7 @@ This matrix defines parser/type-checker acceptance criteria for core syntax gove
 
 | Case | Sample | Class | Notes |
 |---|---|---|---|
-| Await call | `let v = await fetch();` | A | Valid inside an `async func` |
+| Await call | `let v = await fetch();` | D | Valid only inside an `async func`, which no backend compiles yet |
 | Await outside async | `func f() { let x = await g(); }` | D | Rejected: `await` outside an async function |
 | Spawn statement | `spawn worker();` | C | Parsed; rejected with a "not implemented yet" diagnostic |
 | Structured scope | `scope { ... }` | C | Not implemented |
