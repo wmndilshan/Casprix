@@ -420,7 +420,7 @@ static int run_suspect_overflow(void) {
     enum { CAPACITY = 4 };
     int offsets[1] = { 8 };
     void* keep[CAPACITY - 1];
-    CycleGCConfig config = { 1000, CAPACITY, true };
+    CycleGCConfig config = { 1000, CAPACITY, true, CYCLE_GC_POLICY_BACKOFF, false };
     CycleCollector* cc = cycle_gc_create_with_config(config);
     int baseline = casprix_native_live_objects();
     void* a = casprix_native_obj_alloc(16, 1, offsets, "Node");
@@ -454,12 +454,59 @@ static int run_suspect_overflow(void) {
     return 0;
 }
 
+/* Small rings die beside a long list that is alive and in use. Each collection
+ * looks at the whole list, so the work must be paid for by enough suspects,
+ * and the rings that wait meanwhile must not outgrow the list. */
+static int run_work_policy(void) {
+    enum { LIST = 2000, RINGS = 2000 };
+    int offsets[1] = { 8 };
+    static void* node[LIST];
+    CycleGCConfig config = { 1, CYCLE_GC_DEFAULT_MAX_SUSPECTS, true, CYCLE_GC_POLICY_WORK, false };
+    CycleCollector* cc = cycle_gc_create_with_config(config);
+    const int baseline = casprix_native_live_objects();
+    int peak = 0;
+    CycleGCStats stats;
+    if (!cc) return 1;
+    for (int i = 0; i < LIST; i++) {
+        node[i] = casprix_native_obj_alloc(16, 1, offsets, "Node");
+        if (i > 0) *(void**)((char*)node[i] + 8) = arc_retain(node[i - 1]);
+    }
+    for (int i = 0; i < RINGS; i++) {
+        void* a = casprix_native_obj_alloc(16, 1, offsets, "Node");
+        void* b = casprix_native_obj_alloc(16, 1, offsets, "Node");
+        *(void**)((char*)a + 8) = arc_retain(b);
+        *(void**)((char*)b + 8) = arc_retain(a);
+        if (arc_release_survived(b)) cycle_gc_add_suspect(cc, b);
+        if (arc_release_survived(a)) cycle_gc_add_suspect(cc, a);
+        (void)arc_retain(node[LIST - 1]);
+        if (arc_release_survived(node[LIST - 1])) cycle_gc_add_suspect(cc, node[LIST - 1]);
+        cycle_gc_collect_if_needed(cc);
+        if (casprix_native_live_objects() - baseline > peak)
+            peak = casprix_native_live_objects() - baseline;
+    }
+    cycle_gc_collect(cc);
+    stats = cycle_gc_get_stats(cc);
+    cycle_gc_destroy(cc);
+    if (casprix_native_live_objects() != baseline + LIST || stats.objects_collected != 2 * RINGS) {
+        fprintf(stderr, "work_policy: %d objects left\n", casprix_native_live_objects() - baseline);
+        return 1;
+    }
+    if (stats.nodes_visited + stats.edges_traversed > 64 * stats.suspects_buffered || peak > 2 * LIST) {
+        fprintf(stderr, "work_policy: %u looked at for %u suspects, %d objects at most\n",
+                (unsigned)(stats.nodes_visited + stats.edges_traversed),
+                (unsigned)stats.suspects_buffered, peak);
+        return 1;
+    }
+    for (int i = 0; i < LIST; i++) casprix_native_arc_release(node[i]);
+    return casprix_native_live_objects() == baseline ? 0 : 1;
+}
+
 /* A suspect may die by an ordinary release while it waits in the buffer. The
  * buffer must not touch its memory after that (checked by AddressSanitizer),
  * nor mistake a new object at the same address for it. */
 static int run_suspect_dies_buffered(void) {
     int offsets[1] = { 8 };
-    CycleGCConfig config = { 1000, 64, true };
+    CycleGCConfig config = { 1000, 64, true, CYCLE_GC_POLICY_BACKOFF, false };
     CycleCollector* cc = cycle_gc_create_with_config(config);
     int baseline = casprix_native_live_objects();
     void* reused[8];
@@ -489,7 +536,7 @@ static int run_suspect_dies_buffered(void) {
  * live owner must remain eligible: once the owner is gone, it is garbage. */
 static int run_rescued_suspect(void) {
     int offsets[1] = { 8 };
-    CycleGCConfig config = { 1000, 64, true };
+    CycleGCConfig config = { 1000, 64, true, CYCLE_GC_POLICY_BACKOFF, false };
     CycleCollector* cc = cycle_gc_create_with_config(config);
     int baseline = casprix_native_live_objects();
     void* owner = casprix_native_obj_alloc(16, 1, offsets, "Node");
@@ -561,6 +608,8 @@ int main(int argc, char** argv) {
     if (strcmp(scenario, "replay_unobserved") == 0) return run_replay(0);
     if (strcmp(scenario, "suspect_overflow") == 0 || strcmp(scenario, "all") == 0)
         rc |= run_suspect_overflow();
+    if (strcmp(scenario, "work_policy") == 0 || strcmp(scenario, "all") == 0)
+        rc |= run_work_policy();
     if (strcmp(scenario, "suspect_dies_buffered") == 0 || strcmp(scenario, "all") == 0)
         rc |= run_suspect_dies_buffered();
     if (strcmp(scenario, "rescued_suspect") == 0 || strcmp(scenario, "all") == 0)

@@ -23,11 +23,26 @@
 extern "C" {
 #endif
 
+// When a collection starts. Every policy also collects when asked to, and
+// compiled programs ask once more when they end.
+typedef enum {
+    // At collection_threshold suspects. Doubles after four collections in a row
+    // that found nothing, and starts again after one that did.
+    CYCLE_GC_POLICY_BACKOFF = 0,
+    // Always at collection_threshold suspects.
+    CYCLE_GC_POLICY_FIXED,
+    // As BACKOFF, but never before there are enough suspects to pay for what the
+    // last collection had to look at, unless the live bytes have grown by half.
+    CYCLE_GC_POLICY_WORK
+} CycleGCPolicy;
+
 // Cycle collector configuration
 typedef struct {
     int collection_threshold;   // Collect when this many suspects buffered
     int max_suspects;           // Max buffer size before forced collection
     bool enabled;               // Enable/disable cycle collection
+    CycleGCPolicy policy;
+    bool timed;                 // Measure the time spent collecting
 } CycleGCConfig;
 
 // Cycle collector statistics
@@ -39,6 +54,9 @@ typedef struct {
     size_t bytes_collected;     // Total bytes freed
     size_t nodes_visited;       // Graph nodes visited across phases
     size_t edges_traversed;     // Managed edges scanned across phases
+    size_t fruitless_runs;      // Collections that freed nothing
+    size_t peak_suspects;       // Largest number of suspects waiting at once
+    double seconds;             // Time spent collecting, if config.timed
 } CycleGCStats;
 
 // Cycle collector context
@@ -48,6 +66,7 @@ typedef struct CycleCollector {
     int suspect_capacity;       // Buffer capacity
     int effective_threshold;    // Adaptive threshold (backs off on fruitless runs)
     int fruitless_streak;       // Consecutive collections reclaiming 0 objects
+    size_t bytes_after_last;    // Live bytes when the last collection ended
     CycleGCConfig config;       // Configuration
     CycleGCStats stats;         // Statistics
     bool collecting;            // Guard against re-entrant collection
@@ -63,6 +82,14 @@ CycleCollector* cycle_gc_create_with_config(CycleGCConfig config);
 
 // Destroy cycle collector
 void cycle_gc_destroy(CycleCollector* cc);
+
+// The configuration of compiled programs and the CVM: one suspect is enough.
+// For experiments, CASPRIX_GC_POLICY names another policy: "backoff",
+// "fixed:N" (N suspects) or "work".
+CycleGCConfig cycle_gc_program_config(void);
+
+// One line on stderr with everything the collector and ARC counted.
+void cycle_gc_report(CycleCollector* cc, const char* tag);
 
 // --- Suspect management ---
 
@@ -100,6 +127,11 @@ void cycle_gc_print_stats(CycleCollector* cc);
 // Default configuration values
 #define CYCLE_GC_DEFAULT_THRESHOLD    100
 #define CYCLE_GC_DEFAULT_MAX_SUSPECTS 4096
+
+// CYCLE_GC_POLICY_WORK: objects and references looked at for each suspect, and
+// the largest number of suspects it waits for.
+#define CYCLE_GC_WORK_PER_SUSPECT     16
+#define CYCLE_GC_MAX_WORK_THRESHOLD   65536
 
 #ifdef __cplusplus
 }

@@ -19,7 +19,8 @@ static void native_abort(const char* message) {
     abort();
 }
 
-/* Opt-in leak report for compiled programs (CASPRIX_NATIVE_ARC_STATS=1). */
+/* Opt-in leak report for compiled programs (CASPRIX_NATIVE_ARC_STATS=1). With
+ * the value 2 a second line has the work of the collector. */
 static void native_report_arc_stats(void) {
     ArcStats stats;
     (void)casprix_native_collect_cycles();
@@ -29,22 +30,19 @@ static void native_report_arc_stats(void) {
             (unsigned long long)stats.current_objects,
             (unsigned long long)stats.current_bytes,
             (unsigned long long)stats.total_allocations);
+    if (g_native_mm && g_native_mm->cycle_collector->config.timed)
+        cycle_gc_report(g_native_mm->cycle_collector, "NATIVE_GC_STATS");
 }
 
 static MemoryManager* native_mm(void) {
     const char* report;
     CycleGCConfig config;
     if (g_native_mm) return g_native_mm;
-    /* Threshold 1 collects as soon as a surviving managed object is
-     * released. Small programs then reclaim cycles without a separate
-     * collection call. The collector itself is the existing Bacon-Rajan
-     * implementation. */
-    config.collection_threshold = 1;
-    config.max_suspects = CYCLE_GC_DEFAULT_MAX_SUSPECTS;
-    config.enabled = true;
+    report = getenv("CASPRIX_NATIVE_ARC_STATS");
+    config = cycle_gc_program_config();
+    config.timed = report && strcmp(report, "2") == 0;
     g_native_mm = mem_init_with_config(config);
     if (!g_native_mm) native_abort("memory manager initialization failed");
-    report = getenv("CASPRIX_NATIVE_ARC_STATS");
     if (report && report[0] && report[0] != '0') (void)atexit(native_report_arc_stats);
     return g_native_mm;
 }

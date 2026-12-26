@@ -1938,18 +1938,17 @@ static CvmReg cvm_dispatch_call(CvmState* vm, CvmFrame* caller_frame,
  * Public API implementation
  * ───────────────────────────────────────────────────────────── */
 
-/* Process-lifetime collector for CVM managed objects. Threshold 1 matches
- * the native class runtime so a surviving scanned object is collected
- * without waiting for a large suspect buffer. The collector itself is the
- * existing Bacon-Rajan implementation behind mem_arc_release. */
+/* Process-lifetime collector for CVM managed objects, configured like the one of
+ * compiled programs. */
 static MemoryManager* g_cvm_mm = NULL;
 
 static MemoryManager* cvm_mm(void) {
     CycleGCConfig config;
+    const char* stats;
     if (g_cvm_mm) return g_cvm_mm;
-    config.collection_threshold = 1;
-    config.max_suspects = CYCLE_GC_DEFAULT_MAX_SUSPECTS;
-    config.enabled = true;
+    config = cycle_gc_program_config();
+    stats = getenv("CASPRIX_CVM_ARC_STATS");
+    config.timed = stats && strcmp(stats, "2") == 0;
     g_cvm_mm = mem_init_with_config(config);
     return g_cvm_mm;
 }
@@ -1984,6 +1983,8 @@ static void cvm_report_arc_stats(int unreclaimed) {
             (unsigned long long)gc.collections_run,
             (unsigned long long)gc.suspects_buffered,
             (unsigned long long)gc.objects_collected, unreclaimed);
+    if (mm && mm->cycle_collector && mm->cycle_collector->config.timed)
+        cycle_gc_report(mm->cycle_collector, "CVM_GC_STATS");
 }
 
 CvmState* cvm_state_create(MirModule* module, CvmJitBridge* jit) {

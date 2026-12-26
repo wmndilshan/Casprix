@@ -4,11 +4,21 @@
 // reclaim on small cycles while eliminating quadratic scans during large
 // cyclic graph construction).
 
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L /* clock_gettime */
+#endif
+
 #include "cycle_gc.h"
 #include "arc.h"
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 typedef struct {
     void** items;
@@ -221,10 +231,34 @@ CycleCollector* cycle_gc_create_with_config(CycleGCConfig config) {
     cc->config = config;
     cc->effective_threshold = config.collection_threshold > 0 ? config.collection_threshold : 1;
     cc->fruitless_streak = 0;
+    cc->bytes_after_last = 0;
     memset(&cc->stats, 0, sizeof(CycleGCStats));
     cc->collecting = false;
 
     return cc;
+}
+
+CycleGCConfig cycle_gc_program_config(void) {
+    CycleGCConfig config = {
+        .collection_threshold = 1,
+        .max_suspects = CYCLE_GC_DEFAULT_MAX_SUSPECTS,
+        .enabled = true,
+        .policy = CYCLE_GC_POLICY_BACKOFF
+    };
+    const char* policy = getenv("CASPRIX_GC_POLICY");
+    if (!policy || !policy[0] || strcmp(policy, "backoff") == 0) return config;
+    if (strcmp(policy, "work") == 0) {
+        config.policy = CYCLE_GC_POLICY_WORK;
+    } else if (strncmp(policy, "fixed:", 6) == 0) {
+        char* end;
+        long n = strtol(policy + 6, &end, 10);
+        if (*end == '\0' && n >= 1 && n <= INT_MAX / 4) {
+            config.policy = CYCLE_GC_POLICY_FIXED;
+            config.collection_threshold = (int)n;
+            if (n > config.max_suspects) config.max_suspects = (int)n;
+        }
+    }
+    return config;
 }
 
 /* Drop entry i. The buffer owns a weak reference to every suspect, because an
@@ -272,10 +306,13 @@ void cycle_gc_add_suspect(CycleCollector* cc, void* obj) {
     (void)arc_weak_create(obj); /* released by forget_suspect */
     cc->suspects[cc->suspect_count++] = obj;
     cc->stats.suspects_buffered++;
+    if ((size_t)cc->suspect_count > cc->stats.peak_suspects)
+        cc->stats.peak_suspects = (size_t)cc->suspect_count;
 
     /* Collect only once obj is in the buffer. The collection may free obj, and
      * then the buffer must not keep a pointer to it. */
-    if (cc->config.max_suspects > 0 && cc->suspect_count > cc->config.max_suspects)
+    if (cc->config.max_suspects > 0 && cc->suspect_count > cc->config.max_suspects &&
+        cc->suspect_count >= cc->effective_threshold)
         cycle_gc_collect(cc);
 }
 
@@ -283,7 +320,13 @@ void cycle_gc_add_suspect(CycleCollector* cc, void* obj) {
 
 int cycle_gc_collect_if_needed(CycleCollector* cc) {
     if (!cc || !cc->config.enabled) return 0;
-    if (cc->suspect_count < cc->effective_threshold) return 0;
+    if (cc->suspect_count < cc->effective_threshold) {
+        /* One suspect can hold any amount of garbage, so the number of suspects
+         * alone does not bound the memory. */
+        if (cc->config.policy != CYCLE_GC_POLICY_WORK || cc->suspect_count == 0 ||
+            arc_live_bytes() < cc->bytes_after_last + cc->bytes_after_last / 2)
+            return 0;
+    }
     return cycle_gc_collect(cc);
 }
 
@@ -408,11 +451,36 @@ static int collect_pass(CycleCollector* cc) {
     return total_collected;
 }
 
+static double seconds_now(void) {
+#ifdef _WIN32
+    LARGE_INTEGER now, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart / (double)frequency.QuadPart;
+#else
+    struct timespec now;
+    return clock_gettime(CLOCK_MONOTONIC, &now) == 0
+        ? (double)now.tv_sec + (double)now.tv_nsec * 1e-9 : 0.0;
+#endif
+}
+
+/* Suspects that pay for one look at a graph of this size. A graph of a few
+ * objects is looked at after every suspect. */
+static int threshold_for_work(size_t visited) {
+    const size_t suspects = visited / CYCLE_GC_WORK_PER_SUSPECT;
+    if (suspects < 1) return 1;
+    return suspects > CYCLE_GC_MAX_WORK_THRESHOLD ? CYCLE_GC_MAX_WORK_THRESHOLD : (int)suspects;
+}
+
 int cycle_gc_collect(CycleCollector* cc) {
     int total_collected = 0;
+    size_t work_before;
+    double started = 0.0;
     if (!cc || cc->collecting) return 0;
+    if (cc->config.timed) started = seconds_now();
     cc->collecting = true;
     cc->stats.collections_run++;
+    work_before = cc->stats.nodes_visited + cc->stats.edges_traversed;
     g_active_stats = &cc->stats;
 
     /* New suspects only appear when a pass destroys something, so this ends. */
@@ -420,7 +488,10 @@ int cycle_gc_collect(CycleCollector* cc) {
         total_collected += collect_pass(cc);
     } while (cc->suspect_count > 0);
 
-    if (total_collected > 0) {
+    if (total_collected == 0) cc->stats.fruitless_runs++;
+    if (cc->config.policy == CYCLE_GC_POLICY_FIXED) {
+        /* The threshold stays as configured. */
+    } else if (total_collected > 0) {
         cc->fruitless_streak = 0;
         cc->effective_threshold = cc->config.collection_threshold > 0
             ? cc->config.collection_threshold : 1;
@@ -431,9 +502,16 @@ int cycle_gc_collect(CycleCollector* cc) {
             cc->effective_threshold = next > cc->suspect_capacity ? cc->suspect_capacity : next;
         }
     }
+    if (cc->config.policy == CYCLE_GC_POLICY_WORK) {
+        const int earned = threshold_for_work(
+            cc->stats.nodes_visited + cc->stats.edges_traversed - work_before);
+        if (cc->effective_threshold < earned) cc->effective_threshold = earned;
+    }
 
+    cc->bytes_after_last = arc_live_bytes();
     g_active_stats = NULL;
     cc->collecting = false;
+    if (cc->config.timed) cc->stats.seconds += seconds_now() - started;
     return total_collected;
 }
 
@@ -457,6 +535,22 @@ CycleGCStats cycle_gc_get_stats(CycleCollector* cc) {
     CycleGCStats empty = {0};
     if (!cc) return empty;
     return cc->stats;
+}
+
+void cycle_gc_report(CycleCollector* cc, const char* tag) {
+    const CycleGCStats gc = cycle_gc_get_stats(cc);
+    const ArcStats arc = arc_get_stats();
+    fprintf(stderr,
+            "%s allocations=%llu retains=%llu releases=%llu suspects=%llu "
+            "peak_suspects=%llu collections=%llu fruitless=%llu reclaimed=%llu "
+            "nodes=%llu edges=%llu peak_objects=%llu peak_bytes=%llu gc_ms=%.3f\n",
+            tag, (unsigned long long)arc.total_allocations,
+            (unsigned long long)arc.total_retains, (unsigned long long)arc.total_releases,
+            (unsigned long long)gc.suspects_buffered, (unsigned long long)gc.peak_suspects,
+            (unsigned long long)gc.collections_run, (unsigned long long)gc.fruitless_runs,
+            (unsigned long long)gc.objects_collected, (unsigned long long)gc.nodes_visited,
+            (unsigned long long)gc.edges_traversed, (unsigned long long)arc.peak_objects,
+            (unsigned long long)arc.peak_bytes, gc.seconds * 1000.0);
 }
 
 void cycle_gc_print_stats(CycleCollector* cc) {

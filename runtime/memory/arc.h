@@ -212,10 +212,15 @@ typedef struct {
     size_t weak_refs_created;    // Total weak refs created
     size_t weak_upgrades;        // Successful weak upgrades
     size_t weak_upgrade_fails;   // Failed weak upgrades (object dead)
+    size_t peak_objects;         // Most objects alive at once
+    size_t peak_bytes;           // Most bytes alive at once
 } ArcStats;
 
 // Get current ARC statistics
 ArcStats arc_get_stats(void);
+
+// Bytes in live objects now
+size_t arc_live_bytes(void);
 
 // Reset statistics counters
 void arc_reset_stats(void);

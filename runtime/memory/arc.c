@@ -374,6 +374,10 @@ void* arc_alloc_full_aligned(size_t size, size_t alignment,
     g_arc_stats.total_allocations++;
     g_arc_stats.current_objects++;
     g_arc_stats.current_bytes += size;
+    if (g_arc_stats.current_objects > g_arc_stats.peak_objects)
+        g_arc_stats.peak_objects = g_arc_stats.current_objects;
+    if (g_arc_stats.current_bytes > g_arc_stats.peak_bytes)
+        g_arc_stats.peak_bytes = g_arc_stats.current_bytes;
 
     return user_data;
 }
@@ -605,6 +609,10 @@ bool arc_cycle_collect(void* obj) {
 
 ArcStats arc_get_stats(void) {
     return g_arc_stats;
+}
+
+size_t arc_live_bytes(void) {
+    return g_arc_stats.current_bytes;
 }
 
 void arc_reset_stats(void) {
