@@ -59,14 +59,15 @@ code, and the liveness analysis of the direct backend. Tests:
 ## Open Observation
 
 Once, in a sanitizer build on Linux, the audit saw a `--native` program
-(`test_ranges_and_slices.cpx`) end with exit code 0 and no output. About 4000
+(`test_ranges_and_slices.cpx`) end with exit code 0 and no output. About 2500
 repetitions and five more complete audits did not show it again, and the cause
 is unknown. `runtime/print.c` ignores a failed write, which is where to look
 first. The audit prints the error output if it happens again.
 
 ## Before the Default Changes
 
-`--native` compiles everything the legacy backend compiles correctly. What a
+`--native` compiles everything the legacy backend compiles correctly, except
+`try` and `throw` on Linux. What a
 change of default means for users:
 
 1. Compiling takes about 1.1 s for a small program instead of 0.3 s. GCC is
