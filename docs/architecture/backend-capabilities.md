@@ -52,11 +52,10 @@ interpreter. **Bold**: a defect of the legacy backend that gives no useful error
 | Closures that outlive their function | yes | yes | yes | yes | yes | refused |
 | Capture of a variable changed later | refused | refused | refused | refused | refused | **wrong result** |
 | C functions | yes | yes | yes | refused | refused | yes |
-| try and throw | refused | refused | refused | refused | refused | **crashes** |
+| try and throw | yes | yes | yes | yes | yes | refused |
 | async and await | refused | refused | refused | refused | refused | refused |
 
-The table is from Windows. On Linux one cell differs: `try` and `throw` work
-with the legacy backend.
+The table is the same on Windows and Linux.
 
 To make the table again, from the repository root:
 
@@ -85,11 +84,11 @@ functions with thousands of statements, deep nesting and many parameters.
 | `--execute`, both forms | VERIFIED_WITH_LIMITATIONS | Cannot call C functions |
 | direct, both forms | VERIFIED_WITH_LIMITATIONS | No floating point; frames up to 4080 bytes |
 | `--emit-c` | VERIFIED through `--native` | The same generated code |
-| legacy | FAILING for structs, fixed arrays, bounds checks and exceptions on Windows | Kept working for what it does, not extended; leaks some temporaries |
+| legacy | FAILING for structs, fixed arrays and bounds checks | Kept working for what it does, not extended; leaks some temporaries |
 | GUI programs | IMPLEMENTED_UNVERIFIED | Windows only. They compile and link; no test opens a window. Elsewhere the driver reports that there is no GUI runtime |
 | `--jit` | EXPLICITLY_UNSUPPORTED | Reports that it cannot lower the program |
 | `async`, `await` | EXPLICITLY_UNSUPPORTED | Checked by the front end; no backend implements them |
-| `try`, `throw` | EXPLICITLY_UNSUPPORTED on MIR | With the legacy backend they work on Linux and crash on Windows |
+| `try`, `throw` | VERIFIED on MIR, EXPLICITLY_UNSUPPORTED on legacy | [Exceptions](exceptions.md). The legacy code for them overwrote its own stack frame and was removed |
 
 ## Whole Programs
 

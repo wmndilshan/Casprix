@@ -117,20 +117,39 @@ static void rename_function_uses(MirModule* module, const char* from, const char
             }
 }
 
+/* Goes to `unhandled_bb` if `callee`, which was just called, threw. */
+static void check_unhandled(MirLowerCtx* ctx, const MirFunction* callee,
+                            MirBlock* unhandled_bb) {
+    MirBlock* next_bb;
+    if (!mir_lower_function_throws(ctx, callee)) return;
+    next_bb = mir_function_add_block(ctx->builder.func, "start.next");
+    mir_build_condbr(&ctx->builder, mir_lower_exception_pending(ctx), unhandled_bb, next_bb);
+    mir_builder_set_block(&ctx->builder, next_bb);
+}
+
 /* A program may have both top-level statements and main. The user's function
- * then becomes __casprix_user_main, and main runs the statements first. */
-void mir_lower_wrap_user_main(MirLowerCtx* ctx, MirFunction* user_main) {
+ * then becomes __casprix_user_main, and main runs the statements first. An
+ * exception that reaches either end is reported there, and the exit code is 1. */
+void mir_lower_finish_program(MirLowerCtx* ctx, MirFunction* toplevel, MirFunction* user_main) {
     MirModule* module = ctx->module;
-    const int count = user_main->param_count;
-    MirType* ret = user_main->return_type;
+    bool throws = mir_lower_function_throws(ctx, toplevel) ||
+                  mir_lower_function_throws(ctx, user_main);
+    const int count = user_main ? user_main->param_count : 0;
+    MirType* ret = user_main ? user_main->return_type : mir_type_void(module);
     MirParam* params = NULL;
     MirValueId* args = NULL;
     MirFunction* wrapper;
-    MirValueId result;
+    MirBlock* unhandled_bb = NULL;
+    MirValueId result = MIR_VALUE_NONE;
 
-    user_main->name = mir_arena_strdup(module->arena, "__casprix_user_main");
-    /* The program calls its own main, not the wrapper. */
-    rename_function_uses(module, "main", user_main->name);
+    if (!throws && (!toplevel || !user_main)) return;
+    if (toplevel) toplevel->name = mir_arena_strdup(module->arena, "__casprix_toplevel");
+    if (user_main) {
+        user_main->name = mir_arena_strdup(module->arena, "__casprix_user_main");
+        /* The program calls its own main, not the wrapper. */
+        rename_function_uses(module, "main", user_main->name);
+    }
+    if (throws && ret->kind == MIR_TYPE_VOID) ret = mir_type_i32(module);
     if (count > 0) {
         params = mir_arena_alloc(module->arena, (size_t)count * sizeof(*params));
         args = mir_arena_alloc(module->arena, (size_t)count * sizeof(*args));
@@ -140,11 +159,27 @@ void mir_lower_wrap_user_main(MirLowerCtx* ctx, MirFunction* user_main) {
     for (int i = 0; i < count; i++) args[i] = wrapper->params[i].value_id;
     mir_builder_init(&ctx->builder, module, wrapper);
     mir_builder_set_block(&ctx->builder, mir_function_add_block(wrapper, "entry"));
-    mir_build_call(&ctx->builder, "__casprix_toplevel", NULL, 0, mir_type_void(module));
-    result = mir_build_call(&ctx->builder, user_main->name, args, count, ret);
+    if (throws) unhandled_bb = mir_function_add_block(wrapper, "start.unhandled");
+    if (toplevel) {
+        mir_build_call(&ctx->builder, toplevel->name, NULL, 0, mir_type_void(module));
+        check_unhandled(ctx, toplevel, unhandled_bb);
+    }
+    if (user_main) {
+        result = mir_build_call(&ctx->builder, user_main->name, args, count,
+                                user_main->return_type);
+        check_unhandled(ctx, user_main, unhandled_bb);
+        mir_lower_release_globals(ctx); /* without a main, the statements end with this */
+    }
+    if (ret->kind == MIR_TYPE_VOID) mir_build_ret_void(&ctx->builder);
+    else if (result != MIR_VALUE_NONE && user_main->return_type->kind != MIR_TYPE_VOID)
+        mir_build_ret(&ctx->builder, result);
+    else mir_build_ret(&ctx->builder, mir_build_const_int(&ctx->builder, 0, ret));
+
+    if (!throws) return;
+    mir_builder_set_block(&ctx->builder, unhandled_bb);
+    mir_lower_report_unhandled(ctx);
     mir_lower_release_globals(ctx);
-    if (ret && ret->kind != MIR_TYPE_VOID) mir_build_ret(&ctx->builder, result);
-    else mir_build_ret_void(&ctx->builder);
+    mir_build_ret(&ctx->builder, mir_build_const_int(&ctx->builder, 1, ret));
 }
 
 void mir_lower_register_global_declaration(MirLowerCtx* ctx, Stmt* stmt) {

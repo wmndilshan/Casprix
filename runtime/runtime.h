@@ -35,6 +35,8 @@ void nuwan_print_uint(uint64_t val);
 void nuwan_print_float(double val);
 void nuwan_print_bool(bool val);
 void nuwan_print_str(const char* val);
+/* Reports an exception that no catch clause took, on the error stream. */
+void casprix_native_unhandled_exception(const char* class_name);
 
 /* High-throughput runtime logger (lock-free producers + async drain thread). */
 int  nuwan_log_init(uint32_t capacity_pow2, int out_fd);

@@ -93,7 +93,9 @@ This matrix defines parser/type-checker acceptance criteria for core syntax gove
 |---|---|---|---|
 | Result return | `func read() -> Result<int, Error> { ... }` | A | Error path uses the exception channel; success lowers as `int` |
 | Try propagation | `let x = parse()?;` | A | Zero-cost propagation over the exception-backed Result ABI |
-| Throw keyword | `throw err;` | A | Canonical |
+| Throw keyword | `throw err;` | A | Canonical; `err` is an object of a class |
+| Catch | `catch (e: IoError) { ... }` | A | Subclasses included; `catch ()` takes everything |
+| Finally | `finally { ... }` | A | Runs on every way out; see `docs/architecture/exceptions.md` |
 
 ## 10. Async/Await
 

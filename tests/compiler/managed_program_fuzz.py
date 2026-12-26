@@ -7,7 +7,9 @@ belong to three classes that override each other's methods, module variables
 keep some of them alive between functions, and temporaries are used in place of
 variables. Static class fields, generic functions and classes, expression
 functions, recursion, and matches and branches that return on every path work on
-the same objects. Programs for the native backends also call C functions, which
+the same objects. Most programs also throw: through several calls, out of
+constructors, closures and loops, past finally blocks, and sometimes out of
+main. Programs for the native backends also call C functions, which
 the interpreter cannot. A model in this file runs the same statements and
 predicts the result. Every backend must agree with the model and release everything it
 allocated.
@@ -201,6 +203,55 @@ mut tick: int = 3
 mut shelf: Array<Node> = [root, make_leaf(8, root), make_deep(9, root)]
 """
 
+THROWING = """class Oops {
+    mut node: Node
+    mut code: int
+    func Oops(node: Node, code: int) {
+        this.node = node
+        this.code = code
+    }
+}
+class Worse extends Oops {
+    mut note: string
+    func Worse(node: Node, code: int) {
+        this.node = node
+        this.code = code + 1
+        this.note = node.name + "!"
+    }
+}
+class Picky {
+    mut a: Node
+    mut b: Node
+    func Picky(a: Node, k: int) {
+        this.a = a
+        if k > 5 {
+            throw new Oops(a, k)
+        }
+        this.b = make(k)
+    }
+}
+func risky(n: Node, k: int) -> Node {
+    let held: Node = make(k)
+    held.next = n
+    if n.v % 3 == 0 {
+        throw new Oops(n, k)
+    }
+    if n.v % 3 == 1 {
+        let worse: Oops = new Worse(held, k)
+        throw worse
+    }
+    return held
+}
+func relay(n: Node, k: int) -> int {
+    let label: string = n.name + "r"
+    let both: Array<Node> = pair(make(k), risky(n, k))
+    if label == n.name {
+        return 0
+    }
+    return total(both)
+}
+"""
+
 # Only for backends that can call C.
 FFI = """extern func abs(x: int) -> int
 extern func strlen(s: string) -> int
@@ -252,6 +303,11 @@ class Deep(Leaf):
         return lambda x: (inner(x) + self.w) % 997
 
 
+def risky(v: int, k: int) -> tuple[str, int, int]:
+    """What risky() does for a node with this value: class, node.v and code."""
+    return (("Oops", v, k), ("Worse", k, k + 1), ("", k, 0))[v % 3]
+
+
 def weigh(n: Node, other: Node, k: int) -> int:
     if n.v > 40:
         return k + other.v
@@ -283,6 +339,8 @@ class Program:
         self.rng = rng
         self.ffi = ffi
         self.most = most
+        self.throws = rng.random() < 0.7
+        self.unhandled = self.throws and rng.random() < 0.15
         self.seen = 2
         self.last = Node(5)
         self.lines: list[str] = []
@@ -352,6 +410,9 @@ class Program:
         k = rng.randint(1, 9)
         self.fresh += 1
         new = f"x{self.fresh}"
+        if self.throws and rng.random() < 0.3:
+            self.throwing(d, nodes, (a, na), (b, nb), local, k)
+            return
         kind = rng.randrange(48 if self.ffi else 46)
         if kind == 0:
             self.emit(d, f"{a}.next = {b}")
@@ -616,6 +677,134 @@ class Program:
             self.add(d, f"strlen({a}.name)", len(na.name))
             self.add(d, f"strlen({a}.name + \"{'y' * k}\")", len(na.name) + k)
 
+    def throwing(self, d: int, nodes: dict[str, Node], first: tuple[str, Node],
+                 second: tuple[str, Node], local: str, k: int) -> None:
+        rng = self.rng
+        a, na = first
+        b, nb = second
+        n = self.fresh
+        kind = rng.randrange(6)
+        if kind == 0:
+            # Two calls deep; the clause depends on the exact class.
+            cls, v, code = risky(na.v, k)
+            self.emit(d, "try {")
+            self.emit(d + 1, f"t = (t + relay({a}, {k})) % 100003")
+            self.emit(d, f"}} catch (e{n}: Worse) {{")
+            self.emit(d + 1, f"t = (t + e{n}.code * 7 + e{n}.node.v) % 100003")
+            self.emit(d, f"}} catch (e{n}: Oops) {{")
+            self.emit(d + 1, f"{b}.next = e{n}.node")
+            self.emit(d + 1, f"t = (t + e{n}.code * 5 + e{n}.node.v) % 100003")
+            self.emit(d, "}")
+            value = {"": 2 * k, "Worse": code * 7 + v, "Oops": code * 5 + v}[cls]
+            if cls == "Oops":
+                nb.next = na
+            self.t = (self.t + value) % 100003
+        elif kind == 1:
+            # Statements before the throw and in finally always run.
+            self.emit(d, "try {")
+            self.emit(d + 1, f"let x{n}: Node = make({k})")
+            self.statement(d + 1, nodes)
+            self.emit(d + 1, f"t = (t + x{n}.v) % 100003")
+            self.t = (self.t + k) % 100003
+            # The paths may lead somewhere else now: compare fixed objects.
+            p, q = rng.choice(sorted(nodes)), rng.choice(sorted(nodes))
+            taken = nodes[p].v > nodes[q].v
+            self.emit(d + 1, f"if ({p}.v > {q}.v) {{")
+            self.emit(d + 2, f"throw new Worse({p}, {k})")
+            self.emit(d + 1, "}")
+            self.add_if(d + 1, not taken, k)
+            self.emit(d, f"}} catch (e{n}: Oops) {{")
+            self.emit(d + 1, f"t = (t + e{n}.code) % 100003")
+            if taken:
+                self.t = (self.t + k + 1) % 100003
+            self.emit(d, "} finally {")
+            self.statement(d + 1, nodes)
+            self.emit(d, "}")
+        elif kind == 2:
+            # Every way to leave the body of a loop.
+            count = rng.randint(2, 5)
+            stop, skip, bad = (rng.randrange(6) for _ in range(3))
+            i = f"turn{n}"
+            self.emit(d, f"for {i} in 0..{count} {{")
+            self.emit(d + 1, "try {")
+            self.emit(d + 2, f"let x{n}: Node = make({i} + {k})")
+            self.emit(d + 2, f"x{n}.next = {local}")
+            for value, action in ((stop, "break"), (skip, "continue"),
+                                  (bad, f"throw new Oops(x{n}, {i})")):
+                self.emit(d + 2, f"if ({i} == {value}) {{")
+                self.emit(d + 3, action)
+                self.emit(d + 2, "}")
+            self.emit(d + 2, f"t = (t + x{n}.v) % 100003")
+            self.emit(d + 1, "} catch () {")
+            self.emit(d + 2, "t = (t * 2 + 1) % 100003")
+            self.emit(d + 1, "} finally {")
+            self.emit(d + 2, f"t = (t * 3 + {i}) % 100003")
+            self.emit(d + 1, "}")
+            self.emit(d, "}")
+            for step in range(count):
+                if step not in (stop, skip):
+                    self.t = (self.t * 2 + 1 if step == bad else self.t + step + k) % 100003
+                self.t = (self.t * 3 + step) % 100003
+                if step == stop:
+                    break
+        elif kind == 3 and d == 1:
+            # The result is computed before finally runs.
+            taken = na.v > nb.v
+            self.emit(d, "try {")
+            self.emit(d + 1, "try {")
+            self.emit(d + 2, f"if ({a}.v > {b}.v) {{")
+            self.emit(d + 3, f"let x{n}: Node = make({k})")
+            self.emit(d + 3, f"return t + x{n}.v")
+            self.emit(d + 2, "}")
+            self.emit(d + 1, "} finally {")
+            self.emit(d + 2, "tick = (tick * 3 + 1) % 101")
+            self.emit(d + 1, "}")
+            self.emit(d, "} finally {")
+            self.emit(d + 1, f"t = (t + tick + {k}) % 100003")
+            self.emit(d, "}")
+            self.tick = (self.tick * 3 + 1) % 101
+            if taken:
+                self.t += k
+                raise Return()
+            self.t = (self.t + self.tick + k) % 100003
+        elif kind == 4:
+            # A constructor, with an argument that may throw first.
+            cls, v, code = risky(na.v, k)
+            self.emit(d, "try {")
+            self.emit(d + 1, f"let x{n}: Picky = new Picky(risky({a}, {k}), {k})")
+            self.emit(d + 1, f"t = (t + x{n}.a.v + x{n}.b.v) % 100003")
+            self.emit(d, f"}} catch (e{n}: Oops) {{")
+            self.emit(d + 1, f"t = (t + e{n}.code * 3 + e{n}.node.v) % 100003")
+            self.emit(d, "}")
+            if not cls and k > 5:
+                cls, v, code = "Oops", k, k
+            self.t = (self.t + (code * 3 + v if cls else 2 * k)) % 100003
+        else:
+            # A closure throws, the first handler throws again, finally between.
+            self.emit(d, f"let x{n} = |x: int| -> int {{")
+            self.emit(d + 1, "if x > 4 {")
+            self.emit(d + 2, f"throw new Worse({local}, x)")
+            self.emit(d + 1, "}")
+            self.emit(d + 1, f"return {local}.v + x")
+            self.emit(d, "}")
+            self.emit(d, "try {")
+            self.emit(d + 1, "try {")
+            self.emit(d + 2, f"t = (t + call(x{n}, {k})) % 100003")
+            self.emit(d + 1, f"}} catch (e{n}: Oops) {{")
+            self.emit(d + 2, f"e{n}.code = e{n}.code + 1")
+            self.emit(d + 2, f"throw e{n}")
+            self.emit(d + 1, "} finally {")
+            self.emit(d + 2, f"{a}.v = ({b}.v + {k}) % 53")
+            self.emit(d + 1, "}")
+            self.emit(d, f"}} catch (e{n}: Worse) {{")
+            self.emit(d + 1, f"t = (t + e{n}.code + e{n}.node.v) % 100003")
+            self.emit(d, "}")
+            if k <= 4:
+                self.t = (self.t + nodes[local].v + k) % 100003
+            na.v = (nb.v + k) % 53
+            if k > 4:
+                self.t = (self.t + k + 2 + nodes[local].v) % 100003
+
     def add_if(self, d: int, taken: bool, k: int) -> None:
         self.emit(d, f"t = (t + {k}) % 100003")
         if taken:
@@ -629,8 +818,14 @@ class Program:
         calls = " + ".join(f"{name}()" for name, _ in self.functions)
         # The exit status only carries a byte, and values below 128 are safe
         # on every platform.
-        main = f"func main() -> int {{\n    let sum: int = {calls}\n    return sum % 101\n}}\n"
-        return (FFI if self.ffi else "") + PRELUDE + "\n".join(self.lines) + "\n" + main, sum(v for _, v in self.functions) % 101
+        expect = sum(v for _, v in self.functions) % 101
+        end = "return sum % 101"
+        if self.unhandled:
+            end = "throw new Worse(make(sum), sum)"
+            expect = 1
+        main = f"func main() -> int {{\n    let sum: int = {calls}\n    {end}\n}}\n"
+        prelude = PRELUDE + (THROWING if self.throws else "")
+        return (FFI if self.ffi else "") + prelude + "\n".join(self.lines) + "\n" + main, expect
 
 
 # Mistakes for --invalid: declarations for the end of the file, statements for

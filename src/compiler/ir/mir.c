@@ -499,6 +499,12 @@ MirClass* mir_module_class(MirModule* module, const char* name, bool* is_new) {
     return added;
 }
 
+bool mir_module_has_class(const MirModule* module, const char* name) {
+    for (int i = 0; i < module->class_count; i++)
+        if (strcmp(module->classes[i]->name, name) == 0) return true;
+    return false;
+}
+
 int mir_module_add_string(MirModule* module, const char* str) {
     /* Deduplicate */
     for (int i = 0; i < module->string_count; i++) {
@@ -568,6 +574,31 @@ void mir_function_discard_block(MirFunction* func, MirBlock* block) {
     if (*link) *link = block->next_block;
     for (MirBlock* b = func->block_list; b; b = b->next_block) b->id = id++;
     func->block_count = (int)id;
+}
+
+void mir_block_remove_pred(MirBlock* live, MirBlock* dead) {
+    /* Remove dead from live->predecessors. */
+    for (int i = 0; i < live->pred_count; i++) {
+        if (live->predecessors[i] == dead) {
+            live->predecessors[i] = live->predecessors[live->pred_count - 1];
+            live->pred_count--;
+            break;
+        }
+    }
+    /* Patch phi nodes: drop the edge that came from dead. */
+    for (MirInst* phi = live->first;
+         phi && phi->opcode == MIR_PHI;
+         phi = phi->next) {
+        for (int i = 0; i < phi->as.phi.n_edges; i++) {
+            if (phi->as.phi.edges[i].block == dead) {
+                /* Compact by shifting tail left. */
+                phi->as.phi.edges[i] =
+                    phi->as.phi.edges[phi->as.phi.n_edges - 1];
+                phi->as.phi.n_edges--;
+                break;
+            }
+        }
+    }
 }
 
 MirValueId mir_function_new_value(MirFunction* func, MirType* type) {

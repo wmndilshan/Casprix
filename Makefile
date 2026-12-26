@@ -138,6 +138,7 @@ SEMA_SOURCES = \
     $(SRC_DIR)/compiler/sema/sema_calls.c \
     $(SRC_DIR)/compiler/sema/sema_decls.c \
     $(SRC_DIR)/compiler/sema/sema_exprs.c \
+    $(SRC_DIR)/compiler/sema/sema_exceptions.c \
     $(SRC_DIR)/compiler/sema/sema_flow.c \
     $(SRC_DIR)/compiler/sema/sema_lambda.c \
     $(SRC_DIR)/compiler/sema/sema_members.c \
@@ -173,6 +174,7 @@ MIR_SOURCES = \
     $(SRC_DIR)/compiler/ir/mir_lower_strbuf.c \
     $(SRC_DIR)/compiler/ir/mir_lower_closure.c \
     $(SRC_DIR)/compiler/ir/mir_extern.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_exceptions.c \
     $(SRC_DIR)/compiler/ir/mir_lower_globals.c \
     $(SRC_DIR)/compiler/ir/mir_lower_arrays.c \
     $(SRC_DIR)/compiler/ir/mir_lower_control.c \

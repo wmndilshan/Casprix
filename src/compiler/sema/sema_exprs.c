@@ -541,6 +541,10 @@ void sema_analyze_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             break;
         case EXPR_VARIABLE:
             analyze_variable_expr(analyzer, expr);
+            /* After reading it, and wherever the value goes. The name of an enum
+             * value has become a literal by now. */
+            if (expr->type == EXPR_VARIABLE && expr->as.variable.is_move)
+                mark_moved(&analyzer->memory->ownership, expr->as.variable.name, expr->line);
             break;
         case EXPR_CALL:
             sema_analyze_call_expr(analyzer, expr);

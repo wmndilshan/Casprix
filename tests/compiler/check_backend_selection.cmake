@@ -8,11 +8,11 @@ endif()
 file(REMOVE_RECURSE "${OUTPUT_DIR}")
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
 file(WRITE "${OUTPUT_DIR}/ok.cpx" "func main() -> int { return 7 }\n")
-# Only MIR backends have fixed-size arrays; only legacy compiles try.
+# Only MIR backends have fixed-size arrays; only legacy captures by reference.
 file(WRITE "${OUTPUT_DIR}/mir_only.cpx"
     "func main() -> int { let a: [int; 2] = [3, 4]\n return a[1] }\n")
-file(WRITE "${OUTPUT_DIR}/legacy_only.cpx" "class E { mut v: int }
-func main() -> int { try { print(1) } catch (e: E) { print(2) }\n return 0 }\n")
+file(WRITE "${OUTPUT_DIR}/legacy_only.cpx" "func main() -> int { mut n: int = 1
+ let f = |x: int| -> int { n = n + x\n return n }\n return f(2) }\n")
 
 # casprix(<program> <exit code> <text its output must have, or ""> <options>...)
 function(casprix program expect text)
@@ -55,7 +55,7 @@ casprix(ok 0 "" --check-only)
 # Checking a program does not depend on the default backend.
 casprix(legacy_only 0 "" --check-only)
 casprix(mir_only 0 "" --check-only)
-casprix(legacy_only 65 "try and throw are not supported" --check-only --native)
+casprix(legacy_only 65 "closures with mutable captures are not supported" --check-only --native)
 casprix(ok 65 "Selected backend .jit-package. cannot lower" --jit)
 foreach(mode IN ITEMS --vm --emit-c)
     casprix(ok 0 "" ${mode})
@@ -64,9 +64,9 @@ endforeach()
 # A refusal is final.
 foreach(mode IN ITEMS --native --mir-native-direct)
     casprix(mir_only 0 "" ${mode})
-    casprix(legacy_only 65 "try and throw are not supported" ${mode})
+    casprix(legacy_only 65 "closures with mutable captures are not supported" ${mode})
 endforeach()
-casprix(legacy_only 65 "try and throw are not supported" --execute)
+casprix(legacy_only 65 "closures with mutable captures are not supported" --execute)
 casprix(legacy_only 0 "${LEGACY}" --legacy-backend)
 casprix(mir_only 74 "rejects static arrays" --legacy-backend)
 execute_process(COMMAND "${CASPRIX_EXE}" -o out ${default_rejects}.cpx

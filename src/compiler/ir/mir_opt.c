@@ -475,31 +475,6 @@ int mir_pass_strength_reduce(MirFunction* func) {
  * - Merge blocks with single predecessor/successor.
  * ================================================================ */
 
-/* Remove `dead` from `live`'s predecessor list and patch its phis. */
-static void cfg_remove_pred(MirBlock* live, MirBlock* dead) {
-    /* Remove dead from live->predecessors. */
-    for (int i = 0; i < live->pred_count; i++) {
-        if (live->predecessors[i] == dead) {
-            live->predecessors[i] = live->predecessors[live->pred_count - 1];
-            live->pred_count--;
-            break;
-        }
-    }
-    /* Patch phi nodes: drop the edge that came from dead. */
-    for (MirInst* phi = live->first;
-         phi && phi->opcode == MIR_PHI;
-         phi = phi->next) {
-        for (int i = 0; i < phi->as.phi.n_edges; i++) {
-            if (phi->as.phi.edges[i].block == dead) {
-                /* Compact by shifting tail left. */
-                phi->as.phi.edges[i] =
-                    phi->as.phi.edges[phi->as.phi.n_edges - 1];
-                phi->as.phi.n_edges--;
-                break;
-            }
-        }
-    }
-}
 
 /* Remove `succ` from `pred`'s successor list. */
 static void cfg_remove_succ(MirBlock* pred, MirBlock* succ) {
@@ -534,7 +509,7 @@ int mir_pass_simplify_cfg(MirFunction* func) {
                 bb->last->as.br.target = target;
                 /* Repair CFG: remove the edge to the dead successor. */
                 cfg_remove_succ(bb, dead_bb);
-                cfg_remove_pred(dead_bb, bb);
+                mir_block_remove_pred(dead_bb, bb);
                 changes++;
             }
         }
@@ -571,7 +546,7 @@ int mir_pass_simplify_cfg(MirFunction* func) {
                         mir_block_add_predecessor(target, pred);
                     }
                 }
-                cfg_remove_pred(target, bb);
+                mir_block_remove_pred(target, bb);
                 bb->pred_count = 0;
                 /* The forwarder is now detached and will be removed by the
                  * unreachable-block sweep. Clear its outgoing edge as well
@@ -765,7 +740,7 @@ void mir_remove_unreachable_blocks(MirFunction* func) {
             /* Remove this dead block from predecessor lists of its successors */
             for (int s = 0; s < curr->succ_count; s++) {
                 if (curr->successors[s]) {
-                    cfg_remove_pred(curr->successors[s], curr);
+                    mir_block_remove_pred(curr->successors[s], curr);
                 }
             }
             /* Unlink from list */

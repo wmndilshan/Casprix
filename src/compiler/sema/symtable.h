@@ -147,6 +147,7 @@ typedef struct {
     Symbol** symbols;
     int count;
     int capacity;
+    bool uses_exceptions; /* The program contains a throw statement */
 } SymbolTable;
 
 // Symbol table operations

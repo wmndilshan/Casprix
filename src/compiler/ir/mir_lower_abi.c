@@ -138,6 +138,8 @@ void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
     size_t cap = (size_t)hidden + (size_t)count * 2u;
     int n = hidden;
     out->temp_count = 0;
+    out->temp_mark = mir_lower_temp_mark(ctx);
+    out->is_extern = sig->is_extern;
     out->temps = NULL;
     out->args = NULL;
     if (cap > 0)
@@ -162,6 +164,7 @@ void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
             out->args[n++] = lower_slice_arg(ctx, arg, &len, &held);
             out->args[n++] = len;
             if (held != MIR_VALUE_NONE) out->temps[out->temp_count++] = held;
+            mir_lower_temp_push(ctx, held);
             continue;
         }
         if (own != OWNERSHIP_OWNED && is_managed_borrow(ctx, arg)) {
@@ -178,10 +181,13 @@ void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
             mir_lower_type_is_arc_class(ctx, arg->data_type, arg->class_name)) {
             bool fresh = mir_lower_expr_transfers_fresh_arc(ctx, arg);
             if (sig->is_extern) {
-                if (mir_lower_hold(ctx, arg, value))
+                if (mir_lower_hold(ctx, arg, value)) {
                     out->temps[out->temp_count++] = value;
-            } else if (!fresh) {
-                mir_build_arc_retain(&ctx->builder, value);
+                    mir_lower_temp_push(ctx, value);
+                }
+            } else {
+                if (!fresh) mir_build_arc_retain(&ctx->builder, value);
+                mir_lower_temp_push(ctx, value);
             }
         }
         if (typed) value = mir_lower_widen_integer(ctx, value, arg->data_type, expected);
@@ -190,7 +196,14 @@ void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
     out->count = n;
 }
 
-void mir_lower_release_temps(MirLowerCtx* ctx, const MirCallArgs* args) {
+void mir_lower_finish_call(MirLowerCtx* ctx, const MirCallArgs* args) {
+    /* The callee has taken the owned arguments, also when it throws. */
+    mir_lower_temp_pop_to(ctx, args->temp_mark);
+    if (!args->is_extern) {
+        for (int i = 0; i < args->temp_count; i++) mir_lower_temp_push(ctx, args->temps[i]);
+        mir_lower_check_call(ctx);
+        mir_lower_temp_pop_to(ctx, args->temp_mark);
+    }
     for (int i = 0; i < args->temp_count; i++)
         mir_build_arc_release(&ctx->builder, args->temps[i]);
 }

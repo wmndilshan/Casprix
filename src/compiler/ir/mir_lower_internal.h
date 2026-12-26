@@ -101,6 +101,8 @@ void mir_lower_slice_assignment(MirLowerCtx* ctx, const char* name, MirValueId d
 
 /* ── Branches, loops and matches (mir_lower_control.c) ──────────────── */
 
+/* Continues in `block` if anything branches to it, otherwise removes it. */
+bool mir_lower_continue_in(MirLowerCtx* ctx, MirBlock* block);
 void mir_lower_if(MirLowerCtx* ctx, Stmt* stmt);
 void mir_lower_while(MirLowerCtx* ctx, Stmt* stmt);
 void mir_lower_for(MirLowerCtx* ctx, Stmt* stmt);
@@ -116,8 +118,45 @@ void mir_lower_release_globals(MirLowerCtx* ctx);
 MirValueId mir_lower_static_field_slot(MirLowerCtx* ctx, const Expr* expr, MirType** type);
 bool mir_lower_register_static_fields(MirLowerCtx* ctx, const Stmt* stmt);
 void mir_lower_initialize_static_fields(MirLowerCtx* ctx, const Stmt* stmt);
-void mir_lower_wrap_user_main(MirLowerCtx* ctx, MirFunction* user_main);
+/* Makes `main` the start of the program if more has to happen than running one
+ * function. `toplevel` holds the module statements; either can be NULL. */
+void mir_lower_finish_program(MirLowerCtx* ctx, MirFunction* toplevel, MirFunction* user_main);
 void mir_lower_register_global_declaration(MirLowerCtx* ctx, Stmt* stmt);
+
+/* ── Exceptions (mir_lower_exceptions.c) ────────────────────────────── */
+
+void mir_lower_throw(MirLowerCtx* ctx, Stmt* stmt);
+void mir_lower_try(MirLowerCtx* ctx, Stmt* stmt);
+/* Leaves the function with a value at +1 (or none), or the current loop. All
+ * finally blocks on the way run, and what the scopes own is released. */
+void mir_lower_leave_function(MirLowerCtx* ctx, MirValueId value, bool managed);
+void mir_lower_leave_loop(MirLowerCtx* ctx, bool next_round);
+
+/* Emitted right after a call that can throw: continue only if it did not. */
+void mir_lower_check_call(MirLowerCtx* ctx);
+/* Values that the expression being lowered owns and an unwinding call has to
+ * release. Whoever pushes one pops it before giving it away. */
+void mir_lower_temp_push(MirLowerCtx* ctx, MirValueId value);
+int mir_lower_temp_mark(const MirLowerCtx* ctx);
+void mir_lower_temp_pop_to(MirLowerCtx* ctx, int mark);
+
+/* Around the body of every function. */
+MirUnwind mir_lower_begin_unwind(MirLowerCtx* ctx);
+void mir_lower_end_unwind(MirLowerCtx* ctx, MirUnwind outer);
+
+/* Around the whole program. Pruning finds out which functions can throw. */
+void mir_lower_begin_exceptions(MirLowerCtx* ctx);
+void mir_lower_prune_exceptions(MirLowerCtx* ctx);
+void mir_lower_free_exceptions(MirLowerCtx* ctx);
+bool mir_lower_function_throws(MirLowerCtx* ctx, const MirFunction* func);
+/* Is an exception in flight? */
+MirValueId mir_lower_exception_pending(MirLowerCtx* ctx);
+/* Prints and releases the exception in flight. */
+void mir_lower_report_unhandled(MirLowerCtx* ctx);
+
+/* Method table slots in front of the methods of the program. */
+int mir_lower_reserved_slots(const MirLowerCtx* ctx);
+const char* mir_lower_class_number_method(MirLowerCtx* ctx, const ClassSymbol* cls);
 
 /* mir_extern.c: true if the extern is a C library function. Reports a
  * declaration that does not agree with the C one. */
@@ -141,6 +180,8 @@ typedef struct {
     int         count;
     MirValueId* temps;
     int         temp_count;
+    int         temp_mark;  /* see mir_lower_temp_mark */
+    bool        is_extern;
 } MirCallArgs;
 
 int mir_lower_param_slots(const Parameter* params, int count);
@@ -154,7 +195,8 @@ void mir_lower_bind_params(MirLowerCtx* ctx, const Parameter* params, int count,
  * caller fills in. */
 void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
                          const MirCallSig* sig, int hidden, MirCallArgs* out);
-void mir_lower_release_temps(MirLowerCtx* ctx, const MirCallArgs* args);
+/* Right after the call: handles an exception and releases the temporaries. */
+void mir_lower_finish_call(MirLowerCtx* ctx, const MirCallArgs* args);
 
 /* Same-signedness integer widening is an implicit language conversion that
  * canonical MIR has to carry. Narrowing and signedness changes are left

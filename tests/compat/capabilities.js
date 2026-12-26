@@ -125,7 +125,7 @@ func main() -> int { let f = mk(10)
  return f(8) }` },
     { name: 'C functions', expect: all('refused', 'cvm', 'cvm-switch'), source: `extern func strlen(s: string) -> int
 func main() -> int { return strlen("abc") + 15 }` },
-    { name: 'try and throw', expect: { legacy: process.platform === 'win32' ? 'broken' : 'ok', ...all('refused', ...MIR) }, source: `class E { mut c: int }
+    { name: 'try and throw', expect: { legacy: 'refused' }, source: `class E { mut c: int }
 func f(x: int) -> int { if x > 1 { throw new E() }
  return x }
 func main() -> int { mut r: int = 0

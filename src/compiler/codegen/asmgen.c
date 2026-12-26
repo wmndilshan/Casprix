@@ -921,17 +921,8 @@ static void collect_strings_from_stmt(AssemblyGenerator* gen, Stmt* stmt) {
         }
 
         case STMT_THROW:
-            collect_strings(gen, stmt->as.throw_stmt.value);
-            break;
-
-        case STMT_TRY: {
-            TryStmt* t = &stmt->as.try_stmt;
-            collect_strings_from_stmt(gen, t->try_body);
-            for (int i = 0; i < t->catch_count; i++)
-                collect_strings_from_stmt(gen, t->catches[i].body);
-            collect_strings_from_stmt(gen, t->finally_body);
-            break;
-        }
+        case STMT_TRY:
+            break; /* refused, see generate_asm_stmt */
 
         case STMT_TRAIT:
             /* trait declarations have no string literals */
@@ -1111,23 +1102,6 @@ static void prescan_locals(AssemblyGenerator* gen, Stmt* stmt) {
             prescan_locals(gen, stmt->as.for_in_stmt.body);
             break;
         }
-        case STMT_TRY: {
-            char jbuf_name[64];
-            snprintf(jbuf_name, sizeof(jbuf_name), "__cpx_jbuf_%p", (void*)stmt);
-            alloc_local(gen, jbuf_name);
-            char prev_jbuf_name[64];
-            snprintf(prev_jbuf_name, sizeof(prev_jbuf_name), "__cpx_prev_jbuf_%p", (void*)stmt);
-            alloc_local(gen, prev_jbuf_name);
-            TryStmt* t = &stmt->as.try_stmt;
-            prescan_locals(gen, t->try_body);
-            for (int i = 0; i < t->catch_count; i++) {
-                if (t->catches[i].exception_var)
-                    alloc_slot(gen, t->catches[i].exception_var, &t->catches[i]);
-                prescan_locals(gen, t->catches[i].body);
-            }
-            prescan_locals(gen, t->finally_body);
-            break;
-        }
         case STMT_MATCH: {
             char match_subj_name[64];
             snprintf(match_subj_name, sizeof(match_subj_name), "__cpx_match_subj_%p", (void*)stmt);
@@ -1165,9 +1139,6 @@ static void prescan_locals(AssemblyGenerator* gen, Stmt* stmt) {
             break;
         case STMT_RETURN:
             prescan_expr_locals(gen, stmt->as.return_stmt.value);
-            break;
-        case STMT_THROW:
-            prescan_expr_locals(gen, stmt->as.throw_stmt.value);
             break;
         default: break;
     }
@@ -3072,13 +3043,6 @@ static void emit_lambda_functions_from_stmt(AssemblyGenerator* gen, Stmt* stmt, 
             gen->current_class = outer;
             break;
         }
-        case STMT_TRY:
-            emit_lambda_functions_from_stmt(gen, stmt->as.try_stmt.try_body, symbols);
-            for (int i = 0; i < stmt->as.try_stmt.catch_count; i++) {
-                emit_lambda_functions_from_stmt(gen, stmt->as.try_stmt.catches[i].body, symbols);
-            }
-            emit_lambda_functions_from_stmt(gen, stmt->as.try_stmt.finally_body, symbols);
-            break;
         case STMT_MATCH:
             emit_lambda_functions_from_expr(gen, stmt->as.match_stmt.subject, symbols);
             for (int i = 0; i < stmt->as.match_stmt.arm_count; i++) {
@@ -3359,103 +3323,12 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
             break;
         }
 
-        case STMT_THROW: {
-            ThrowStmt* th = &stmt->as.throw_stmt;
-            /* Evaluate the thrown value */
-            generate_asm_expr(gen, th->value, "rax", symbols);
-            /* Store as current exception */
-            emit_asm(gen, "    mov [rel cpx_current_exception], rax  ; store thrown value\n");
-            /* longjmp to nearest try handler */
-            emit_asm(gen, "    mov %s, [rel cpx_jmp_buf_ptr]  ; load jmp_buf ptr\n", ABI_I_REGS[0]);
-            emit_asm(gen, "    test %s, %s\n", ABI_I_REGS[0], ABI_I_REGS[0]);
-            emit_asm(gen, "    jz .no_handler_%d  ; if no handler, abort\n", gen->label_count);
-            emit_asm(gen, "    mov %s, 1  ; setjmp return value\n", ABI_I_REGS[1]);
-            int jump_stack_adj = ABI_SHADOW_SPACE > 0 ? ABI_SHADOW_SPACE : 16;
-            emit_asm(gen, "    sub rsp, %d\n", jump_stack_adj);
-            emit_asm(gen, "    call longjmp\n");
-            emit_asm(gen, "    add rsp, %d\n", jump_stack_adj);
-            emit_asm(gen, ".no_handler_%d:\n", gen->label_count++);
-            emit_asm(gen, "    ; Unhandled exception — abort\n");
-            emit_asm(gen, "    xor %s, %s\n", ABI_I_REGS[0], ABI_I_REGS[0]);
-            emit_asm(gen, "    sub rsp, %d\n", jump_stack_adj);
-            emit_asm(gen, "    call abort\n");
-            emit_asm(gen, "    add rsp, %d\n", jump_stack_adj);
+        case STMT_THROW:
+        case STMT_TRY:
+            /* Semantic analysis refuses them for this backend. */
+            fprintf(stderr, "legacy native backend rejects try and throw\n");
+            gen->error_count++;
             break;
-        }
-
-        case STMT_TRY: {
-            TryStmt* tr = &stmt->as.try_stmt;
-            /*
-             * try/catch using setjmp/longjmp:
-             *   1. Save previous jmp_buf ptr
-             *   2. Call setjmp into local buf; jump addr stored in cpx_jmp_buf_ptr
-             *   3. If setjmp returns 0 → run try body
-             *   4. If setjmp returns nonzero → exception thrown, run catch
-             *   5. Restore previous jmp_buf ptr
-             *   6. Run finally (always)
-             */
-            int try_id = gen->label_count++;
-            char catch_lbl[32], finally_lbl[32], done_lbl[32];
-            snprintf(catch_lbl,   sizeof(catch_lbl),   "L_catch_%d",   try_id);
-            snprintf(finally_lbl, sizeof(finally_lbl), "L_finally_%d", try_id);
-            snprintf(done_lbl,    sizeof(done_lbl),    "L_done_%d",    try_id);
-
-            /* Allocate local jmp_buf (216 bytes on x64 Windows) */
-            char jbuf_name[64];
-            snprintf(jbuf_name, sizeof(jbuf_name), "__cpx_jbuf_%p", (void*)stmt);
-            int jbuf_off = alloc_local(gen, jbuf_name);
-            /* Grow frame by 216 bytes for jmp_buf (already allocated 8 bytes by alloc_local)
-               — in a real impl we'd reserve 216; for simplicity reference as [rbp-jbuf_off] */
-
-            char prev_jbuf_name[64];
-            snprintf(prev_jbuf_name, sizeof(prev_jbuf_name), "__cpx_prev_jbuf_%p", (void*)stmt);
-            int prev_jbuf_off = alloc_local(gen, prev_jbuf_name);
-
-            emit_asm(gen, "    ; try block (id=%d)\n", try_id);
-            /* Save old jmp_buf ptr */
-            emit_asm(gen, "    mov rax, [rel cpx_jmp_buf_ptr]\n");
-            emit_asm(gen, "    mov [rbp - %d], rax  ; save old jmp_buf ptr\n", prev_jbuf_off);
-            /* Set new jmp_buf */
-            emit_asm(gen, "    lea %s, [rbp - %d]  ; address of local jmp_buf\n", ABI_I_REGS[0], jbuf_off);
-            emit_asm(gen, "    mov [rel cpx_jmp_buf_ptr], %s\n", ABI_I_REGS[0]);
-            int jmp_stack_adj = ABI_SHADOW_SPACE > 0 ? ABI_SHADOW_SPACE : 16;
-            emit_asm(gen, "    sub rsp, %d\n", jmp_stack_adj);
-            emit_asm(gen, "    call setjmp\n");
-            emit_asm(gen, "    add rsp, %d\n", jmp_stack_adj);
-            emit_asm(gen, "    test rax, rax\n");
-            emit_asm(gen, "    jnz %s  ; exception thrown — go to catch\n", catch_lbl);
-
-            /* Try body */
-            generate_asm_stmt(gen, tr->try_body, symbols);
-            emit_asm(gen, "    jmp %s  ; no exception — skip catch\n", finally_lbl);
-
-            /* Catch blocks */
-            emit_asm(gen, "%s:\n", catch_lbl);
-            emit_asm(gen, "    ; load thrown exception object\n");
-            emit_asm(gen, "    mov rax, [rel cpx_current_exception]\n");
-            for (int ci = 0; ci < tr->catch_count; ci++) {
-                CatchClause* clause = &tr->catches[ci];
-                int bindings = gen->bind_sequence;
-                if (clause->exception_var) {
-                    int evar_off = bind_declared(gen, clause->exception_var, clause);
-                    emit_asm(gen, "    mov [rbp - %d], rax  ; bind '%s'\n",
-                             evar_off, clause->exception_var);
-                }
-                generate_asm_stmt(gen, clause->body, symbols);
-                unbind_since(gen, bindings);
-            }
-
-            /* Finally block */
-            emit_asm(gen, "%s:\n", finally_lbl);
-            /* Restore previous jmp_buf ptr */
-            emit_asm(gen, "    mov rax, [rbp - %d]  ; restore old jmp_buf ptr\n", prev_jbuf_off);
-            emit_asm(gen, "    mov [rel cpx_jmp_buf_ptr], rax\n");
-            if (tr->finally_body) {
-                generate_asm_stmt(gen, tr->finally_body, symbols);
-            }
-            emit_asm(gen, "%s:\n", done_lbl);
-            break;
-        }
 
         case STMT_TRAIT:
             /* Traits are purely compile-time — no runtime code */
@@ -3507,8 +3380,6 @@ void generate_assembly(AssemblyGenerator* gen, Stmt** statements, int count, Sym
     emit_asm(gen, "extern malloc\n");
     emit_asm(gen, "extern free\n");
     emit_asm(gen, "extern strcpy\n");
-    emit_asm(gen, "extern setjmp\n");
-    emit_asm(gen, "extern longjmp\n");
     emit_asm(gen, "extern abort\n");
     emit_asm(gen, "extern arc_retain\n");
     emit_asm(gen, "extern arc_release\n");
@@ -3592,9 +3463,6 @@ void generate_assembly(AssemblyGenerator* gen, Stmt** statements, int count, Sym
     emit_asm(gen, "section .bss\n");
     // Special variable for 'this' pointer in class methods
     emit_asm(gen, "    this_ptr resq 1\n");
-    // Exception handling globals (used by STMT_TRY / STMT_THROW)
-    emit_asm(gen, "    cpx_current_exception resq 1  ; current thrown exception object\n");
-    emit_asm(gen, "    cpx_jmp_buf_ptr       resq 1  ; pointer to active setjmp buffer\n");
 
 
     // Declare static fields from all classes

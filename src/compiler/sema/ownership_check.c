@@ -135,14 +135,34 @@ void own_state_free(OwnStateSnapshot* snap) {
     snap->count = snap->capacity = 0;
 }
 
-void own_state_forget_scope(OwnershipChecker* checker, int scope_level) {
-    OwnMoveState* st = &checker->move_state;
+static void forget_scope(OwnMoveState* st, int scope_level) {
     int w = 0;
     for (int i = 0; i < st->count; i++) {
         if (st->entries[i].scope_depth == scope_level) continue; /* drop */
         st->entries[w++] = st->entries[i];
     }
     st->count = w;
+}
+
+void own_state_forget_scope(OwnershipChecker* checker, int scope_level) {
+    forget_scope(&checker->move_state, scope_level);
+    if (checker->move_log) forget_scope(&checker->move_log->moves, scope_level);
+}
+
+static void record_move(OwnershipChecker* checker, Symbol* sym, int line) {
+    move_set(&checker->move_state, sym, true, line);
+    if (checker->move_log) move_set(&checker->move_log->moves, sym, true, line);
+}
+
+void own_log_begin(OwnershipChecker* checker, OwnMoveLog* log) {
+    memset(log, 0, sizeof(*log));
+    log->outer = checker->move_log;
+    checker->move_log = log;
+}
+
+void own_log_end(OwnershipChecker* checker, OwnMoveLog* log) {
+    checker->move_log = log->outer;
+    if (log->outer) own_state_merge_union(&log->outer->moves, &log->moves);
 }
 
 void ownership_reset_function(OwnershipChecker* checker) {
@@ -327,7 +347,7 @@ void linear_view_consume(OwnershipChecker* checker,
     /* First consume → record the move on the current path so the regular
      * ownership checker forbids any subsequent read through
      * check_ownership_valid. */
-    move_set(&checker->move_state, sym, true, line);
+    record_move(checker, sym, line);
     info->move_location  = line;
 }
 
@@ -338,6 +358,7 @@ void ownership_checker_init(OwnershipChecker* checker, SemanticAnalyzer* analyze
     checker->move_state.entries = NULL;
     checker->move_state.count = 0;
     checker->move_state.capacity = 0;
+    checker->move_log = NULL;
     checker->suppress_diagnostics = false;
 }
 
@@ -399,7 +420,7 @@ void mark_moved(OwnershipChecker* checker, const char* var_name, int line) {
     /* A second move on the same path is a use-after-move; the read of the
      * variable inside the `move` expression is already reported by
      * check_ownership_valid, so just record the (idempotent) move here. */
-    move_set(&checker->move_state, sym, true, line);
+    record_move(checker, sym, line);
     info->move_location = line;
 
     CPX_LOG(CPX_LOG_DEBUG, CPX_LOG_CAT_SEMANTIC, "Marked '%s' as moved at line %d", var_name, line);
@@ -504,15 +525,6 @@ void release_borrow(OwnershipChecker* checker, const char* var_name) {
     if (info->borrow_count == 0 && !info->has_mut_borrow) {
         info->state = OWNERSHIP_OWNED;
     }
-}
-
-bool is_move_expr(Expr* expr) {
-    // A variable prefixed with `move` keyword has is_move = true
-    if (!expr) return false;
-    if (expr->type == EXPR_VARIABLE && expr->as.variable.is_move) {
-        return true;
-    }
-    return false;
 }
 
 void validate_scope_end(OwnershipChecker* checker, int scope_level) {

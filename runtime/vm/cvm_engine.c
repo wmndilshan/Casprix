@@ -1649,6 +1649,14 @@ static CvmReg cvm_intrin_print_bool(CvmReg* args, int n) {
     return 0;
 }
 
+static CvmReg cvm_intrin_unhandled_exception(CvmReg* args, int n) {
+    const char* name = (n > 0) ? (const char*)(uintptr_t)args[0] : NULL;
+    fflush(stdout);
+    fprintf(stderr, "Unhandled exception: %s\n", name ? name : "?");
+    fflush(stderr);
+    return 0;
+}
+
 static CvmReg cvm_intrin_print_str(CvmReg* args, int n) {
     const char* v = (n > 0) ? (const char*)(uintptr_t)args[0] : NULL;
     if (v) {
@@ -1741,6 +1749,7 @@ static const CvmIntrinsic CVM_INTRINSICS[] = {
     { "nuwan_print_float",                cvm_intrin_print_float         },
     { "nuwan_print_bool",                 cvm_intrin_print_bool          },
     { "nuwan_print_str",                  cvm_intrin_print_str           },
+    { "casprix_native_unhandled_exception", cvm_intrin_unhandled_exception },
     { "casprix_native_str_from_cstr",     cvm_intrin_str_from_cstr       },
     { "casprix_native_str_concat",        cvm_intrin_str_concat          },
     { "casprix_native_str_len",           cvm_intrin_str_len             },

@@ -105,7 +105,7 @@
 {"file":"tests/compiler/test_tabpanel.cpx","class":"gui","except":{"direct":"floating point"}},
 {"file":"tests/compiler/test_tabpanel2.cpx","class":"gui","except":{"direct":"floating point"}},
 {"file":"tests/compiler/test_tabpanel3.cpx","class":"gui","except":{"direct":"floating point"}},
-{"file":"tests/compiler/test_try_catch.cpx","class":"unsupported","error":"try and throw are not supported","except":{"legacy":"compiles, then crashes when an exception is thrown"}},
+{"file":"tests/compiler/test_try_catch.cpx","class":"executable","stdout":"20\nfinally block always runs\nCaught division-by-zero error\ncleanup done\n","except":{"legacy":"try and throw are not supported by the legacy backend"}},
 {"file":"tests/compiler/test_vars_no_semi.cpx","class":"executable","stdout":"15\n"},
 {"file":"tests/compiler/test_wt_direct.cpx","class":"gui","except":{"direct":"floating point"}},
 {"file":"tests/corpus/cfg_regex_dfa.cpx","class":"executable","exit":3},

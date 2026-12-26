@@ -180,7 +180,8 @@ static bool direct_symbol_ok(const char* name) {
     if (strncmp(name, "__casprix", 9) == 0)
         return mir_x86_64_direct_is_entry(name) ||
                strcmp(name, "__casprix_toplevel") == 0 ||
-               strcmp(name, "__casprix_user_main") == 0;
+               strcmp(name, "__casprix_user_main") == 0 ||
+               strncmp(name, "__casprix_class_id_", 19) == 0;
     if (!((name[0] >= 'A' && name[0] <= 'Z') ||
           (name[0] >= 'a' && name[0] <= 'z') || name[0] == '_'))
         return false;

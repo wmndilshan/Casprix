@@ -52,3 +52,9 @@ void nuwan_print_str(const char* val) {
     if (val) write_out(val, strlen(val));
     write_out("\n", 1);
 }
+
+void casprix_native_unhandled_exception(const char* class_name) {
+    fflush(stdout);
+    fprintf(stderr, "Unhandled exception: %s\n", class_name ? class_name : "?");
+    fflush(stderr);
+}

@@ -293,6 +293,18 @@ void escape_analyze_stmt(EscapeAnalyzer* ea, Stmt* stmt,
         break;
     }
 
+    case STMT_THROW:
+        /* The handler may be in any caller. */
+        escape_analyze_expr(ea, stmt->as.throw_stmt.value, enclosing_func, ESCAPE_RETURN);
+        break;
+
+    case STMT_TRY:
+        escape_analyze_stmt(ea, stmt->as.try_stmt.try_body, enclosing_func);
+        for (int i = 0; i < stmt->as.try_stmt.catch_count; i++)
+            escape_analyze_stmt(ea, stmt->as.try_stmt.catches[i].body, enclosing_func);
+        escape_analyze_stmt(ea, stmt->as.try_stmt.finally_body, enclosing_func);
+        break;
+
     case STMT_EXPR: {
         escape_analyze_expr(ea, stmt->as.expr_stmt.expression,
                              enclosing_func, ESCAPE_NONE);

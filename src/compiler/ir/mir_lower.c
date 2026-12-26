@@ -421,7 +421,10 @@ static MirValueId lower_binary(MirLowerCtx* ctx, Expr* expr) {
     bool lhs_held = mir_lower_expr_may_call(bin->right)
         ? mir_lower_hold(ctx, bin->left, lhs)
         : mir_lower_expr_transfers_fresh_arc(ctx, bin->left);
+    int mark = mir_lower_temp_mark(ctx);
+    if (lhs_held && bin->left->data_type == TYPE_STRING) mir_lower_temp_push(ctx, lhs);
     MirValueId rhs = mir_lower_expr(ctx, bin->right);
+    mir_lower_temp_pop_to(ctx, mark);
 
     if (bin->left->data_type == TYPE_STRING || bin->right->data_type == TYPE_STRING) {
         MirType* ptr_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
@@ -605,7 +608,7 @@ static MirValueId lower_call(MirLowerCtx* ctx, Expr* expr) {
             MirValueId result;
             mir_lower_call_args(ctx, call->arguments, call->arg_count, &sig, 0, &args);
             result = mir_build_call(&ctx->builder, call->name, args.args, args.count, ret_type);
-            mir_lower_release_temps(ctx, &args);
+            mir_lower_finish_call(ctx, &args);
             return result;
         }
     }
@@ -696,7 +699,8 @@ static MirValueId lower_method_call(MirLowerCtx* ctx, Expr* expr, MirValueId sel
         for (int i = 0; i < args.count; i++)
             params[i] = mir_function_value_type(ctx->builder.func, args.args[i]);
         value = mir_build_call_indirect(&ctx->builder,
-            mir_build_method_addr(&ctx->builder, self, method->vtable_index,
+            mir_build_method_addr(&ctx->builder, self,
+                                  method->vtable_index + mir_lower_reserved_slots(ctx),
                                   mir_type_func(ctx->module, result, params, args.count)),
             args.args, args.count, result);
     } else {
@@ -704,7 +708,7 @@ static MirValueId lower_method_call(MirLowerCtx* ctx, Expr* expr, MirValueId sel
             method_symbol(ctx, owner ? owner->name : class_name, name),
             args.args, args.count, result);
     }
-    mir_lower_release_temps(ctx, &args);
+    mir_lower_finish_call(ctx, &args);
     return value;
 }
 
@@ -758,11 +762,14 @@ static MirValueId lower_member_access(MirLowerCtx* ctx, Expr* expr) {
         MirValueId self;
         MirValueId result;
         bool held;
+        int mark = mir_lower_temp_mark(ctx);
         if (!class_name) class_name = "Object";
         self = mir_lower_expr(ctx, ma->object);
         held = mir_lower_hold(ctx, ma->object, self);
+        if (held) mir_lower_temp_push(ctx, self);
         result = lower_method_call(ctx, expr, self, cls, class_name, ma->member_name,
                                    ma->arguments, ma->arg_count, dispatch);
+        mir_lower_temp_pop_to(ctx, mark);
         if (held) mir_build_arc_release(&ctx->builder, self);
         return result;
     } else {
@@ -861,6 +868,7 @@ static const MirClass* class_type(MirLowerCtx* ctx, const char* name) {
     ClassSymbol* cls = ctx->symtable && name ? lookup_class(ctx->symtable, name) : NULL;
     MirClass* type;
     bool is_new;
+    int reserved;
     if (!cls || cls->instance_size <= 0) return NULL;
     type = mir_module_class(ctx->module, name, &is_new);
     if (!type || !is_new) return type;
@@ -868,12 +876,14 @@ static const MirClass* class_type(MirLowerCtx* ctx, const char* name) {
     type->size = cls->instance_size < 16 ? 16 : cls->instance_size;
     type->managed_offsets = class_managed_offsets(ctx, name, &type->managed_count);
     if (!cls->parent && !has_subclass(ctx, cls)) return type;
-    type->method_count = class_vtable_size(cls);
+    reserved = mir_lower_reserved_slots(ctx);
+    type->method_count = reserved + class_vtable_size(cls);
     type->methods = (const char**)mir_arena_alloc(ctx->module->arena,
         (size_t)(type->method_count + 1) * sizeof(const char*));
-    for (int slot = 0; slot < type->method_count; slot++) {
+    if (reserved) type->methods[0] = mir_lower_class_number_method(ctx, cls);
+    for (int slot = reserved; slot < type->method_count; slot++) {
         ClassSymbol* owner = NULL;
-        MethodSymbol* method = class_vtable_method(cls, slot, &owner);
+        MethodSymbol* method = class_vtable_method(cls, slot - reserved, &owner);
         type->methods[slot] = method && !method->is_abstract
             ? method_symbol(ctx, owner->name, method->name) : NULL;
     }
@@ -897,6 +907,8 @@ static MirValueId lower_new(MirLowerCtx* ctx, Expr* expr) {
     if (ctor_method_name) {
         MirCallSig sig = method_signature(find_constructor(ctx, ne));
         MirCallArgs args;
+        int mark = mir_lower_temp_mark(ctx);
+        mir_lower_temp_push(ctx, obj); /* lent to the constructor */
         mir_lower_call_args(ctx, ne->arguments, ne->arg_count, &sig, 1, &args);
         args.args[0] = obj;
         char ctor_name[256];
@@ -909,7 +921,8 @@ static MirValueId lower_new(MirLowerCtx* ctx, Expr* expr) {
         }
         mir_build_call(&ctx->builder, ctor_name, args.args, args.count,
                        mir_type_void(ctx->module));
-        mir_lower_release_temps(ctx, &args);
+        mir_lower_finish_call(ctx, &args);
+        mir_lower_temp_pop_to(ctx, mark);
     }
 
     return obj;
@@ -946,7 +959,7 @@ MirValueId mir_lower_expr(MirLowerCtx* ctx, Expr* expr) {
                     method_symbol(ctx, owner ? owner->name : sa->class_name, sa->member_name),
                     args.args, args.count,
                     mir_lower_named_type(ctx, expr->data_type, expr->class_name));
-                mir_lower_release_temps(ctx, &args);
+                mir_lower_finish_call(ctx, &args);
                 return value;
             }
             MirType* type;
@@ -1029,10 +1042,6 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
 
     {
         bool arc = mir_lower_type_is_arc_class(ctx, decl->type, decl->class_name);
-        if (arc) {
-            mir_lower_own_slot(ctx, alloca_id);
-        }
-
         if (decl->initializer) {
             MirValueId init_val = mir_lower_expr(ctx, decl->initializer);
             if (arc) {
@@ -1049,6 +1058,8 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
                 mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
             mir_build_store(&ctx->builder, alloca_id, cleared);
         }
+        /* Not earlier: until now the slot held nothing that could be released. */
+        if (arc) mir_lower_own_slot(ctx, alloca_id);
     }
 }
 
@@ -1065,6 +1076,10 @@ static MirValueId lower_stored_value(MirLowerCtx* ctx, Expr* value_expr, bool pl
         *owned = true;
     }
     return value;
+}
+
+static bool managed_value(MirLowerCtx* ctx, const Expr* expr) {
+    return mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name);
 }
 
 static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
@@ -1124,7 +1139,10 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
         bool value_owned;
         MirValueId value = lower_stored_value(ctx, assign->value,
                                               mir_lower_expr_may_call(owner), &value_owned);
+        int mark = mir_lower_temp_mark(ctx);
+        if (value_owned && managed_value(ctx, assign->value)) mir_lower_temp_push(ctx, value);
         MirValueId object = mir_lower_expr(ctx, owner);
+        mir_lower_temp_pop_to(ctx, mark);
         MirValueId field_ptr = lower_field_ptr(ctx, owner, object,
                                                assign->target->as.member.member_name);
         DataType field_dt = assign->target->data_type;
@@ -1144,11 +1162,14 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
         bool value_owned;
         MirValueId value = lower_stored_value(ctx, assign->value,
                                               mir_lower_expr_may_call(assign->target), &value_owned);
+        int mark = mir_lower_temp_mark(ctx);
+        if (value_owned && managed_value(ctx, assign->value)) mir_lower_temp_push(ctx, value);
         MirValueId idx = mir_lower_expr(ctx, assign->target->as.index.index);
         DataType elem_dt = assign->target->data_type;
         const char* elem_class = assign->target->class_name;
         MirElement place = mir_lower_element_place(ctx, arr_expr, idx, elem_dt, elem_class);
         MirValueId elem_ptr = place.ptr;
+        mir_lower_temp_pop_to(ctx, mark);
         if (mir_lower_type_is_arc_class(ctx, elem_dt, elem_class)) {
             mir_lower_store_arc_owned(ctx, elem_ptr, value, value_owned);
         } else {
@@ -1182,6 +1203,7 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
 
 void mir_lower_return_value(MirLowerCtx* ctx, Expr* value) {
     MirValueId val = MIR_VALUE_NONE;
+    bool managed = false;
 
     if (value) {
         val = mir_lower_expr(ctx, value);
@@ -1189,7 +1211,8 @@ void mir_lower_return_value(MirLowerCtx* ctx, Expr* value) {
          * reference; anything else that is not already fresh (a field, an
          * element, `this`, a global) must be retained before the scope
          * releases below can drop the last owner. */
-        if (mir_lower_type_is_arc_class(ctx, value->data_type, value->class_name)) {
+        managed = mir_lower_type_is_arc_class(ctx, value->data_type, value->class_name);
+        if (managed) {
             MirValueId home = value->type == EXPR_VARIABLE
                 ? mir_lower_var_get(ctx, value->as.variable.name, NULL)
                 : MIR_VALUE_NONE;
@@ -1202,17 +1225,8 @@ void mir_lower_return_value(MirLowerCtx* ctx, Expr* value) {
         }
     }
 
-    mir_lower_emit_arc_releases_from(ctx, 0);
-
-    if (ctx->builder.func->return_type->kind == MIR_TYPE_VOID) {
-        /* `=> f()` where f returns nothing. */
-        mir_build_ret_void(&ctx->builder);
-    } else if (value) {
-        mir_build_ret(&ctx->builder,
-                      mir_lower_coerce_int_width(ctx, val, ctx->builder.func->return_type));
-    } else {
-        mir_build_ret_void(&ctx->builder);
-    }
+    /* A function without a result has no value here: `=> f()`. */
+    mir_lower_leave_function(ctx, val, managed);
 }
 
 void mir_lower_finish_function(MirLowerCtx* ctx) {
@@ -1307,16 +1321,10 @@ void mir_lower_stmt(MirLowerCtx* ctx, Stmt* stmt) {
             mir_lower_return_value(ctx, stmt->as.return_stmt.value);
             break;
         case STMT_BREAK:
-            if (ctx->loop) {
-                mir_lower_emit_arc_releases_from(ctx, ctx->loop->arc_depth + 1);
-                mir_build_br(&ctx->builder, ctx->loop->break_bb);
-            }
+            mir_lower_leave_loop(ctx, false);
             break;
         case STMT_CONTINUE:
-            if (ctx->loop) {
-                mir_lower_emit_arc_releases_from(ctx, ctx->loop->arc_depth + 1);
-                mir_build_br(&ctx->builder, ctx->loop->continue_bb);
-            }
+            mir_lower_leave_loop(ctx, true);
             break;
         case STMT_PRINT:
             lower_print(ctx, stmt);
@@ -1333,8 +1341,10 @@ void mir_lower_stmt(MirLowerCtx* ctx, Stmt* stmt) {
             mir_lower_function(ctx, stmt);
             break;
         case STMT_TRY:
+            mir_lower_try(ctx, stmt);
+            break;
         case STMT_THROW:
-            mir_lower_error(ctx, "try and throw are not supported by the MIR backends");
+            mir_lower_throw(ctx, stmt);
             break;
         case STMT_INCLUDE:
         case STMT_CLASS:
@@ -1374,6 +1384,7 @@ MirFunction* mir_lower_function(MirLowerCtx* ctx, Stmt* func_stmt) {
     MirBuilder saved_builder = ctx->builder;
     int saved_var_count = ctx->var_map_count;
     MirLoop* saved_loop = ctx->loop;
+    MirUnwind saved_unwind = mir_lower_begin_unwind(ctx);
     ctx->loop = NULL;
 
     MirBlock* entry = mir_function_add_block(mir_func, "entry");
@@ -1398,6 +1409,7 @@ MirFunction* mir_lower_function(MirLowerCtx* ctx, Stmt* func_stmt) {
     ctx->builder = saved_builder;
     ctx->var_map_count = saved_var_count;
     ctx->loop = saved_loop;
+    mir_lower_end_unwind(ctx, saved_unwind);
     ctx->arc_owned_count = saved_arc_count;
     ctx->arc_scope_depth = saved_arc_depth;
 
@@ -1451,6 +1463,7 @@ static void lower_class(MirLowerCtx* ctx, Stmt* stmt) {
         int saved_vars = ctx->var_map_count;
         int saved_arc_count = ctx->arc_owned_count;
         int saved_arc_depth = ctx->arc_scope_depth;
+        MirUnwind saved_unwind = mir_lower_begin_unwind(ctx);
         ctx->loop = NULL;
         ctx->arc_scope_depth = 0;
 
@@ -1470,6 +1483,7 @@ static void lower_class(MirLowerCtx* ctx, Stmt* stmt) {
 
         ctx->builder = saved;
         ctx->var_map_count = saved_vars;
+        mir_lower_end_unwind(ctx, saved_unwind);
         ctx->arc_owned_count = saved_arc_count;
         ctx->arc_scope_depth = saved_arc_depth;
     }
@@ -1519,6 +1533,7 @@ static void lower_extern(MirLowerCtx* ctx, Stmt* stmt) {
 MirModule* mir_lower_program(Stmt** statements, int stmt_count,
                               SymbolTable* symtable, const char* module_name) {
     MirModule* module = mir_module_create(module_name);
+    MirFunction* toplevel = NULL;
     bool has_static_fields = false;
 
     MirLowerCtx ctx;
@@ -1531,6 +1546,8 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
     ctx.loop = NULL;
     ctx.lowering_toplevel = false;
     ctx.error_count = 0;
+
+    mir_lower_begin_exceptions(&ctx);
 
     /* First pass: collect externs and type declarations */
     for (int i = 0; i < stmt_count; i++) {
@@ -1623,6 +1640,7 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
 
             MirType* void_type = mir_type_void(module);
             MirFunction* user_main = mir_module_find_function(module, "main");
+            MirUnwind saved_unwind = mir_lower_begin_unwind(&ctx);
             MirFunction* entry_func = mir_module_add_function(
                 module, user_main ? "__casprix_toplevel" : "__casprix_entry",
                 void_type, NULL, 0);
@@ -1656,9 +1674,13 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
             }
 
             ctx.lowering_toplevel = false;
-            if (user_main) mir_lower_wrap_user_main(&ctx, user_main);
+            mir_lower_end_unwind(&ctx, saved_unwind);
+            toplevel = entry_func;
         }
     }
+    mir_lower_prune_exceptions(&ctx);
+    mir_lower_finish_program(&ctx, toplevel, mir_module_find_function(module, "main"));
+    mir_lower_free_exceptions(&ctx);
 
     free(ctx.var_map);
     free(ctx.arc_owned);

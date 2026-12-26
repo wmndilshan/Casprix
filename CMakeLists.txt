@@ -198,6 +198,7 @@ set(SEMA_SOURCES
     src/compiler/sema/sema_calls.c
     src/compiler/sema/sema_decls.c
     src/compiler/sema/sema_exprs.c
+    src/compiler/sema/sema_exceptions.c
     src/compiler/sema/sema_flow.c
     src/compiler/sema/sema_lambda.c
     src/compiler/sema/sema_members.c
@@ -228,6 +229,7 @@ set(MIR_SOURCES
     src/compiler/ir/mir_builder.c
     src/compiler/ir/mir_printer.c
     src/compiler/ir/mir_lower.c
+    src/compiler/ir/mir_lower_exceptions.c
     src/compiler/ir/mir_lower_globals.c
     src/compiler/ir/mir_lower_arrays.c
     src/compiler/ir/mir_lower_control.c

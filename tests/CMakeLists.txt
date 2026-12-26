@@ -610,13 +610,13 @@ if(BUILD_COMPILER AND TARGET casprix)
 
     foreach(cpx_test ${CPX_TESTS})
         get_filename_component(test_name ${cpx_test} NAME_WE)
-        # Files without an entry point are not programs, and only the legacy
-        # backend compiles try and throw. Everything else uses the default.
+        # Files without an entry point are not programs, and the legacy backend
+        # refuses try and throw. Everything else uses the default.
         set(_mode)
         if(test_name MATCHES "^test_(array_lower|class|class_semi)$")
             set(_mode --check-only)
         elseif(test_name STREQUAL "test_try_catch")
-            set(_mode --legacy-backend)
+            set(_mode --native)
         endif()
         add_test(
             NAME compiler_${test_name}
@@ -950,6 +950,7 @@ if(BUILD_COMPILER AND TARGET casprix)
     add_managed_regression(inheritance        check_inheritance.cmake        5)
     add_managed_regression(temporaries        check_temporaries.cmake        4)
     add_managed_regression(print              check_print.cmake              1)
+    add_managed_regression(exceptions         check_exceptions.cmake         8)
     add_managed_regression(slice_lifetime     check_slice_lifetime.cmake     5)
     add_managed_regression(explicit_ownership check_explicit_ownership.cmake 4)
 

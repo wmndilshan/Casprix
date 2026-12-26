@@ -63,7 +63,10 @@ MirValueId mir_lower_strbuf_method(MirLowerCtx* ctx, Expr* expr) {
     held = mir_lower_hold(ctx, member->object, args[0]);
     if (strcmp(member->member_name, "append") == 0) {
         Expr* source = member->arguments[0];
+        int mark = mir_lower_temp_mark(ctx);
+        if (held) mir_lower_temp_push(ctx, args[0]);
         args[1] = mir_lower_expr(ctx, source);
+        mir_lower_temp_pop_to(ctx, mark);
         result = strbuf_call(ctx, source->data_type == TYPE_STRBUF
                                       ? "casprix_native_strbuf_append_buf"
                                       : "casprix_native_strbuf_append", type, args, 2);

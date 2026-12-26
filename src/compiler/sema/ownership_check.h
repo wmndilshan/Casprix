@@ -78,6 +78,13 @@ typedef struct {
 /* A detached copy of an OwnMoveState, produced by own_state_snapshot(). */
 typedef OwnMoveState OwnStateSnapshot;
 
+/* Every move between begin and end, on any path, also one that a later
+ * assignment makes good again. An outer log receives the inner one's moves. */
+typedef struct OwnMoveLog {
+    OwnMoveState       moves;
+    struct OwnMoveLog* outer;
+} OwnMoveLog;
+
 // Ownership checker context
 typedef struct OwnershipChecker {
     SemanticAnalyzer* analyzer;
@@ -87,6 +94,7 @@ typedef struct OwnershipChecker {
     /* Path-sensitive move state for the function body currently being
      * analysed. Reset at each function entry. */
     OwnMoveState move_state;
+    OwnMoveLog*  move_log; /* the innermost active log, or NULL */
 
     /* When true, diagnostics from check_ownership_valid / mark_moved are
      * suppressed. Used for the first (priming) pass over a loop body so that
@@ -119,6 +127,10 @@ bool own_state_equal(const OwnStateSnapshot* a, const OwnStateSnapshot* b);
 /* Release a snapshot's storage. */
 void own_state_free(OwnStateSnapshot* snap);
 
+void own_log_begin(OwnershipChecker* checker, OwnMoveLog* log);
+/* The caller frees log->moves. */
+void own_log_end(OwnershipChecker* checker, OwnMoveLog* log);
+
 /* Drop map entries for symbols declared at `scope_level` — call when that
  * scope exits and its Symbols are about to be freed. */
 void own_state_forget_scope(OwnershipChecker* checker, int scope_level);
@@ -144,9 +156,6 @@ bool add_mut_borrow(OwnershipChecker* checker, const char* var_name, int line);
 
 // Release borrow
 void release_borrow(OwnershipChecker* checker, const char* var_name);
-
-// Check if expression involves a move
-bool is_move_expr(Expr* expr);
 
 // Validate ownership at end of scope
 void validate_scope_end(OwnershipChecker* checker, int scope_level);

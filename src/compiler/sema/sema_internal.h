@@ -74,6 +74,8 @@ void sema_init_flags_merge(const InitFlagSnap* pre,
                            const InitFlagSnap* then_s,
                            const InitFlagSnap* else_s,
                            bool has_else);
+/* Marks what is initialized in `snap` as initialized now as well. */
+void sema_init_flags_add(const InitFlagSnap* snap);
 void sema_init_flags_free(InitFlagSnap* snap);
 bool sema_branch_diverges(Stmt* s);
 void sema_require_return(const char* name, DataType return_type, Stmt* body,
@@ -106,6 +108,10 @@ void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr);
 /* sema_stmts.c */
 void sema_analyze_block_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
+
+/* sema_exceptions.c */
+void sema_analyze_throw_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
+void sema_analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 
 /* sema_decls.c */
 bool sema_declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param);

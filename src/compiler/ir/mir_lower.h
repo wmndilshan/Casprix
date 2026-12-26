@@ -29,8 +29,23 @@ typedef struct MirLoop {
     MirBlock*       break_bb;
     MirBlock*       continue_bb;
     int             arc_depth;    /* ownership scope outside the loop body */
+    struct MirHandler* handler;   /* the try statement around the loop */
     struct MirLoop* outer;
 } MirLoop;
+
+typedef struct MirHandler MirHandler;
+typedef struct MirExceptions MirExceptions;
+
+/* What the current function does when an exception passes through it
+ * (mir_lower_exceptions.c). */
+typedef struct {
+    MirHandler* handler;       /* the innermost try statement, or NULL */
+    MirBlock*   exit;          /* returns to an unwinding caller; made on demand */
+    int         owned_base;    /* the first entry of arc_owned that belongs to it */
+    MirValueId* temps;         /* unnamed values the current expression owns */
+    int         temp_count;
+    int         temp_capacity;
+} MirUnwind;
 
 typedef struct {
     MirModule*      module;
@@ -55,12 +70,15 @@ typedef struct {
     struct {
         MirValueId   alloca_id;
         int          scope_depth;
+        MirBlock*    cleanup;      /* releases it while unwinding; made on demand */
     }*              arc_owned;
     int             arc_owned_count;
     int             arc_owned_capacity;
     int             arc_scope_depth;
 
     MirLoop*        loop;         /* the innermost loop, NULL outside of one */
+    MirUnwind       unwind;
+    MirExceptions*  exceptions;   /* NULL if the program never throws */
 
     /* True while lowering synthetic top-level entry statements. */
     bool            lowering_toplevel;
