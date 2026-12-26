@@ -1,84 +1,125 @@
 # Casprix Development Current State & Handover
 
 - **Last updated**: 2026-12-26
-- **Active branch**: `feat/mir-default-backend-phase2` (local only, not pushed)
-- **Started from**: `main` at `8cb9924`, tree `1beebaef`
+- **Active branch**: `feat/mir-default-release-readiness` (local only, not pushed)
+- **Started from**: `main` at `8c1989f`, which contains Phase T2 (pull request 24)
 - **Default backend**: legacy. `-DCASPRIX_DEFAULT_BACKEND=mir` builds a compiler
   whose default is `--native`.
 
-## Phase T2 Commits on This Branch
+## Phase T3 Commits on This Branch
 
 | Commit | Content |
 | --- | --- |
-| `81aa35a` | Interpreter: floating point |
-| `db267d7` | Static class fields on every MIR backend |
-| `0d19d67` | Closures use module variables instead of copying them |
-| `f1202c0` | `async` functions are refused on every backend |
-| `148c7c9` | Linking in one file, `native_link.c`; GUI and runtime only when needed |
-| `b7036cc` | `mir_lower.c` split: globals, arrays, control flow |
-| `1f02bdd` | Same printed text on every backend; repeated functions refused |
-| `2e1ea56` | Loop variables change together (wrong results before, see below) |
-| `bc8bebf` | Large and deeply nested programs |
-| `649f3cd` | One rule for choosing a backend; `CASPRIX_DEFAULT_BACKEND` |
-| `b9ddfbd` | Compatibility manifest, audit, and capability table as tests |
-| `f365ab4` | A test expects the new message for a repeated function |
-| `2515c52` | Measurements of the native backends |
-| `d7f4db4` | `make` works again; linking without a runtime archive |
-| `0081999` | Tests name the legacy backend where they mean it |
-| `d1e583e` | Socket functions build on Linux |
-| `2bea667` | Legacy calls to C functions with mixed arguments on Linux; GUI archives only where they work |
-| `6447851` | Audit shows error output; Linux described |
-| `6ca5611` | More time for the integer semantics test |
+| `9d91545` | `try`, `throw` and `finally` on every MIR backend; the legacy backend refuses them |
+| `e4e2b3b` | Releasing a long chain of objects does not overflow the stack |
+| `a8731d3` | Direct backend: frames of up to 64 KiB, with stack probes |
+| `38b97a5` | GUI: cards keep their size when a page is laid out again |
+| `9c9e903` | `--c-entry` with a `main` or throwing statements; lost output is reported |
+| `1e9344f` | The audit keeps the evidence of a wrong result |
+| `38b1a62` | Collector statistics and selectable policies |
+| `d3bcd3b` | What each collection policy costs |
+| `f3ca9b4` | `--arc-report` counts the retains that a pass could remove |
+| `c91feff` | Constants for neighbouring array elements become one table |
+| `f6601a3` | A message says why an executable could not be written |
+| `526c0db` | The collector waits in proportion to the last collection |
+| `fd91dc0` | Integer arithmetic is plain C where nothing has to be checked |
+| `b2252b5` | GUI programs were run with the native backend. **The tested commit** |
+| `81af7e8` | What escape analysis needs. Documentation only |
+| `388cb7d` | The audit no longer takes a program that was cut off for a success |
 
-Earlier parts of the phase (control flow, C functions, entry points, generics,
-expression functions) were merged with pull request 23.
-
+The switch of the default is prepared alone, on the local branch
+`feat/mir-default-switch`.
 ## Wrong Results Fixed
 
-A loop that changes several variables from each other, such as
-`(a, b) = (b, a + b)` written with temporaries, could give a wrong result
-without an error after optimization. Three places assigned the new values one
-after another, or freed a value too early: the interpreter, the generated C
-code, and the liveness analysis of the direct backend. Tests:
-`loop_*` in `check_control_flow.cmake`, and loop rotations in the program fuzzer.
+- `try`/`throw` with the legacy backend crashed on Windows. It is refused now, and
+  works with every other backend: `docs/architecture/exceptions.md`.
+- A linked list of about 10000 objects overflowed the stack when it was released,
+  on every backend. Tests: `long_list`, `long_list_thrown`.
+- The GUI demo lost its header and tabs after the first click, with every
+  backend. Test: `skia_layout_stability`.
 
 ## Status
 
+Tested commit: `b2252b5`, tree `6609b2a2`, from clean checkouts. The commits after
+it change documentation and the scripts in `tests/compat`, not the compiler or the
+runtime. The three tests that use those scripts ran again with `388cb7d`, on
+Windows and Linux, and passed. Every configuration has six more tests that are
+disabled: programs for the GUI without a window to open.
+
 | Area | Status | Evidence |
 | --- | --- | --- |
-| Whole suite, Windows, legacy default | PASSED at `6447851` | 231 of 231, clean checkout; 6 more are disabled |
-| Whole suite, Windows, MIR default | PASSED at `6447851` | 231 of 231, clean checkout |
-| Whole suite, Linux | PASSED at `6447851` | 231 of 231, from a clone |
-| Whole suite, Linux with ASan, LSan and UBSan | PASSED at `6447851` | 231 of 232; the last one, `compiler_native_integer_semantics`, exceeded its time limit and passed alone in 7 minutes. Leaks of legacy programs are not checked |
+| Whole suite, Windows, legacy default | PASSED | 243 of 243 |
+| Whole suite, Windows, MIR default | PASSED | 243 of 243 |
+| Interpreter with switch dispatch, Windows | PASSED | 113 of 113 tests with the label `cvm` or `vm` |
+| Whole suite, Linux, legacy default | PASSED | 243 of 243 |
+| Whole suite, Linux, MIR default | PASSED | 242 of 243 at first; the audit stopped a program that aborted, while WSL saved its crash dump. Passed with `388cb7d` |
+| Whole suite, Linux, MIR default, ASan, LSan and UBSan | PASSED | 244 of 244. Leaks of legacy programs are not checked |
+| Direct backend against spill-all | PASSED | Part of every run above: the harness, `compiler_managed_program_fuzz_*` |
 | Programs of the repository | VERIFIED | `compiler_program_compatibility`; expectations in `tests/compat/manifest.json` |
-| Language features per backend | VERIFIED | `compiler_backend_capabilities`; table in `docs/architecture/backend-capabilities.md` |
-| Speed and size | No change | `docs/benchmarks/backend-comparison.md` |
-| GUI programs | IMPLEMENTED_UNVERIFIED | They link; no test opens a window |
-| `async`, `try`/`throw` on MIR | EXPLICITLY_UNSUPPORTED | Reported errors |
+| Exceptions | VERIFIED | `compiler_exceptions`, the program fuzzer; contract in `docs/architecture/exceptions.md` |
+| GUI programs | VERIFIED by hand | The demo with `--native`: opened, typed into, three tabs, closed with exit code 0. The five test programs with a window open and close. No automatic test opens a window |
+| Speed of programs and of compiling | IMPROVED | `docs/benchmarks/native-compile-time.md` |
+| Collection policy | MEASURED, default changed | `docs/research/cycle-collection-policy.md` |
+| `async` | EXPLICITLY_UNSUPPORTED | On every backend |
 
-## Open Observation
+First runs that failed during the phase, all explained: program fuzzing of the
+direct backend (frames over 4080 bytes, now supported); `compiler_exceptions` once
+(four suspended processes from a test run that had been killed kept files open);
+two new cases of `compiler_large_programs` (the legacy backend has no static
+arrays; with spill-all the frame of 2500 branches is too large);
+`compiler_program_compatibility` under load (the empty output below on Windows, and
+on Linux an abort that took longer than 10 seconds because WSL saves a crash dump).
 
-Once, in a sanitizer build on Linux, the audit saw a `--native` program
-(`test_ranges_and_slices.cpx`) end with exit code 0 and no output. About 2500
-repetitions and five more complete audits did not show it again, and the cause
-is unknown. `runtime/print.c` ignores a failed write, which is where to look
-first. The audit prints the error output if it happens again.
+## The Empty Output: Explained
 
-## Before the Default Changes
+During Phase T2 the audit once saw a `--native` program
+(`test_ranges_and_slices.cpx`, sanitizer build on Linux) end with exit code 0 and
+no output. The cause found is in the audit, not in the compiler:
 
-`--native` compiles everything the legacy backend compiles correctly, except
-`try` and `throw` on Linux. What a
-change of default means for users:
+- `execFile` of Node closes the pipes when its time limit passes. If the program
+  has already ended with 0, because the computer was busy, the result is a success
+  with empty output.
+- It happened again on Windows under load, three times in one run: legacy and
+  native programs, 15 to 18 seconds with a limit of 10. All 20 repeats of the same
+  executables were right.
+- A program of three lines shows the same on Windows and Linux.
+- `tests/compat/run_program.js` replaces it, with the test `compat_run_program`.
 
-1. Compiling takes about 1.1 s for a small program instead of 0.3 s. GCC is
-   needed either way: the legacy backend uses it to link. NASM is not needed
-   any more.
-2. Programs with `try`/`throw` are refused. With the legacy backend they crash
-   on Windows but **work on Linux**, so Linux users would lose them unless they
-   pass `--legacy-backend`.
-3. A closure that captures a variable changed later is refused. The legacy
+The first case left no evidence, not even its duration, so that it had this cause
+is likely and not proven. 96,700 runs of that program on Linux in this phase were
+right (33,850 of them with sanitizers).
+
+## Default Backend
+
+The default is still legacy on this branch. The conditions for changing it:
+
+| Condition | State |
+| --- | --- |
+| Programs of the repository run correctly | Yes |
+| Exceptions on Linux | Yes, on every MIR backend |
+| GUI on Windows | Yes, checked by hand |
+| Whole suites with the MIR default, Windows and Linux | Yes |
+| Sanitizers with the MIR default | Yes, no findings |
+| The empty output | Reproduced and fixed: a fault of the audit |
+| No silent change of backend | Yes, `compiler_backend_selection` |
+| Runtime archives | Yes, `compiler_runtime_packaging`, `compiler_native_libraries` |
+| Managed memory | Yes: `unreclaimed=0` in every managed test and both fuzzers |
+| Compile time | Measured; the remaining cost is below |
+
+What users notice when it changes:
+
+1. Compiling a small program on Windows takes about 1 s instead of 0.25 s, almost
+   all of it the virus scanner looking at GCC. On Linux it is 0.38 s against
+   0.33 s.
+2. The four benchmark programs run 1.1 to 4 times faster on Windows, and array
+   accesses are checked.
+3. `try`, `throw`, static arrays and other features work without an option.
+4. A closure that captures a variable changed later is refused. The legacy
    backend gives a wrong result.
-4. GUI programs (Windows only) have to be opened once by a person.
+5. NASM is not needed any more; GCC still is.
+
+`--legacy-backend` selects the old backend as before, and
+`-DCASPRIX_DEFAULT_BACKEND=legacy` builds a compiler with the old default.
 
 ## Decisions
 
@@ -104,11 +145,27 @@ Part 6 of `docs/architecture/memory-management.md` and the tables of
   runtime (AI functions) do not link. The error names the missing functions.
 - The runtime does not detect use from several threads.
 
+## Files Left Alone
+
+These files in the working tree are not part of the project and were not made in
+this phase. They are not committed and not ignored; the owner decides:
+
+- `cycle`, `fields`, `fresh`, `ret`, `share`, `fixture_cvm_scalar_semantics`: Linux
+  executables of old tests. Nothing refers to them; they can be built again.
+- `fixture_cvm_scalar_semantics.c`, `tmp_hl.c`: C code an old compiler generated.
+- `tmp_mir_native_add.cpx`: an example of five lines.
+- `tests/runtime_local/` (15 MB), `docs/research/phase0_architecture_audit/`,
+  `docs/research/phase1_compiler_correctness/`: results and reports of earlier phases.
+
 ## Next Action
 
-1. Decide about the default backend (the change is one line in `CMakeLists.txt`).
-2. Phase U, reference counting: `docs/research/arc-optimization-roadmap.md`,
-   starting with measurements (U0).
+1. Owner: review and merge this branch, then decide about `feat/mir-default-switch`.
+2. Owner: decide about the files above.
+3. Phase U: join chains of blocks in `simplify_cfg`, then steps U2 and U3 of
+   `docs/research/arc-optimization-roadmap.md`.
+
+Work trees `build/scratch/base` and build directories `build/fin_*` belong to the
+tests above and can be removed.
 
 ## Reproduction Commands
 
