@@ -177,8 +177,8 @@ IfStmt           = "if" Expr Block [ "else" ( IfStmt | Block ) ] ;
 WhileStmt        = "while" Expr Block ;
 ForStmt          = "for" Ident "in" Expr Block ;
 LoopStmt         = "loop" Block ;
-TryStmt          = "try" Block { CatchClause } [ FinallyClause ] ;
-CatchClause      = "catch" "(" Ident ":" Type ")" Block ;
+TryStmt          = "try" Block { CatchClause } [ FinallyClause ] ;   (* at least one of them *)
+CatchClause      = "catch" "(" [ Ident ":" Ident ] ")" Block ;       (* a class; none: everything *)
 FinallyClause    = "finally" Block ;
 ```
 

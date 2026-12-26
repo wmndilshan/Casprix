@@ -74,6 +74,7 @@ void cli_print_usage(const char* program_name) {
     printf("  --dump-ast            Display abstract syntax tree\n");
     printf("  --dump-symbols        Display symbol table after analysis\n");
     printf("  --dump-mir            Display MIR after lowering\n");
+    printf("  --arc-report          Count the retains that a reference counting pass could remove\n");
     printf("  --dump-all            Display all intermediate representations\n");
     printf("  --step                Step through compilation phases\n");
     printf("  --parse-only          Stop after parsing (no codegen)\n");
@@ -175,6 +176,10 @@ int cli_parse_args(int argc, char* argv[], const char** input_file) {
         else if (strcmp(argv[i], "--dump-mir") == 0) {
             g_config.dump_mir = true;
             g_config.use_mir  = true;
+        }
+        else if (strcmp(argv[i], "--arc-report") == 0) {
+            g_config.arc_report = true;
+            g_config.use_mir    = true;
         }
         else if (strcmp(argv[i], "--native") == 0 || strcmp(argv[i], "--aot") == 0) {
             if (!choose_backend(&backend, "--native")) return 64;

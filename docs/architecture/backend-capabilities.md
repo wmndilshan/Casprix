@@ -52,11 +52,10 @@ interpreter. **Bold**: a defect of the legacy backend that gives no useful error
 | Closures that outlive their function | yes | yes | yes | yes | yes | refused |
 | Capture of a variable changed later | refused | refused | refused | refused | refused | **wrong result** |
 | C functions | yes | yes | yes | refused | refused | yes |
-| try and throw | refused | refused | refused | refused | refused | **crashes** |
+| try and throw | yes | yes | yes | yes | yes | refused |
 | async and await | refused | refused | refused | refused | refused | refused |
 
-The table is from Windows. On Linux one cell differs: `try` and `throw` work
-with the legacy backend.
+The table is the same on Windows and Linux.
 
 To make the table again, from the repository root:
 
@@ -69,12 +68,11 @@ node tests/compat/capabilities.js --compiler build/dev/casprix --markdown \
 
 | Limit | Where |
 | --- | --- |
-| Frames up to 4080 bytes | direct x86-64 |
+| Frames up to 65,520 bytes | direct x86-64 |
 | 32 loops inside each other | legacy |
 | 512 active calls | `--execute` |
-| Time in the C compiler | `--native`: at `-O2`, GCC needs about 40 s for one array literal of 2000 elements, and over 30 s for 36 loops inside each other |
 
-The first three are reported errors. `compiler_large_programs` compiles
+These are reported errors. `compiler_large_programs` compiles
 functions with thousands of statements, deep nesting and many parameters.
 
 ## Classification
@@ -83,13 +81,13 @@ functions with thousands of statements, deep nesting and many parameters.
 | --- | --- | --- |
 | `--native` | VERIFIED | Every program of the repository that is valid runs with the expected result |
 | `--execute`, both forms | VERIFIED_WITH_LIMITATIONS | Cannot call C functions |
-| direct, both forms | VERIFIED_WITH_LIMITATIONS | No floating point; frames up to 4080 bytes |
+| direct, both forms | VERIFIED_WITH_LIMITATIONS | No floating point; frames up to 65,520 bytes |
 | `--emit-c` | VERIFIED through `--native` | The same generated code |
-| legacy | FAILING for structs, fixed arrays, bounds checks and exceptions on Windows | Kept working for what it does, not extended; leaks some temporaries |
-| GUI programs | IMPLEMENTED_UNVERIFIED | Windows only. They compile and link; no test opens a window. Elsewhere the driver reports that there is no GUI runtime |
+| legacy | FAILING for structs, fixed arrays and bounds checks | Kept working for what it does, not extended; leaks some temporaries |
+| GUI programs | VERIFIED by hand | Windows only. The demo in `examples/gui` was opened, typed into and clicked through with `--native` in December 2026, and looks the same with the legacy backend. The tests only link GUI programs and check the layout without a window. A page taller than the window squeezes the header. Elsewhere the driver reports that there is no GUI runtime |
 | `--jit` | EXPLICITLY_UNSUPPORTED | Reports that it cannot lower the program |
 | `async`, `await` | EXPLICITLY_UNSUPPORTED | Checked by the front end; no backend implements them |
-| `try`, `throw` | EXPLICITLY_UNSUPPORTED on MIR | With the legacy backend they work on Linux and crash on Windows |
+| `try`, `throw` | VERIFIED on MIR, EXPLICITLY_UNSUPPORTED on legacy | [Exceptions](exceptions.md). The legacy code for them overwrote its own stack frame and was removed |
 
 ## Whole Programs
 

@@ -38,6 +38,7 @@ typedef struct {
     bool            dump_ast;
     bool            dump_symbols;
     bool            dump_mir;
+    bool            arc_report;
     bool            dump_all;
     bool            step_mode;
     bool            parse_only;

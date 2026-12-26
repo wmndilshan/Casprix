@@ -379,6 +379,8 @@ MirValueId mir_lower_array_literal(MirLowerCtx* ctx, Expr* expr) {
      * Length-driven native_array / CVM scanning removes the 64-offset cap. */
     MirValueId storage = mir_build_array_alloc(&ctx->builder, count, elem_size,
                                                is_managed);
+    int mark = mir_lower_temp_mark(ctx);
+    mir_lower_temp_push(ctx, storage);
     MirValueId length_ptr = mir_build_get_field_ptr(&ctx->builder, storage, 1);
     MirValueId length = mir_build_const_int(&ctx->builder, count, int_type);
     mir_build_store(&ctx->builder, length_ptr, length);
@@ -396,6 +398,7 @@ MirValueId mir_lower_array_literal(MirLowerCtx* ctx, Expr* expr) {
         }
         mir_build_store(&ctx->builder, ptr, val);
     }
+    mir_lower_temp_pop_to(ctx, mark);
     return storage;
 }
 

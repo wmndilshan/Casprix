@@ -64,12 +64,14 @@ static void enter_function(MirLowerCtx* ctx, MirFunction* func, FunctionScope* s
     ctx->arc_scope_depth = 0;
     ctx->loop = NULL;
     ctx->lowering_toplevel = false;
+    (void)mir_lower_begin_unwind(ctx); /* leave_function restores the old state */
     mir_builder_init(&ctx->builder, ctx->module, func);
     mir_builder_set_block(&ctx->builder, mir_function_add_block(func, "entry"));
 }
 
 static void leave_function(MirLowerCtx* ctx, FunctionScope* scope) {
     int errors = ctx->error_count;
+    mir_lower_end_unwind(ctx, scope->saved.unwind);
     free(ctx->var_map);
     free(ctx->arc_owned);
     *ctx = scope->saved;
@@ -290,6 +292,7 @@ MirValueId mir_lower_function_reference(MirLowerCtx* ctx, const Expr* expr) {
         enter_function(ctx, code, &scope);
         for (int i = 0; i < count; i++) args[i] = code->params[i + 1].value_id;
         value = mir_build_call(&ctx->builder, symbol->name, args, count, result);
+        if (!symbol->is_extern) mir_lower_check_call(ctx);
         for (int i = 0; symbol->is_extern && i < count; i++)
             if (mir_lower_type_is_arc_class(ctx, symbol->param_types[i],
                                             function_param_class(symbol, i)))
@@ -318,6 +321,7 @@ MirValueId mir_lower_closure_call(MirLowerCtx* ctx, Expr* expr) {
     MirValueId code;
     MirValueId value;
     bool held;
+    int mark;
 
     if (!type || type->base != TYPE_FUNC) {
         mir_lower_error(ctx, "call through a value without a function signature");
@@ -328,6 +332,8 @@ MirValueId mir_lower_closure_call(MirLowerCtx* ctx, Expr* expr) {
     /* The object must survive its own call. */
     object = mir_lower_expr(ctx, call->callee);
     held = mir_lower_hold(ctx, call->callee, object);
+    mark = mir_lower_temp_mark(ctx);
+    if (held) mir_lower_temp_push(ctx, object);
 
     mir_lower_call_args(ctx, call->arguments, call->arg_count, &sig, 1, &args);
     args.args[0] = object;
@@ -343,7 +349,8 @@ MirValueId mir_lower_closure_call(MirLowerCtx* ctx, Expr* expr) {
                                       mir_type_ptr(ctx->module, code_type)),
         code_type);
     value = mir_build_call_indirect(&ctx->builder, code, args.args, args.count, result);
-    mir_lower_release_temps(ctx, &args);
+    mir_lower_finish_call(ctx, &args);
+    mir_lower_temp_pop_to(ctx, mark);
     if (held) mir_build_arc_release(&ctx->builder, object);
     return value;
 }

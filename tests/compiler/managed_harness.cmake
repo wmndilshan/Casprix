@@ -120,8 +120,10 @@ function(managed_case name source expect)
         endif()
         managed_native_cell("${name} direct O${level}" "${base}_direct" "${input}"
             "${expect}" 0 --mir-native-direct ${opt})
-        managed_native_cell("${name} spill-all O${level}" "${base}_spill" "${input}"
-            "${expect}" 1 --mir-native-direct ${opt})
+        if(NOT "NO_SPILL" IN_LIST ARGN) # The frame would be too large
+            managed_native_cell("${name} spill-all O${level}" "${base}_spill" "${input}"
+                "${expect}" 1 --mir-native-direct ${opt})
+        endif()
     endforeach()
 endfunction()
 

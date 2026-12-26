@@ -57,8 +57,10 @@ and `src/compiler/ir/mir_x86_64_direct.c`):
   - Spill slots below callee-saved saves.
   - Max PHI temporary slots and outgoing call argument marshal slots.
   - Addressable `MIR_ALLOCA` objects below SSA/PHI/marshal slots.
-- Guard-page limit: `MIR_X86_64_DIRECT_FRAME_LIMIT` = `4080` bytes
-  (`src/compiler/ir/mir_x86_64_direct.h:15`).
+- Largest frame: `MIR_X86_64_DIRECT_FRAME_LIMIT` = 65,520 bytes
+  (`src/compiler/ir/mir_x86_64_direct.h`). The prologue touches every page of a
+  frame larger than 4 KiB before it moves `rsp`, so that no frame steps over the
+  guard page.
 - ABI descriptor (`DIRECT_HOST_ABI` in
   `src/compiler/ir/mir_x86_64_direct_frame.c:14-22`):
   - Windows x64 (`win64`): 4 reg args (`rcx`, `rdx`, `r8`, `r9`), 32B shadow
@@ -138,6 +140,10 @@ typedef struct ArcHeader {
   `arc.c:199-208`), the suspect buffer, and class metadata intern lists are
   not locked — the runtime is **not** fully thread-safe.
 
+- Destroying an object can destroy the objects it refers to, and so on. The
+  dead objects wait in a list (`next_dead`, in place of `cycle_clear`) and the
+  outermost release destroys them, so the depth of a structure does not matter.
+
 ### 2.5 Public Release Contract vs. Low-Level Primitive
 
 - **Low-level primitive** (`arc_release` / `arc_release_survived` in
@@ -191,10 +197,11 @@ Synchronous Bacon-Rajan style trial-deletion collector:
    decrement).
 5. **Collect**: white objects (or `strong_count == 0`) run `cycle_clear`
    then `arc_cycle_collect`.
-6. Both CVM and `native_class.c` configure `collection_threshold = 1` so
-   cycles are reclaimed promptly on release. After four fruitless collections
-   in a row the effective threshold grows, and it returns to 1 when a
-   collection frees something. Program exit runs a final collection.
+6. The CVM and compiled programs use the same policy
+   (`cycle_gc_program_config`): one suspect is enough while the graph is small.
+   Program exit runs a final collection. The policies, their costs and
+   `CASPRIX_GC_POLICY` are described in
+   [cycle-collection-policy.md](../research/cycle-collection-policy.md).
 7. Destructors run by a collection can buffer new suspects. `collect_pass`
    handles the entries present at its start, and `cycle_gc_collect` repeats it
    until the buffer is empty.
@@ -986,7 +993,7 @@ The compiler rejects these unless the entry says otherwise:
 - Returning a slice, from any function. A slice does not own its array, and the
   language has no way to say which argument a returned slice borrows from. A
   caller could not know what to keep alive.
-- Direct x86-64 frames larger than 4080 bytes, and floating point there.
+- Direct x86-64 frames larger than 65,520 bytes, and floating point there.
 - Class names beginning with `$` or `_` on direct x86-64.
 - Owning slice views and dynamic array resizing.
 - Resurrection inside destructors. **Not detected.**

@@ -194,6 +194,25 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/android/test_text_input_states.c" AND
     add_test(NAME android_test_text_input_states COMMAND android_test_text_input_states)
 endif()
 
+# Layout engine, without a window: the drawing calls are stubs.
+add_executable(skia_layout_stability
+    skia/test_layout_stability.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/scene_graph.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/widgets.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/layout.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/events.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/style.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/animation.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/text.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/android/a11y_skia_stub.c
+)
+target_include_directories(skia_layout_stability PRIVATE
+    ${CMAKE_SOURCE_DIR}/runtime/skia
+    ${CMAKE_SOURCE_DIR}/runtime
+)
+target_link_libraries(skia_layout_stability PRIVATE m)
+add_test(NAME skia_layout_stability COMMAND skia_layout_stability)
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/android/test_android_runtime.c")
     add_executable(android_test_runtime
         android/test_android_runtime.c
@@ -610,13 +629,13 @@ if(BUILD_COMPILER AND TARGET casprix)
 
     foreach(cpx_test ${CPX_TESTS})
         get_filename_component(test_name ${cpx_test} NAME_WE)
-        # Files without an entry point are not programs, and only the legacy
-        # backend compiles try and throw. Everything else uses the default.
+        # Files without an entry point are not programs, and the legacy backend
+        # refuses try and throw. Everything else uses the default.
         set(_mode)
         if(test_name MATCHES "^test_(array_lower|class|class_semi)$")
             set(_mode --check-only)
         elseif(test_name STREQUAL "test_try_catch")
-            set(_mode --legacy-backend)
+            set(_mode --native)
         endif()
         add_test(
             NAME compiler_${test_name}
@@ -644,6 +663,14 @@ if(BUILD_COMPILER AND TARGET casprix)
             -DSOURCE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/compiler/fixture_c_entrypoint.cpx
             -DOUTPUT_BASE=${CMAKE_BINARY_DIR}/ctest/c_entrypoint
             -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_c_entrypoint.cmake
+    )
+
+    add_test(
+        NAME compiler_arc_report
+        COMMAND ${CMAKE_COMMAND}
+            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/arc_report
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_arc_report.cmake
     )
 
     add_test(
@@ -945,11 +972,12 @@ if(BUILD_COMPILER AND TARGET casprix)
     add_managed_regression(entry_point        check_entry_point.cmake        4)
     add_managed_regression(generics           check_generics.cmake           7)
     add_managed_regression(floats             check_floats.cmake             2)
-    add_managed_regression(large_programs     check_large_programs.cmake     4)
+    add_managed_regression(large_programs     check_large_programs.cmake     6)
     add_managed_regression(static_fields      check_static_fields.cmake      5)
     add_managed_regression(inheritance        check_inheritance.cmake        5)
     add_managed_regression(temporaries        check_temporaries.cmake        4)
     add_managed_regression(print              check_print.cmake              1)
+    add_managed_regression(exceptions         check_exceptions.cmake         8)
     add_managed_regression(slice_lifetime     check_slice_lifetime.cmake     5)
     add_managed_regression(explicit_ownership check_explicit_ownership.cmake 4)
 
@@ -1009,6 +1037,10 @@ if(BUILD_COMPILER AND TARGET casprix)
                     --compiler $<TARGET_FILE:casprix>)
             set_tests_properties(compiler_backend_capabilities PROPERTIES
                 TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend")
+            add_test(NAME compat_run_program
+                COMMAND ${CASPRIX_NODE} ${CMAKE_SOURCE_DIR}/tests/compat/test_run_program.js)
+            set_tests_properties(compat_run_program PROPERTIES
+                TIMEOUT 300 LABELS "driver;compat")
             add_test(NAME compiler_program_compatibility
                 COMMAND ${CASPRIX_NODE} ${CMAKE_SOURCE_DIR}/tests/compat/audit.js
                     --compiler $<TARGET_FILE:casprix>)

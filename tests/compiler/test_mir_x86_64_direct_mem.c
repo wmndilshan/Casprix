@@ -889,7 +889,7 @@ static int frame_fits(int n, int with_call) {
 
 static int largest_object(int with_call) {
     int lo = 1;
-    int hi = 8000;
+    int hi = 2 * (int)MIR_X86_64_DIRECT_FRAME_LIMIT;
     int best = 0;
     while (lo <= hi) {
         int mid = lo + (hi - lo) / 2;
@@ -908,7 +908,7 @@ static void test_frames(void) {
     int called = largest_object(1);
     printf("memory frame bytes plain=%d with-call=%d abi=%s\n",
            plain, called, mir_x86_64_direct_host_abi()->name);
-    CHECK(plain > 1000 && called > 1000 && called <= plain);
+    CHECK(plain > 60000 && called > 60000 && called <= plain);
     /* Windows reserves 32-byte shadow for a register-only call.
      * System V reserves nothing for that call, so the object limit matches. */
     if (mir_x86_64_direct_host_abi()->shadow_bytes > 0)

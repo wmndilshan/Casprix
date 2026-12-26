@@ -38,3 +38,6 @@ Before / after:
 
 Compiling one function with 2500 statements took 35 s before and about 2.2 s
 after.
+
+Later changes made the `--native` programs faster: see
+[Compile time of `--native`](native-compile-time.md).

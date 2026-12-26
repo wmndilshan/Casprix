@@ -259,8 +259,11 @@ SGSize sg_layout_measure(SGNode* node, SGConstraints constraints) {
                 break;
 
             default: /* SG_LAYOUT_NONE — children positioned manually */
-                content_w = maxf(content_w, child->bounds.x + cw);
-                content_h = maxf(content_h, child->bounds.y + ch);
+                /* The local offset, as in arrange_none. child->bounds holds the
+                 * window position of the last layout: measuring with it would
+                 * make the container grow on every relayout. */
+                content_w = maxf(content_w, child->transform.tx + cw);
+                content_h = maxf(content_h, child->transform.ty + ch);
                 break;
         }
         child_idx++;

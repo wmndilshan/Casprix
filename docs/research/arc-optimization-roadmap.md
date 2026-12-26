@@ -1,7 +1,7 @@
 # Phase U Roadmap: Ownership-Aware ARC Optimization
 
-Design only. Nothing here is implemented. It says what the compiler emits
-today, which operations are redundant, what proves that they are, and in which
+No pass here is implemented. Steps U0 and U1, the measurements, are. This page
+says what the compiler emits today, which operations are redundant, what proves that they are, and in which
 order to build the passes.
 
 ## 1. Where Reference Counting Comes From
@@ -35,10 +35,10 @@ its reference, and both operations would go.
 
 ## 2. The Cost That Matters First
 
-`native_class.c` sets `collection_threshold = 1`. A release that leaves an object
-alive makes it a cycle suspect and starts a collection at once. So a redundant
-retain/release pair on an object with managed fields costs a graph traversal, not
-two counter updates. Removing pairs and collecting less often help the same
+A release that leaves an object alive makes it a cycle suspect, and while the
+graph is small it starts a collection at once. So a redundant retain/release pair
+on an object with managed fields can cost a graph traversal, not two counter
+updates. Removing pairs and collecting less often help the same
 programs, and each hides the effect of the other in a benchmark. Measure them
 separately.
 
@@ -46,16 +46,35 @@ separately.
 
 ### U0. Measure
 
-Add static and dynamic counts of retains, releases, suspects and collections to
-the statistics that `CASPRIX_NATIVE_ARC_STATS` and `CASPRIX_CVM_ARC_STATS`
-print. Fix a set of programs: lists, trees, closures, arrays, dispatch, strings.
+Done. `CASPRIX_NATIVE_ARC_STATS=2` and `CASPRIX_CVM_ARC_STATS=2` print what
+happened at run time. `--arc-report` prints what a pass could do about each
+retain, looking at one block at a time (`mir_arc_report.c`):
+
+| Class | Meaning | Repository programs | Generated programs |
+| --- | --- | ---: | ---: |
+| `adjacent` | Released again before anything can notice | 0 | 280 |
+| `handover` | Released after its only use, an argument of a call | 177 | 227 |
+| `borrow` | Only read until the release, across stores or calls | 0 | 85 |
+| `kept` | Used in another way before the release | 17 | 1207 |
+| `throwing` | As `handover`, but the block ends with an exception test | 0 | 1454 |
+| `crossing` | Released in another block, or by somebody else | 62 | 4880 |
+| All retains | | 256 | 8133 |
+
+Measured at `-O2`: the repository programs are `examples` and
+`tests/compiler/conformance`, the generated ones 60 files of the program fuzzer
+and the exception tests. Two conclusions: U3 alone is worth it for ordinary
+programs, and as soon as a program throws, a pass that stays in one block reaches
+almost nothing.
+
+Part of `crossing` is only an artifact: `simplify_cfg` does not join a block to
+its only predecessor, so inlined bodies and calls whose exception test was
+removed leave chains of blocks. Joining them first makes the block-local steps
+reach further.
 
 ### U1. Collection threshold
 
-Start a collection after N suspects and always at exit. Programs then keep
-garbage a little longer, so tests that observe the moment of reclamation need
-the threshold of 1 as an option. The graph fuzzer compares only after an explicit
-collection and works unchanged.
+Done. The policies and their costs are in
+[cycle-collection-policy.md](cycle-collection-policy.md).
 
 ### U2. Ownership facts for each function
 
@@ -98,9 +117,25 @@ method in the slot qualifies.
 ### U6. Objects on the stack
 
 Only after U2 to U5 are stable. An object qualifies if it does not escape, is not
-in a cycle, and has a fixed size. Direct x86-64 frames are limited to 4,080
-bytes. The cycle collector must never see such an object: it would read an
-`ArcHeader` that is not there.
+in a cycle, and has a fixed size. Direct x86-64 frames are limited to 65,520
+bytes. The cycle collector must never see such
+an object: it would read an `ArcHeader` that is not there. A thrown object always
+escapes, and so does everything it refers to.
+
+What has to exist first:
+
+| Prerequisite | Today | Missing |
+| --- | --- | --- |
+| Capture summary of each function: does a parameter reach a field, a module variable, a closure, the return value or a throw | `direct_cap_lookup`, for the direct backend | The same as a MIR analysis, to a fixed point over recursive calls |
+| Contracts for functions without a body | An `extern` parameter is lent | A list of runtime functions that keep an argument |
+| Dispatched calls | `direct_dispatched_arg_retained` looks at all methods of a slot | Use in every summary; an unknown receiver captures |
+| Closures | Captures are by value and retain | Whether the closure itself escapes; if so, all captures do |
+| Module variables and static fields | A store is a MIR instruction | Nothing: every such store is an escape |
+| String literals | Each use allocates a new counted string (`casprix_native_str_from_cstr`) | Permanent strings: one static object for each literal, with a flag that retain and release respect. Saves the allocation without any escape analysis |
+| Fields as separate values | `mem2reg` handles variables only | Needs that no address of the object is left; this removes the allocation without a stack object |
+
+Replacing an object by its fields is the better first step: it needs no header on
+the stack and nothing for the collector to avoid.
 
 ## 4. Rules for Every Step
 
@@ -116,7 +151,34 @@ bytes. The cycle collector must never see such an object: it would read an
 - Order of destruction can change. The language has no user-defined destructors,
   so this is not observable now. If it gets them, U3 to U5 have to be reviewed.
 
-## 5. Safety Net
+## 5. Exceptions
+
+An exception adds edges to the CFG but no hidden control flow: a call that can
+throw is followed by a load of `__casprix.exception_id` and a branch. The normal
+edge goes on, the other one enters the cleanup chain
+([exceptions.md](../architecture/exceptions.md)). What follows for each step:
+
+- **U2** needs nothing special. The analysis runs over ordinary blocks, and a
+  value that is released in a cleanup block is simply used there.
+- **U3** has to remove the release on *both* edges. `retain x; call f(x); test`
+  has one release of `x` in the normal continuation and one in the cleanup chain.
+  The callee takes over the reference also when it throws, because it releases
+  its owned parameters while unwinding. If only the normal release were removed,
+  the exceptional path would release twice.
+- Cleanup blocks are shared. The block that releases `x` may be entered from
+  several calls, and only one of them hands `x` over. The usual answer is to
+  store null in the slot, as `move` does today: releasing null does nothing. The
+  alternative is to split the chain at that block, which costs code.
+- **U4** ends every range at a call that can throw, unless the other holder also
+  survives the cleanup chain. A local variable does not: it is released there.
+- **U5** is safe across exceptions, since a lent parameter is released by the
+  caller on both edges anyway.
+- The exception in flight is owned by a module variable. A pass must treat it as
+  one: any call may take it or replace it.
+- Order: the verifier checks ownership along both edges after every pass, so a
+  mistake here fails to compile and does not reach a program.
+
+## 6. Safety Net
 
 | Check | Finds |
 | --- | --- |

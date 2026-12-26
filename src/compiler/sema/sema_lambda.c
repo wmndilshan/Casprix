@@ -30,6 +30,11 @@ static const Expr* find_returned_value(const Stmt* stmt) {
             for (int i = 0; !found && i < stmt->as.match_stmt.arm_count; i++)
                 found = find_returned_value(stmt->as.match_stmt.arms[i].body);
             return found;
+        case STMT_TRY:
+            found = find_returned_value(stmt->as.try_stmt.try_body);
+            for (int i = 0; !found && i < stmt->as.try_stmt.catch_count; i++)
+                found = find_returned_value(stmt->as.try_stmt.catches[i].body);
+            return found;
         default:
             return NULL;
     }
@@ -153,6 +158,7 @@ void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     DataType* prev_lambda_return_type = analyzer->current_lambda_return_type;
     bool prev_in_function = analyzer->in_function;
     int prev_loop_depth = analyzer->loop_depth;
+    bool prev_in_finally = analyzer->in_finally;
     const Expr* result = NULL;
     OwnStateSnapshot outer_moves;
 
@@ -163,6 +169,7 @@ void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     analyzer->current_lambda_return_type = &lambda->return_type;
     analyzer->in_function = true;
     analyzer->loop_depth = 0;
+    analyzer->in_finally = false;
     /* The body works on the closure's own copies: moving one out does not move
      * the binding it was captured from. */
     own_state_snapshot(&analyzer->memory->ownership, &outer_moves);
@@ -203,6 +210,7 @@ void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     analyzer->current_lambda_return_type = prev_lambda_return_type;
     analyzer->in_function = prev_in_function;
     analyzer->loop_depth = prev_loop_depth;
+    analyzer->in_finally = prev_in_finally;
 
     /* The declared type names the result's class only when written out; the
      * returned expression knows it, and knows nested signatures too. */

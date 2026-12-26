@@ -17,10 +17,10 @@
  * than expected also counts as a difference, so that the table stays true.
  */
 'use strict';
-const { execFile } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const runProgram = require('./run_program');
 
 const BOX = `class Box { mut v: int
  mut next: Box }
@@ -125,7 +125,7 @@ func main() -> int { let f = mk(10)
  return f(8) }` },
     { name: 'C functions', expect: all('refused', 'cvm', 'cvm-switch'), source: `extern func strlen(s: string) -> int
 func main() -> int { return strlen("abc") + 15 }` },
-    { name: 'try and throw', expect: { legacy: process.platform === 'win32' ? 'broken' : 'ok', ...all('refused', ...MIR) }, source: `class E { mut c: int }
+    { name: 'try and throw', expect: { legacy: 'refused' }, source: `class E { mut c: int }
 func f(x: int) -> int { if x > 1 { throw new E() }
  return x }
 func main() -> int { mut r: int = 0
@@ -136,15 +136,9 @@ async func g() -> int { return await f() }
 func main() -> int { return 18 }` },
 ];
 
-function run(file, args, env) {
-    return new Promise(resolve => {
-        const child = execFile(file, args, { timeout: 60000, windowsHide: true, env: { ...process.env, ...env } },
-            (error, stdout, stderr) => resolve({
-                code: error ? (error.killed ? 'timeout' : error.code ?? error.signal) : 0,
-                stdout: stdout.replace(/\r/g, '').replace(/^  Prepared MIR:.*\n/m, ''), stderr,
-            }));
-        child.stdin.end();
-    });
+async function run(file, args, env) {
+    const result = await runProgram(file, args, 60000, { env: { ...process.env, ...env } });
+    return { ...result, stdout: result.stdout.replace(/\r/g, '').replace(/^  Prepared MIR:.*\n/m, '') };
 }
 
 // The legacy backend leaks some temporaries (documented); a sanitizer build

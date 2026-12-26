@@ -513,6 +513,7 @@ int           mir_module_add_global(MirModule* module, const char* name,
 int           mir_module_find_global(MirModule* module, const char* name);
 /* The entry for `name`, created with only its name filled in if missing. */
 MirClass*     mir_module_class(MirModule* module, const char* name, bool* is_new);
+bool          mir_module_has_class(const MirModule* module, const char* name);
 int           mir_module_add_string(MirModule* module, const char* str);
 
 /* Type constructors (interned) */
@@ -551,6 +552,8 @@ const char* mir_type_name(MirType* t);
 MirBlock*   mir_function_add_block(MirFunction* func, const char* label);
 /* Takes back an empty block that nothing branches to, and renumbers the rest. */
 void        mir_function_discard_block(MirFunction* func, MirBlock* block);
+/* Removes one edge from `pred` and what the phis of `block` take from it. */
+void        mir_block_remove_pred(MirBlock* block, MirBlock* pred);
 MirValueId  mir_function_new_value(MirFunction* func, MirType* type);
 MirType*    mir_function_value_type(MirFunction* func, MirValueId id);
 

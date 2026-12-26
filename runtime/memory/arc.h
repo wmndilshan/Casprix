@@ -103,7 +103,10 @@ typedef struct ArcHeader {
     ArcColor color;                // Color for cycle collection
     arc_destructor_fn destructor;  // Optional custom destructor
     arc_scan_fn scanner;           // Optional field scanner for cycle detection
-    arc_cycle_clear_fn cycle_clear; /* Optional white-set edge breaker */
+    union {
+        arc_cycle_clear_fn cycle_clear; /* Optional white-set edge breaker */
+        struct ArcHeader* next_dead;    /* Once dead: the next one to destroy */
+    };
 } ArcHeader;
 
 // Weak reference handle
@@ -209,10 +212,15 @@ typedef struct {
     size_t weak_refs_created;    // Total weak refs created
     size_t weak_upgrades;        // Successful weak upgrades
     size_t weak_upgrade_fails;   // Failed weak upgrades (object dead)
+    size_t peak_objects;         // Most objects alive at once
+    size_t peak_bytes;           // Most bytes alive at once
 } ArcStats;
 
 // Get current ARC statistics
 ArcStats arc_get_stats(void);
+
+// Bytes in live objects now
+size_t arc_live_bytes(void);
 
 // Reset statistics counters
 void arc_reset_stats(void);

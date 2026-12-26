@@ -38,6 +38,7 @@ void mir_lower_own_slot(MirLowerCtx* ctx, MirValueId alloca_id) {
     }
     ctx->arc_owned[ctx->arc_owned_count].alloca_id = alloca_id;
     ctx->arc_owned[ctx->arc_owned_count].scope_depth = ctx->arc_scope_depth;
+    ctx->arc_owned[ctx->arc_owned_count].cleanup = NULL;
     ctx->arc_owned_count++;
 }
 

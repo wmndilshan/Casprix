@@ -69,11 +69,6 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         if (decl->type == TYPE_STATIC_ARRAY)
             sema_coerce_static_array_literal(decl->type_info, decl->initializer);
 
-        // If this is a move expression, mark the source variable as moved
-        if (is_move_expr(decl->initializer)) {
-            mark_moved(&analyzer->memory->ownership, decl->initializer->as.variable.name, stmt->line);
-        }
-
         /* A capturing lambda with mutable captures may be bound to a let/mut:
          * mutated captures are bound by reference in codegen so writes inside
          * the lambda reach the original variable. UNCHECKED SAFETY (v1): the
@@ -296,11 +291,6 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         assign->target->data_type == TYPE_STATIC_ARRAY) {
         Symbol* array = lookup_symbol(analyzer->symbols, assign->target->as.variable.name);
         sema_coerce_static_array_literal(array ? array->array_type_info : NULL, assign->value);
-    }
-
-    // If this is a move expression, mark the source variable as moved
-    if (is_move_expr(assign->value)) {
-        mark_moved(&analyzer->memory->ownership, assign->value->as.variable.name, stmt->line);
     }
 
     sema_check_assigned_type(analyzer, assign->target, assign->value);
@@ -866,46 +856,17 @@ static void analyze_match_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 }
 
-/* ─── throw statement ─── */
-static void analyze_throw_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
-    ThrowStmt* th = &stmt->as.throw_stmt;
-    if (!th->value) {
-        report_semantic_error(stmt->line, stmt->column, "throw: missing value expression");
-        return;
-    }
-    sema_analyze_expr(analyzer, th->value);
-    if (th->value->data_type == TYPE_VOID) {
-        report_type_error(stmt->line, stmt->column, "thrown value cannot be void");
-    }
-}
-
-/* ─── try / catch / finally ─── */
-static void analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
-    TryStmt* t = &stmt->as.try_stmt;
-
-    if (t->try_body) sema_analyze_stmt(analyzer, t->try_body);
-
-    for (int i = 0; i < t->catch_count; i++) {
-        enter_scope(analyzer->symbols, &analyzer->scope_depth);
-        /* Bind exception variable if named  */
-        if (t->catches[i].exception_var) {
-            add_symbol(analyzer->symbols,
-                       t->catches[i].exception_var,
-                       SYMBOL_VARIABLE, TYPE_I64, analyzer->scope_depth);
-        }
-        if (t->catches[i].body) sema_analyze_stmt(analyzer, t->catches[i].body);
-        exit_scope(analyzer->symbols, &analyzer->scope_depth);
-    }
-
-    if (t->finally_body) sema_analyze_stmt(analyzer, t->finally_body);
-}
-
 static void analyze_return_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     ReturnStmt* ret = &stmt->as.return_stmt;
 
     if (!analyzer->in_function) {
         report_semantic_error(stmt->line, stmt->column,
             "Return statement outside function");
+        return;
+    }
+    if (analyzer->in_finally) {
+        report_semantic_error(stmt->line, stmt->column,
+            "'return' cannot leave a finally block");
         return;
     }
 
@@ -1067,7 +1028,9 @@ void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             if (analyzer->loop_depth == 0) {
                 const char* stmt_name = (stmt->type == STMT_BREAK) ? "break" : "continue";
                 char msg[256];
-                snprintf(msg, sizeof(msg), "'%s' statement outside of loop", stmt_name);
+                snprintf(msg, sizeof(msg), analyzer->in_finally
+                         ? "'%s' cannot leave a finally block"
+                         : "'%s' statement outside of loop", stmt_name);
                 report_semantic_error(stmt->line, stmt->column, msg);
             }
             break;
@@ -1093,10 +1056,10 @@ void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             analyze_match_stmt(analyzer, stmt);
             break;
         case STMT_THROW:
-            analyze_throw_stmt(analyzer, stmt);
+            sema_analyze_throw_stmt(analyzer, stmt);
             break;
         case STMT_TRY:
-            analyze_try_stmt(analyzer, stmt);
+            sema_analyze_try_stmt(analyzer, stmt);
             break;
         case STMT_TRAIT:
             sema_analyze_trait_stmt(analyzer, stmt);

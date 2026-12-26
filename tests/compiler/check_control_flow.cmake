@@ -199,19 +199,4 @@ managed_reject(lambda_may_fall_through
  return f(3) }"
 "Function 'lambda' may complete without returning")
 
-# The MIR backends used to leave out try and throw, and everything inside.
-managed_reject_lowering(throw_is_not_dropped
-"class E { mut v: int }
-func f(x: int) -> int { if (x > 1) { throw new E() }
- return 7 }
-func main() -> int { return f(5) }"
-"try and throw are not supported by the MIR backends")
-
-managed_reject_lowering(try_is_not_dropped
-"class E { mut v: int }
-func main() -> int { mut r: int = 0
- try { r = 5 } catch (e: E) { r = 40 }
- return r }"
-"try and throw are not supported by the MIR backends")
-
 message("control flow regression passed")

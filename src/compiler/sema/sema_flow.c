@@ -139,6 +139,17 @@ void sema_init_flags_restore(const InitFlagSnap* snap) {
     }
 }
 
+void sema_init_flags_add(const InitFlagSnap* snap) {
+    for (int i = 0; i < snap->count; i++) {
+        Symbol* sym = snap->syms[i];
+        if (!sym) continue;
+        sym->is_initialized |= snap->flags[i];
+        sym->elem_init |= snap->bits[i];
+        if (!snap->extra[i] || !sym->elem_extra) continue;
+        for (int b = 0; b < snap->extra_n[i]; b++) sym->elem_extra[b] |= snap->extra[i][b];
+    }
+}
+
 static bool init_flags_lookup(const InitFlagSnap* snap, Symbol* sym) {
     if (!snap || !sym) return false;
     for (int i = 0; i < snap->count; i++) {
@@ -259,6 +270,13 @@ bool sema_branch_diverges(Stmt* s) {
             }
             return true;
         }
+        case STMT_TRY: {
+            TryStmt* t = &s->as.try_stmt;
+            if (sema_branch_diverges(t->finally_body)) return true;
+            for (int i = 0; i < t->catch_count; i++)
+                if (!sema_branch_diverges(t->catches[i].body)) return false;
+            return sema_branch_diverges(t->try_body);
+        }
         default:
             return false;
     }
@@ -276,6 +294,14 @@ void sema_require_return(const char* name, DataType return_type, Stmt* body,
     report_type_error(line, column, msg);
 }
 
+static bool expr_has_move(Expr* e);
+
+static bool any_has_move(Expr** exprs, int count) {
+    for (int i = 0; i < count; i++)
+        if (expr_has_move(exprs[i])) return true;
+    return false;
+}
+
 static bool expr_has_move(Expr* e) {
     if (!e) return false;
     if (e->type == EXPR_VARIABLE && e->as.variable.is_move) return true;
@@ -284,22 +310,23 @@ static bool expr_has_move(Expr* e) {
             return expr_has_move(e->as.binary.left) || expr_has_move(e->as.binary.right);
         case EXPR_UNARY:  return expr_has_move(e->as.unary.operand);
         case EXPR_CALL:
-            if (expr_has_move(e->as.call.callee)) return true;
-            for (int i = 0; i < e->as.call.arg_count; i++)
-                if (expr_has_move(e->as.call.arguments[i])) return true;
-            return false;
+            return expr_has_move(e->as.call.callee) ||
+                   any_has_move(e->as.call.arguments, e->as.call.arg_count);
+        case EXPR_NEW:
+            return any_has_move(e->as.new_expr.arguments, e->as.new_expr.arg_count);
+        case EXPR_SUPER:
+            return any_has_move(e->as.super_expr.arguments, e->as.super_expr.arg_count);
+        case EXPR_STATIC_ACCESS:
+            return any_has_move(e->as.static_access.arguments, e->as.static_access.arg_count);
         case EXPR_MEMBER_ACCESS:
-            if (expr_has_move(e->as.member.object)) return true;
-            for (int i = 0; i < e->as.member.arg_count; i++)
-                if (expr_has_move(e->as.member.arguments[i])) return true;
-            return false;
+            return expr_has_move(e->as.member.object) ||
+                   any_has_move(e->as.member.arguments, e->as.member.arg_count);
         case EXPR_INDEX:
             return expr_has_move(e->as.index.array) || expr_has_move(e->as.index.index);
         case EXPR_AWAIT: return expr_has_move(e->as.await_expr.expression);
         case EXPR_ARRAY_LITERAL:
-            for (int i = 0; i < e->as.array_literal.element_count; i++)
-                if (expr_has_move(e->as.array_literal.elements[i])) return true;
-            return false;
+            return any_has_move(e->as.array_literal.elements,
+                                e->as.array_literal.element_count);
         default: return false;
     }
 }
@@ -342,6 +369,11 @@ bool sema_stmt_has_move(Stmt* s) {
             for (int i = 0; i < s->as.match_stmt.arm_count; i++)
                 if (sema_stmt_has_move(s->as.match_stmt.arms[i].body)) return true;
             return false;
+        case STMT_TRY:
+            for (int i = 0; i < s->as.try_stmt.catch_count; i++)
+                if (sema_stmt_has_move(s->as.try_stmt.catches[i].body)) return true;
+            return sema_stmt_has_move(s->as.try_stmt.try_body) ||
+                   sema_stmt_has_move(s->as.try_stmt.finally_body);
         default: return false;
     }
 }

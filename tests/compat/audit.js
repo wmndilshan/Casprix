@@ -9,6 +9,9 @@
  *     --jobs n           programs at a time (default 4)
  *     --report file      write every result as JSON
  *     --verbose          list every program, not only the unexpected ones
+ *     --evidence dir     keep what a wrong result was made from (the program,
+ *                        generated source, output) and how it repeats; default:
+ *                        casprix-compat-failures in the temporary directory
  *
  * The manifest says what a program is and what it has to do:
  *   class    executable   compiles and runs
@@ -31,10 +34,12 @@
  * that is missing from the manifest, or listed there but gone, counts as wrong.
  */
 'use strict';
-const { execFile, execFileSync } = require('child_process');
+const { execFileSync } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const runProgram = require('./run_program');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const MODES = {
@@ -43,6 +48,7 @@ const MODES = {
 };
 const COMPILE_LIMIT = 60000;
 const RUN_LIMIT = 10000;
+const ABORT_LIMIT = 60000; // WSL and some systems save a crash dump first
 
 function options(argv) {
     const o = { backends: Object.keys(MODES), only: '', jobs: 4, verbose: false };
@@ -55,10 +61,12 @@ function options(argv) {
             case '--jobs': o.jobs = Number(value()); break;
             case '--report': o.report = path.resolve(value()); break;
             case '--verbose': o.verbose = true; break;
+            case '--evidence': o.evidence = path.resolve(value()); break;
             default: throw new Error(`unknown option ${argv[i]}`);
         }
     }
     if (!o.compiler) throw new Error('--compiler is required');
+    o.evidence = o.evidence || path.join(process.env.CASPRIX_TEST_TMP || os.tmpdir(), 'casprix-compat-failures');
     for (const b of o.backends) if (!MODES[b]) throw new Error(`unknown backend ${b}`);
     return o;
 }
@@ -67,25 +75,39 @@ function options(argv) {
 // still checks its programs for memory errors.
 const LEGACY_ENV = { ...process.env, ASAN_OPTIONS: 'detect_leaks=0' };
 
-function run(file, args, cwd, limit, env = process.env) {
-    return new Promise(resolve => {
-        const started = Date.now();
-        const child = execFile(file, args, { cwd, env, timeout: limit, maxBuffer: 1 << 26, windowsHide: true },
-            (error, stdout, stderr) => {
-                const clean = s => s.replace(/\r/g, '').replace(/\x1b\[[0-9;]*m/g, '');
-                resolve({
-                    code: error ? (error.killed ? 'timeout' : error.code ?? error.signal) : 0,
-                    stdout: clean(stdout), stderr: clean(stderr), ms: Date.now() - started,
-                });
-            });
-        child.stdin.end();
-    });
+async function run(file, args, cwd, limit, env = process.env) {
+    const clean = s => s.replace(/\r/g, '').replace(/\x1b\[[0-9;]*m/g, '');
+    const result = await runProgram(file, args, limit, { cwd, env });
+    return { ...result, stdout: clean(result.stdout), stderr: clean(result.stderr) };
 }
+
+const limitOf = program => program.aborts ? ABORT_LIMIT : RUN_LIMIT;
 
 /* The line that explains a failed compilation. */
 function diagnostic(result) {
     const lines = (result.stderr + '\n' + result.stdout).split('\n').map(s => s.trim());
     return (lines.find(s => /undefined reference|error|MIR_CAPABILITY|has no GUI/i.test(s) && !/^\|/.test(s)) || '').slice(0, 240);
+}
+
+/* An executable that ran and gave a wrong result: is it the executable, or was
+ * it this one run? Saved beside the program, with a second compilation. */
+async function keepEvidence(o, dir, program, result, exe, env) {
+    const kept = path.join(o.evidence, `${path.basename(program.file, '.cpx')}-${result.backend}-${process.pid}`);
+    const about = file => fs.existsSync(file)
+        ? { bytes: fs.statSync(file).size, sha256: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') } : null;
+    const record = { program, result, executable: about(exe), compiler: { path: o.compiler, ...about(o.compiler) },
+        time: new Date().toISOString(), load: os.loadavg(), jobs: o.jobs, repeats: [] };
+    for (let i = 0; i < 20; i++) {
+        const again = await run(exe, [], dir, limitOf(program), env);
+        record.repeats.push({ exit: again.code, same: again.code === result.exit && again.stdout === result.stdout, stdout: again.stdout.slice(0, 200), stderr: again.stderr.slice(0, 200), ms: again.ms });
+    }
+    if (result.backend === 'native')
+        await run(o.compiler, ['--emit-c', '-o', path.join(dir, 'program'), path.join(ROOT, program.file)], ROOT, COMPILE_LIMIT);
+    fs.mkdirSync(o.evidence, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify(record, null, 1));
+    fs.cpSync(dir, kept, { recursive: true });
+    const same = record.repeats.filter(r => r.same).length;
+    result.evidence = `${same} of 20 repeats of the same executable did the same; kept in ${kept}`;
 }
 
 /* One program with one backend, in a directory of its own. */
@@ -118,8 +140,11 @@ async function attempt(o, scratch, program, backend) {
         const exe = process.platform === 'win32' ? `${base}.exe` : base;
         if (!fs.existsSync(exe)) { result.compile = 'no output'; return result; }
         if (program.run === false || program.class === 'gui') return result;
-        const ran = await run(exe, [], dir, RUN_LIMIT, backend === 'legacy' ? LEGACY_ENV : process.env);
+        const env = backend === 'legacy' ? LEGACY_ENV : process.env;
+        const ran = await run(exe, [], dir, limitOf(program), env);
         Object.assign(result, { exit: ran.code, stdout: ran.stdout, stderr: ran.stderr, ms: ran.ms });
+        const known = program.except && program.except[backend];
+        if (program.class !== 'unknown' && !known && problem(program, result)) await keepEvidence(o, dir, program, result, exe, env);
         return result;
     } finally {
         fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
@@ -196,6 +221,7 @@ async function main() {
         if (state === 'WRONG' || state === 'NOW PASSES') wrong++;
         else if (!o.verbose) continue;
         console.log(`${state.padEnd(11)} ${r.backend.padEnd(7)} ${r.file}${r.problem ? ': ' + r.problem : ''}`);
+        if (r.evidence) console.log(`            ${r.evidence}`);
     }
     console.log(`\n${programs.length} programs`);
     for (const b of o.backends) {

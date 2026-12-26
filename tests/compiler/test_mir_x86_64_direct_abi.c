@@ -1325,7 +1325,7 @@ static int frame_fits_bytes(MirModule* (*build)(void), int n) {
 
 static int largest_fitting_bytes(MirModule* (*build)(void)) {
     int lo = 1;
-    int hi = 8000;
+    int hi = 2 * (int)MIR_X86_64_DIRECT_FRAME_LIMIT;
     int best = 0;
     while (lo <= hi) {
         int mid = lo + (hi - lo) / 2;
@@ -1395,7 +1395,7 @@ static void test_frames(void) {
     else CHECK(outgoing == 0);
     mir_module_destroy(module);
     fit = largest_fitting_bytes(abi_frame_zero);
-    CHECK(fit > 1000);
+    CHECK(fit > 60000);
     module = abi_frame_zero();
     prepend_u8_array(module, find_main_fn(module), fit);
     printf("frame zero-arg boundary bytes=%d outgoing=%llu\n", fit, (unsigned long long)outgoing);
@@ -1413,7 +1413,7 @@ static void test_frames(void) {
     else CHECK(outgoing == 32);
     mir_module_destroy(module);
     fit = largest_fitting_bytes(abi_frame_ten);
-    CHECK(fit > 1000);
+    CHECK(fit > 60000);
     module = abi_frame_ten();
     prepend_u8_array(module, find_main_fn(module), fit);
     printf("frame ten-arg boundary bytes=%d outgoing=%llu\n", fit, (unsigned long long)outgoing);
@@ -1430,7 +1430,7 @@ static void test_frames(void) {
     CHECK(outgoing == 48);
     mir_module_destroy(module);
     fit = largest_fitting_bytes(abi_frame_fail);
-    CHECK(fit > 1000);
+    CHECK(fit > 60000);
     module = abi_frame_fail();
     prepend_u8_array(module, find_main_fn(module), fit);
     printf("frame failure-call boundary bytes=%d outgoing=%llu\n", fit, (unsigned long long)outgoing);
@@ -1438,20 +1438,20 @@ static void test_frames(void) {
         CHECK(link_observe("abi_frame_fail_ok", NULL, 7, "casprix_result"));
 
     {
-        MirParam* params = (MirParam*)calloc(520, sizeof(MirParam));
-        MirValueId* args = (MirValueId*)calloc(520, sizeof(MirValueId));
+        MirParam* params = (MirParam*)calloc(8200, sizeof(MirParam));
+        MirValueId* args = (MirValueId*)calloc(8200, sizeof(MirValueId));
         MirFunction* ext;
         MirValueId one;
         module = module_with_main(&i64, &b);
-        for (i = 0; i < 520; i++) {
+        for (i = 0; i < 8200; i++) {
             params[i].name = "a";
             params[i].type = i64;
         }
-        ext = mir_module_add_function(module, "huge", i64, params, 520);
+        ext = mir_module_add_function(module, "huge", i64, params, 8200);
         ext->is_extern = true;
         one = mir_build_const_int(&b, 1, i64);
-        for (i = 0; i < 520; i++) args[i] = one;
-        mir_build_ret(&b, mir_build_call(&b, "huge", args, 520, i64));
+        for (i = 0; i < 8200; i++) args[i] = one;
+        mir_build_ret(&b, mir_build_call(&b, "huge", args, 8200, i64));
         expect_reject("abi_outgoing_over", module, "guard-page");
         free(params);
         free(args);

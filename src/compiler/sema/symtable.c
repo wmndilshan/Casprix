@@ -9,6 +9,7 @@ void ownership_forget_loan_of_scope(void* ownership_data, int scope_depth);
 void init_symbol_table(SymbolTable* table) {
     table->count = 0;
     table->capacity = 16;
+    table->uses_exceptions = false;
     table->symbols = ALLOCATE(Symbol*, table->capacity);
 }
 

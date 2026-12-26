@@ -1649,6 +1649,14 @@ static CvmReg cvm_intrin_print_bool(CvmReg* args, int n) {
     return 0;
 }
 
+static CvmReg cvm_intrin_unhandled_exception(CvmReg* args, int n) {
+    const char* name = (n > 0) ? (const char*)(uintptr_t)args[0] : NULL;
+    fflush(stdout);
+    fprintf(stderr, "Unhandled exception: %s\n", name ? name : "?");
+    fflush(stderr);
+    return 0;
+}
+
 static CvmReg cvm_intrin_print_str(CvmReg* args, int n) {
     const char* v = (n > 0) ? (const char*)(uintptr_t)args[0] : NULL;
     if (v) {
@@ -1741,6 +1749,7 @@ static const CvmIntrinsic CVM_INTRINSICS[] = {
     { "nuwan_print_float",                cvm_intrin_print_float         },
     { "nuwan_print_bool",                 cvm_intrin_print_bool          },
     { "nuwan_print_str",                  cvm_intrin_print_str           },
+    { "casprix_native_unhandled_exception", cvm_intrin_unhandled_exception },
     { "casprix_native_str_from_cstr",     cvm_intrin_str_from_cstr       },
     { "casprix_native_str_concat",        cvm_intrin_str_concat          },
     { "casprix_native_str_len",           cvm_intrin_str_len             },
@@ -1929,18 +1938,17 @@ static CvmReg cvm_dispatch_call(CvmState* vm, CvmFrame* caller_frame,
  * Public API implementation
  * ───────────────────────────────────────────────────────────── */
 
-/* Process-lifetime collector for CVM managed objects. Threshold 1 matches
- * the native class runtime so a surviving scanned object is collected
- * without waiting for a large suspect buffer. The collector itself is the
- * existing Bacon-Rajan implementation behind mem_arc_release. */
+/* Process-lifetime collector for CVM managed objects, configured like the one of
+ * compiled programs. */
 static MemoryManager* g_cvm_mm = NULL;
 
 static MemoryManager* cvm_mm(void) {
     CycleGCConfig config;
+    const char* stats;
     if (g_cvm_mm) return g_cvm_mm;
-    config.collection_threshold = 1;
-    config.max_suspects = CYCLE_GC_DEFAULT_MAX_SUSPECTS;
-    config.enabled = true;
+    config = cycle_gc_program_config();
+    stats = getenv("CASPRIX_CVM_ARC_STATS");
+    config.timed = stats && strcmp(stats, "2") == 0;
     g_cvm_mm = mem_init_with_config(config);
     return g_cvm_mm;
 }
@@ -1975,6 +1983,8 @@ static void cvm_report_arc_stats(int unreclaimed) {
             (unsigned long long)gc.collections_run,
             (unsigned long long)gc.suspects_buffered,
             (unsigned long long)gc.objects_collected, unreclaimed);
+    if (mm && mm->cycle_collector && mm->cycle_collector->config.timed)
+        cycle_gc_report(mm->cycle_collector, "CVM_GC_STATS");
 }
 
 CvmState* cvm_state_create(MirModule* module, CvmJitBridge* jit) {

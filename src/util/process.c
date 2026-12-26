@@ -166,8 +166,12 @@ bool casprix_reserve_sibling_temp(const char* final_path, char* temp_path,
 
 bool casprix_publish_file(const char* temp_path, const char* final_path) {
 #ifdef _WIN32
-    return MoveFileExA(temp_path, final_path,
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (MoveFileExA(temp_path, final_path,
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    /* Callers print errno. The usual reason is that the old file is in use. */
+    errno = GetLastError() == ERROR_FILE_NOT_FOUND ? ENOENT : EACCES;
+    return false;
 #else
     return rename(temp_path, final_path) == 0;
 #endif

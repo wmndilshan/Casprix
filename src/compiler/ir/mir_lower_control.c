@@ -3,7 +3,7 @@
 
 /* Continues in `block`, if anything branches to it. Otherwise it is taken back
  * and lowering stays in a finished block, so callers emit nothing more. */
-static bool continue_in(MirLowerCtx* ctx, MirBlock* block) {
+bool mir_lower_continue_in(MirLowerCtx* ctx, MirBlock* block) {
     if (block->pred_count == 0) {
         mir_function_discard_block(ctx->builder.func, block);
         return false;
@@ -40,7 +40,7 @@ void mir_lower_if(MirLowerCtx* ctx, Stmt* stmt) {
         }
     }
 
-    (void)continue_in(ctx, merge_bb);
+    (void)mir_lower_continue_in(ctx, merge_bb);
 }
 
 static void enter_loop(MirLowerCtx* ctx, MirLoop* loop, MirBlock* break_bb,
@@ -48,6 +48,7 @@ static void enter_loop(MirLowerCtx* ctx, MirLoop* loop, MirBlock* break_bb,
     loop->break_bb = break_bb;
     loop->continue_bb = continue_bb;
     loop->arc_depth = ctx->arc_scope_depth;
+    loop->handler = ctx->unwind.handler;
     loop->outer = ctx->loop;
     ctx->loop = loop;
 }
@@ -121,13 +122,13 @@ void mir_lower_for(MirLowerCtx* ctx, Stmt* stmt) {
     }
 
     /* Increment */
-    if (continue_in(ctx, incr_bb)) {
+    if (mir_lower_continue_in(ctx, incr_bb)) {
         if (f->increment) mir_lower_stmt(ctx, f->increment);
         mir_build_br(&ctx->builder, cond_bb);
     }
 
     ctx->loop = loop.outer;
-    (void)continue_in(ctx, exit_bb);
+    (void)mir_lower_continue_in(ctx, exit_bb);
 }
 
 /* A sequence being iterated: where its elements start and how many it has. */
@@ -221,7 +222,7 @@ static void lower_for_in_array(MirLowerCtx* ctx, ForInStmt* f) {
     }
     mir_lower_arc_scope_pop_to(ctx, outer_depth + 1);
 
-    if (continue_in(ctx, incr_bb)) {
+    if (mir_lower_continue_in(ctx, incr_bb)) {
         idx = mir_build_load(&ctx->builder, idx_ptr, i64_ty);
         mir_build_store(&ctx->builder, idx_ptr, mir_build_add(&ctx->builder, idx, one));
         mir_build_br(&ctx->builder, cond_bb);
@@ -286,7 +287,7 @@ void mir_lower_for_in(MirLowerCtx* ctx, Stmt* stmt) {
     if (!mir_block_is_terminated(ctx->builder.current_block))
         mir_build_br(&ctx->builder, incr_bb);
 
-    if (continue_in(ctx, incr_bb)) {
+    if (mir_lower_continue_in(ctx, incr_bb)) {
         current = mir_build_load(&ctx->builder, counter_ptr, int_type);
         MirValueId one = mir_build_const_int(&ctx->builder, 1, int_type);
         mir_build_store(&ctx->builder, counter_ptr,
@@ -351,5 +352,5 @@ void mir_lower_match(MirLowerCtx* ctx, Stmt* stmt) {
         if (next_test != merge_bb) mir_builder_set_block(&ctx->builder, next_test);
     }
 
-    (void)continue_in(ctx, merge_bb);
+    (void)mir_lower_continue_in(ctx, merge_bb);
 }

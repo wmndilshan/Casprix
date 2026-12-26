@@ -7,12 +7,13 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* Largest aligned frame this backend will emit. A single `sub rsp` must stay
- * strictly below one 4 KiB guard page: Windows x64 requires a probe for a
- * larger local allocation, and SysV without stack-clash protection has the
- * same gap. 16-byte alignment does not make a larger frame safe.
- * This cap is not a stack probe. */
-#define MIR_X86_64_DIRECT_FRAME_LIMIT 4080u
+/* Largest aligned frame this backend will emit. The guard page below the stack
+ * is one page, so a frame must not step over it: the prologue touches every
+ * MIR_X86_64_DIRECT_PAGE of a larger frame, from the top down, before it moves
+ * rsp. The rest after the last probe stays below a page, as a small frame does.
+ * The limit keeps the probes a short straight line of code. */
+#define MIR_X86_64_DIRECT_FRAME_LIMIT 65520u
+#define MIR_X86_64_DIRECT_PAGE 4096u
 
 /* Bytes reserved below the SSA slots when the function can call
  * __casprix_arithmetic_failure. The region is the Windows x64 32-byte
