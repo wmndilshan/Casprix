@@ -575,7 +575,7 @@ run_reject(rej_variadic "Expected parameter name" [=[
 extern func vary(a: i64, ...) -> i64
 func main() -> i64 { return 1i64 }
 ]=])
-run_reject(rej_dup "duplicate" [=[
+run_reject(rej_dup "already declared" [=[
 func add(a: i64) -> i64 { return a }
 func add(a: i64) -> i64 { return a + 1i64 }
 func main() -> i64 { return add(1i64) }
