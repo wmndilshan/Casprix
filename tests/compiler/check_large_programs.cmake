@@ -127,6 +127,42 @@ managed_case(large_frames
 func main() -> int { return deep(32) }"
 32)
 
+# Constants for neighbouring elements are written as one table.
+generate(ones 1998 "1, ")
+managed_case(large_literal
+"func main() -> int { let xs: Array<int> = [${ones}7, 13]
+ mut t: int = 0
+ for x in xs { t = t + x }
+ return t - 2000 }"
+18)
+
+generate(counted 17 "@, ")
+generate(wide 17 "4000000000@, ")
+managed_print(literal_extremes
+"func main() -> int {
+ let a: Array<i64> = [${wide}9223372036854775807, -9223372036854775807]
+ let b: Array<int> = [${counted}2147483647, -2147483647]
+ print(a[0]) print(a[16]) print(a[17]) print(a[18])
+ print(b[16]) print(b[17]) print(b[18])
+ return 0 }"
+"40000000000\n400000000016\n9223372036854775807\n-9223372036854775807\n16\n2147483647\n-2147483647\n")
+
+# A value that is not constant, a second write and a gap each end a table.
+string(REPEAT "1, " 17 ones)
+generate(writes 18 "h[@] = @\n")
+managed_case(interrupted_literals
+"func five() -> int { return 5 }
+func main() -> int { let v: int = five()
+ let a: Array<int> = [${ones}v, ${ones}v, ${ones}1]
+ mut h: Array<int> = [${ones}1, 1, 1, 1]
+ ${writes} h[17] = 1
+ h[20] = 2
+ mut t: int = 0
+ for x in a { t = t + x }
+ for x in h { t = t + x }
+ return t - 185 }"
+18)
+
 # Every loop is left by its own break, and the outer ones run on.
 generate(open 60 "for it@ in 0..2 {\nif it@ == 1 { break }\n")
 interpreted(nested_for_loops "func main() -> int { mut t: int = 0\n${open} t = t + 18\n${close60} return t }" 18)

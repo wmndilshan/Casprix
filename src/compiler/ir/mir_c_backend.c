@@ -16,6 +16,7 @@ typedef struct {
     const char* entry; /* The C function that starts the program, or NULL */
     bool uses_managed;
     unsigned alloc_seq;
+    int stores_written; /* Coming stores that a table has done already */
 } CBackendData;
 
 static bool c_module_uses_managed(MirModule* module) {
@@ -348,6 +349,21 @@ static uint64_t c_integer_literal_bits(int64_t value) {
                       : UINT64_MAX - (uint64_t)(-(value + 1));
 }
 
+/* An integer as plain C. A conversion helper around each literal would be a call
+ * that the C compiler has to inline. The smallest number of a width has no
+ * literal of its own. */
+static void c_emit_literal(FILE* out, int64_t value, MirType* type) {
+    const unsigned width = c_integer_width(type);
+    const uint64_t mask = width == 64 ? UINT64_MAX : (UINT64_C(1) << width) - 1;
+    const uint64_t bits = c_integer_literal_bits(value) & mask;
+    if (!c_integer_is_signed(type))
+        fprintf(out, "UINT64_C(%llu)", (unsigned long long)bits);
+    else if (bits >> (width - 1))
+        fprintf(out, "(-INT64_C(%llu) - 1)", (unsigned long long)(mask - bits));
+    else
+        fprintf(out, "INT64_C(%llu)", (unsigned long long)bits);
+}
+
 static void c_emit_integer_binary(CBackendData* data, MirInst* inst, char op) {
     char type_buf[64];
     MirType* lhs_type = mir_function_value_type(data->current_func, inst->as.binary.lhs);
@@ -607,6 +623,137 @@ static void c_emit_block_label(MirBackend* self, MirBlock* block) {
     fprintf(data->out, "    (void)0;\n");
 }
 
+/* Distance in bytes between the elements that a GET_ELEM_PTR steps over. */
+static int c_elem_size(MirFunction* func, const MirInst* inst) {
+    MirType* base_type = mir_function_value_type(func, inst->as.gep.base);
+    MirType* elem_type = (base_type && base_type->kind == MIR_TYPE_PTR) ? base_type->as.ptr.pointee : NULL;
+    int elem_size;
+    int heap_elem_size = 0;
+    if (elem_type && (elem_type->kind == MIR_TYPE_I8 || elem_type->kind == MIR_TYPE_U8)) {
+        MirValueId cur = inst->as.gep.base;
+        for (int hops = 0; hops < 16 && cur != MIR_VALUE_NONE; hops++) {
+            MirInst* def = NULL;
+            for (MirBlock* bb = func->block_list; bb && !def; bb = bb->next_block)
+                for (MirInst* di = bb->first; di; di = di->next)
+                    if (di->result == cur) { def = di; break; }
+            if (!def) break;
+            if (def->opcode == MIR_OBJ_ALLOC &&
+                def->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY) {
+                heap_elem_size = def->as.obj_alloc.array_elem_size > 0
+                    ? def->as.obj_alloc.array_elem_size : 8;
+                break;
+            }
+            if (def->opcode == MIR_COPY || def->opcode == MIR_MOVE ||
+                def->opcode == MIR_BORROW || def->opcode == MIR_BORROW_MUT) {
+                cur = def->as.transfer.source;
+                continue;
+            }
+            if (def->opcode == MIR_GET_ELEM_PTR ||
+                def->opcode == MIR_GET_FIELD_PTR) {
+                cur = def->as.gep.base;
+                continue;
+            }
+            if (def->opcode == MIR_LOAD && def->as.mem.ptr != MIR_VALUE_NONE) {
+                MirValueId found = MIR_VALUE_NONE;
+                for (MirBlock* bb = func->block_list; bb && found == MIR_VALUE_NONE; bb = bb->next_block)
+                    for (MirInst* st = bb->first; st; st = st->next)
+                        if (st->opcode == MIR_STORE && st->as.mem.ptr == def->as.mem.ptr) {
+                            found = st->as.mem.value;
+                            break;
+                        }
+                if (found != MIR_VALUE_NONE) { cur = found; continue; }
+            }
+            break;
+        }
+    }
+    if (heap_elem_size > 0) {
+        elem_size = heap_elem_size;
+    } else {
+        if (elem_type && elem_type->kind == MIR_TYPE_ARRAY)
+            elem_type = elem_type->as.array.elem;
+        elem_size = mir_type_size(elem_type);
+        if (elem_size <= 0) elem_size = 8;
+    }
+    return elem_size;
+}
+
+/* A run of constants stored into neighbouring elements, as array literals make
+ * it, becomes one table and one copy. As separate stores, GCC compares each with
+ * all the others: 2000 elements took it 40 seconds. Between the stores of a run
+ * there are only constants and element addresses, so writing all of it at the
+ * first store changes nothing that the program can see. */
+#define C_TABLE_MIN 16
+
+static const MirInst* c_nearby_def(const MirInst* from, MirValueId id) {
+    const MirInst* inst = from->prev;
+    for (int i = 0; inst && i < 8; i++, inst = inst->prev)
+        if (inst->result == id) return inst;
+    return NULL;
+}
+
+/* The constant that a store writes, and which element of which array. */
+static const MirInst* c_constant_store(MirFunction* func, const MirInst* store,
+                                       MirType** type, MirValueId* base, int64_t* index) {
+    const MirInst* value = c_nearby_def(store, store->as.mem.value);
+    const MirInst* place = c_nearby_def(store, store->as.mem.ptr);
+    const MirInst* at;
+    *type = mir_function_value_type(func, store->as.mem.value);
+    if (!value || !place || place->opcode != MIR_GET_ELEM_PTR ||
+        value->opcode != MIR_CONST_INT || c_integer_width(*type) == 0)
+        return NULL;
+    at = c_nearby_def(place, place->as.gep.index);
+    if (!at || at->opcode != MIR_CONST_INT) return NULL;
+    *base = place->as.gep.base;
+    *index = at->as.imm_i64;
+    return value;
+}
+
+static int c_store_run_length(MirFunction* func, const MirInst* first) {
+    MirType *type, *next_type;
+    MirValueId base, next_base;
+    int64_t index, next_index;
+    int length = 1;
+    if (!c_constant_store(func, first, &type, &base, &index)) return 0;
+    if (c_elem_size(func, c_nearby_def(first, first->as.mem.ptr)) * 8 != (int)c_integer_width(type))
+        return 0;
+    for (const MirInst* inst = first->next; inst; inst = inst->next) {
+        if (inst->opcode == MIR_CONST_INT || inst->opcode == MIR_GET_ELEM_PTR ||
+            inst->opcode == MIR_NOP)
+            continue;
+        if (inst->opcode != MIR_STORE ||
+            !c_constant_store(func, inst, &next_type, &next_base, &next_index) ||
+            next_type->kind != type->kind || next_base != base || next_index != index + length)
+            break;
+        length++;
+    }
+    return length;
+}
+
+/* Returns the number of stores written, 0 to write this one as usual. */
+static int c_emit_store_run(CBackendData* data, MirFunction* func, const MirInst* first) {
+    const int length = c_store_run_length(func, first);
+    MirType* type;
+    MirValueId base;
+    int64_t index;
+    char name[64];
+    int done = 0;
+    if (length < C_TABLE_MIN) return 0;
+    c_type_name(mir_function_value_type(func, first->as.mem.value), name, sizeof(name));
+    fprintf(data->out, "    { static const %s cpx_table[] = {", name);
+    for (const MirInst* inst = first; done < length; inst = inst->next) {
+        const MirInst* value;
+        if (inst->opcode != MIR_STORE) continue;
+        value = c_constant_store(func, inst, &type, &base, &index);
+        fprintf(data->out, done == 0 ? "" : done % 16 == 0 ? ",\n        " : ", ");
+        c_emit_literal(data->out, value->as.imm_i64, type);
+        done++;
+    }
+    fprintf(data->out, "};\n      memcpy(");
+    c_emit_value(data->out, func, first->as.mem.ptr, NULL);
+    fprintf(data->out, ", cpx_table, sizeof cpx_table); }\n");
+    return length;
+}
+
 static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
     CBackendData* data = (CBackendData*)self->data;
     MirFunction* callee;
@@ -620,17 +767,9 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
         case MIR_CONST_INT:
             c_type_name(inst->type, type_buf, sizeof(type_buf));
             if (mir_type_is_integer(inst->type)) {
-                unsigned width = c_integer_width(inst->type);
-                uint64_t bits = c_integer_literal_bits(inst->as.imm_i64);
                 fprintf(data->out, "    cpx_v%u = (%s)", inst->result, type_buf);
-                if (c_integer_is_signed(inst->type)) {
-                    fprintf(data->out,
-                            "cpx_int_signed_value(UINT64_C(0x%016llx), %u);\n",
-                            (unsigned long long)bits, width);
-                } else {
-                    fprintf(data->out, "UINT64_C(0x%016llx);\n",
-                            (unsigned long long)bits);
-                }
+                c_emit_literal(data->out, inst->as.imm_i64, inst->type);
+                fprintf(data->out, ";\n");
             } else {
                 fprintf(data->out, "    cpx_v%u = (%s)%lld;\n", inst->result,
                         type_buf,
@@ -686,6 +825,12 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             fprintf(data->out, "    /* alloca cpx_v%u */\n", inst->result);
             break;
         case MIR_STORE:
+            if (data->stores_written == 0)
+                data->stores_written = c_emit_store_run(data, func, inst);
+            if (data->stores_written > 0) {
+                data->stores_written--;
+                break;
+            }
             value_type = mir_function_value_type(func, inst->as.mem.value);
             c_type_name(value_type, type_buf, sizeof(type_buf));
             if (!value_type || strcmp(type_buf, "void") == 0) {
@@ -736,55 +881,7 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             break;
         }
         case MIR_GET_ELEM_PTR: {
-            MirType* base_type = mir_function_value_type(func, inst->as.gep.base);
-            MirType* elem_type = (base_type && base_type->kind == MIR_TYPE_PTR) ? base_type->as.ptr.pointee : NULL;
-            int elem_size;
-            int heap_elem_size = 0;
-            if (elem_type && (elem_type->kind == MIR_TYPE_I8 || elem_type->kind == MIR_TYPE_U8)) {
-                MirValueId cur = inst->as.gep.base;
-                for (int hops = 0; hops < 16 && cur != MIR_VALUE_NONE; hops++) {
-                    MirInst* def = NULL;
-                    for (MirBlock* bb = func->block_list; bb && !def; bb = bb->next_block)
-                        for (MirInst* di = bb->first; di; di = di->next)
-                            if (di->result == cur) { def = di; break; }
-                    if (!def) break;
-                    if (def->opcode == MIR_OBJ_ALLOC &&
-                        def->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY) {
-                        heap_elem_size = def->as.obj_alloc.array_elem_size > 0
-                            ? def->as.obj_alloc.array_elem_size : 8;
-                        break;
-                    }
-                    if (def->opcode == MIR_COPY || def->opcode == MIR_MOVE ||
-                        def->opcode == MIR_BORROW || def->opcode == MIR_BORROW_MUT) {
-                        cur = def->as.transfer.source;
-                        continue;
-                    }
-                    if (def->opcode == MIR_GET_ELEM_PTR ||
-                        def->opcode == MIR_GET_FIELD_PTR) {
-                        cur = def->as.gep.base;
-                        continue;
-                    }
-                    if (def->opcode == MIR_LOAD && def->as.mem.ptr != MIR_VALUE_NONE) {
-                        MirValueId found = MIR_VALUE_NONE;
-                        for (MirBlock* bb = func->block_list; bb && found == MIR_VALUE_NONE; bb = bb->next_block)
-                            for (MirInst* st = bb->first; st; st = st->next)
-                                if (st->opcode == MIR_STORE && st->as.mem.ptr == def->as.mem.ptr) {
-                                    found = st->as.mem.value;
-                                    break;
-                                }
-                        if (found != MIR_VALUE_NONE) { cur = found; continue; }
-                    }
-                    break;
-                }
-            }
-            if (heap_elem_size > 0) {
-                elem_size = heap_elem_size;
-            } else {
-                if (elem_type && elem_type->kind == MIR_TYPE_ARRAY)
-                    elem_type = elem_type->as.array.elem;
-                elem_size = mir_type_size(elem_type);
-                if (elem_size <= 0) elem_size = 8;
-            }
+            const int elem_size = c_elem_size(func, inst);
             fprintf(data->out, "    cpx_v%u = (void*)((uint8_t*)", inst->result);
             c_emit_value(data->out, func, inst->as.gep.base, NULL);
             fprintf(data->out, " + (");
