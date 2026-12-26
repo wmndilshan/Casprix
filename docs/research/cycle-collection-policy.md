@@ -1,8 +1,9 @@
 # When to Collect Cycles
 
 The collector finds garbage by looking at everything a suspect can reach. How
-often that happens decides what it costs. This page compares the policy that
-programs use now with others and says what a policy may and may not change.
+often that happens decides what it costs. This page compares the policy of
+compiled programs and the interpreter, `work`, with others and says what a policy
+may and may not change. Until December 2026 the policy was `backoff`.
 
 ## Policies
 

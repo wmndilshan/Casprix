@@ -108,7 +108,7 @@ runtime/
   memory/
     arc.c / arc.h             Low-level ARC header, retain/release, weak refs, stats
     memory.c / memory.h       MemoryManager, compiler arena, public mem_arc_release
-    cycle_gc.c / cycle_gc.h   Iterative Bacon-Rajan cycle collector (3-subpass Phase 3, adaptive backoff)
+    cycle_gc.c / cycle_gc.h   Iterative Bacon-Rajan cycle collector (3-subpass Phase 3, policy for when to collect)
     native_class.c / .h       Interned class metadata & casprix_native_* / casprix_managed_* adapters
     native_strbuf.c / .h      ARC-managed growable string buffer
     native_string.c / .h      ARC-managed acyclic NUL-terminated strings (casprix_native_str_*)

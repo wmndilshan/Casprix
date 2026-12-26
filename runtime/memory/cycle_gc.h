@@ -83,9 +83,9 @@ CycleCollector* cycle_gc_create_with_config(CycleGCConfig config);
 // Destroy cycle collector
 void cycle_gc_destroy(CycleCollector* cc);
 
-// The configuration of compiled programs and the CVM: one suspect is enough.
-// For experiments, CASPRIX_GC_POLICY names another policy: "backoff",
-// "fixed:N" (N suspects) or "work".
+// The configuration of compiled programs and the CVM: CYCLE_GC_POLICY_WORK,
+// where one suspect is enough while the graph is small. For comparisons,
+// CASPRIX_GC_POLICY names another policy: "backoff" or "fixed:N" (N suspects).
 CycleGCConfig cycle_gc_program_config(void);
 
 // One line on stderr with everything the collector and ARC counted.

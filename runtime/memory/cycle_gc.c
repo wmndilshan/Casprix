@@ -243,12 +243,12 @@ CycleGCConfig cycle_gc_program_config(void) {
         .collection_threshold = 1,
         .max_suspects = CYCLE_GC_DEFAULT_MAX_SUSPECTS,
         .enabled = true,
-        .policy = CYCLE_GC_POLICY_BACKOFF
+        .policy = CYCLE_GC_POLICY_WORK
     };
     const char* policy = getenv("CASPRIX_GC_POLICY");
-    if (!policy || !policy[0] || strcmp(policy, "backoff") == 0) return config;
-    if (strcmp(policy, "work") == 0) {
-        config.policy = CYCLE_GC_POLICY_WORK;
+    if (!policy) return config;
+    if (strcmp(policy, "backoff") == 0) {
+        config.policy = CYCLE_GC_POLICY_BACKOFF;
     } else if (strncmp(policy, "fixed:", 6) == 0) {
         char* end;
         long n = strtol(policy + 6, &end, 10);
