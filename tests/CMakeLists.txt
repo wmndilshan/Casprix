@@ -980,6 +980,17 @@ if(BUILD_COMPILER AND TARGET casprix)
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_runtime_packaging.cmake)
         set_tests_properties(compiler_runtime_packaging PROPERTIES
             TIMEOUT 300 LABELS "compiler;toolchain;native;packaging")
+
+        add_test(NAME compiler_native_libraries
+            COMMAND ${CMAKE_COMMAND}
+                -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+                -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
+                -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/native_libraries
+                -DHOST_WINDOWS=${WIN32}
+                -DHAVE_GUI=$<TARGET_EXISTS:skia_gui>
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_native_libraries.cmake)
+        set_tests_properties(compiler_native_libraries PROPERTIES
+            TIMEOUT 600 LABELS "compiler;toolchain;native;packaging")
     endif()
 
     # Disable tests that require the Skia GUI framework when it is not built

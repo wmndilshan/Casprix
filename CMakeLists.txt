@@ -266,6 +266,7 @@ set(UTIL_SOURCES
 set(DRIVER_SOURCES
     src/driver/cli.c
     src/driver/io.c
+    src/driver/native_link.c
     src/driver/pipeline.c
     src/main.c
 )
@@ -483,6 +484,8 @@ if(BUILD_RUNTIME)
     if(EXISTS "${CMAKE_SOURCE_DIR}/runtime/sync/lockfree_deque.c")
         list(APPEND RUNTIME_SOURCES runtime/sync/lockfree_deque.c)
     endif()
+    # Functions declared by lib/std/sync/atomic.cpx and lib/net/Socket.cpx
+    list(APPEND RUNTIME_SOURCES runtime/sync/atomic.c runtime/net/socket_runtime.c)
 
     # Network
     foreach(_f socket http http_server)
