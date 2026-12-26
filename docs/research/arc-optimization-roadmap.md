@@ -122,6 +122,21 @@ bytes. The cycle collector must never see such
 an object: it would read an `ArcHeader` that is not there. A thrown object always
 escapes, and so does everything it refers to.
 
+What has to exist first:
+
+| Prerequisite | Today | Missing |
+| --- | --- | --- |
+| Capture summary of each function: does a parameter reach a field, a module variable, a closure, the return value or a throw | `direct_cap_lookup`, for the direct backend | The same as a MIR analysis, to a fixed point over recursive calls |
+| Contracts for functions without a body | An `extern` parameter is lent | A list of runtime functions that keep an argument |
+| Dispatched calls | `direct_dispatched_arg_retained` looks at all methods of a slot | Use in every summary; an unknown receiver captures |
+| Closures | Captures are by value and retain | Whether the closure itself escapes; if so, all captures do |
+| Module variables and static fields | A store is a MIR instruction | Nothing: every such store is an escape |
+| String literals | Each use allocates a new counted string (`casprix_native_str_from_cstr`) | Permanent strings: one static object for each literal, with a flag that retain and release respect. Saves the allocation without any escape analysis |
+| Fields as separate values | `mem2reg` handles variables only | Needs that no address of the object is left; this removes the allocation without a stack object |
+
+Replacing an object by its fields is the better first step: it needs no header on
+the stack and nothing for the collector to avoid.
+
 ## 4. Rules for Every Step
 
 - The number of live references at each call, store and return stays the same as
