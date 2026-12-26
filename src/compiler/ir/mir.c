@@ -392,6 +392,7 @@ MirFunction* mir_module_add_function(MirModule* module, const char* name,
     func->block_count = 0;
     func->is_constexpr = false;
     func->is_extern = false;
+    func->in_c_header = false;
 
     /* Value type table — initial capacity.  Must be initialised BEFORE
      * `mir_function_new_value` is ever called for this function (e.g.

@@ -67,6 +67,10 @@ void mir_lower_var_set_slice_len(MirLowerCtx* ctx, MirValueId alloca_id,
                                  MirValueId slice_len_id);
 MirValueId mir_lower_var_get_slice_len(MirLowerCtx* ctx, const char* name);
 
+/* mir_extern.c: true if the extern is a C library function. Reports a
+ * declaration that does not agree with the C one. */
+bool mir_lower_check_c_function(MirLowerCtx* ctx, const ExternStmt* ext);
+
 /* ── Calling convention (mir_lower_abi.c) ───────────────────────────── */
 
 /* What the caller knows about a callee's source-level parameters. Missing

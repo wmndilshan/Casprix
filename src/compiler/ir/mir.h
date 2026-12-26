@@ -442,6 +442,7 @@ struct MirFunction {
     /* For const-eval: is this function constexpr? */
     bool            is_constexpr;
     bool            is_extern;
+    bool            in_c_header;    /* extern that a standard C header declares */
     /* Explicit contract: pointer parameters are borrowed for the call only.
      * Default false. A void or integer return does not imply this, and
      * production code does not infer it from a function name. */

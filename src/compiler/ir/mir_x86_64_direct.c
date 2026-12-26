@@ -150,14 +150,23 @@ static int count_phis(MirBlock* block) {
     return n;
 }
 
+/* The assembler symbol of a function is its name with ".f" added, which no
+ * source name, C function, register or instruction can be. Functions defined
+ * elsewhere keep their name; '$' tells NASM that it is one. */
+#define DIRECT_FUNCTION "%s%s%s"
+#define DIRECT_FUNCTION_ARGS(name, is_extern) \
+    (is_extern) ? "$" : "", (name), \
+    (is_extern) || mir_x86_64_direct_is_entry(name) ? "" : ".f"
+
 static bool label_fits(int wrote, size_t n) {
     return wrote > 0 && (size_t)wrote < n;
 }
 
 static bool block_label(char* buf, size_t n, MirFunction* func, MirBlock* block) {
     if (block == func->entry_block)
-        return label_fits(snprintf(buf, n, "%s",
-            mir_x86_64_direct_is_entry(func->name) ? "main" : func->name), n);
+        return label_fits(mir_x86_64_direct_is_entry(func->name)
+            ? snprintf(buf, n, "main")
+            : snprintf(buf, n, DIRECT_FUNCTION, DIRECT_FUNCTION_ARGS(func->name, false)), n);
     return label_fits(snprintf(buf, n, "L%s_bb_%u", func->name, block->id), n);
 }
 
@@ -444,7 +453,8 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             if (fprintf(em->out, "    xor eax, eax\n") < 0) return false;
             return emit_store_id(em->out, inst->result);
         case MIR_CONST_FUNC:
-            if (fprintf(em->out, "    lea rax, [rel %s]\n", inst->as.imm_string) < 0)
+            if (fprintf(em->out, "    lea rax, [rel " DIRECT_FUNCTION "]\n",
+                        DIRECT_FUNCTION_ARGS(inst->as.imm_string, false)) < 0)
                 return false;
             return emit_store_id(em->out, inst->result);
         case MIR_CONST_STRING: {
@@ -826,7 +836,14 @@ static bool emit_call(DirectEmit* em, MirFunction* func, MirInst* inst) {
             em->externs[em->n_externs++] = callee->name;
         }
     }
-    if (fprintf(em->out, "    call %s\n", indirect ? "rax" : callee->name) < 0) return false;
+    if (indirect) {
+        if (fprintf(em->out, "    call rax\n") < 0) return false;
+    } else {
+        /* A variadic C function reads the number of vector arguments from al. */
+        if (callee->is_extern && fprintf(em->out, "    xor eax, eax\n") < 0) return false;
+        if (fprintf(em->out, "    call " DIRECT_FUNCTION "\n",
+                    DIRECT_FUNCTION_ARGS(callee->name, callee->is_extern)) < 0) return false;
+    }
     if (inst->result == MIR_VALUE_NONE) return true;
     return emit_store_normalized(em, inst->result, inst->type);
 }
@@ -945,8 +962,13 @@ static bool emit_classes(FILE* out, const MirModule* module) {
         const MirClass* type = module->classes[c];
         if (type->method_count > 0) {
             fprintf(out, "align 8\n__casprix_methods_%d:\n", c);
-            for (int m = 0; m < type->method_count; m++)
-                fprintf(out, "    dq %s\n", type->methods[m] ? type->methods[m] : "0");
+            for (int m = 0; m < type->method_count; m++) {
+                if (type->methods[m])
+                    fprintf(out, "    dq " DIRECT_FUNCTION "\n",
+                            DIRECT_FUNCTION_ARGS(type->methods[m], false));
+                else
+                    fprintf(out, "    dq 0\n");
+            }
         }
         if (type->managed_count > 0) {
             fprintf(out, "align 4\n__casprix_fields_%d:\n", c);
@@ -1014,7 +1036,8 @@ static bool emit_one_function(DirectEmit* em, MirFunction* func) {
     if (!mir_x86_64_direct_compute_frame_with_outgoing(raw_frame, outgoing, &frame_size))
         ok = false;
     if (ok && !mir_x86_64_direct_is_entry(func->name)) {
-        if (fprintf(out, "global %s\n", func->name) < 0) ok = false;
+        if (fprintf(out, "global " DIRECT_FUNCTION "\n",
+                    DIRECT_FUNCTION_ARGS(func->name, false)) < 0) ok = false;
     }
     for (MirBlock* bb = func->block_list; ok && bb; bb = bb->next_block) {
         char label[128];

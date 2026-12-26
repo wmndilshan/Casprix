@@ -2437,6 +2437,7 @@ static void lower_extern(MirLowerCtx* ctx, Stmt* stmt) {
     MirFunction* func = mir_module_add_function(ctx->module, ext->name,
                                                  ret_type, params, ext->param_count);
     func->is_extern = true;
+    func->in_c_header = mir_lower_check_c_function(ctx, ext);
 }
 
 MirModule* mir_lower_program(Stmt** statements, int stmt_count,
