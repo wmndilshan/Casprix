@@ -34,11 +34,12 @@
  * that is missing from the manifest, or listed there but gone, counts as wrong.
  */
 'use strict';
-const { execFile, execFileSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const runProgram = require('./run_program');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const MODES = {
@@ -47,6 +48,7 @@ const MODES = {
 };
 const COMPILE_LIMIT = 60000;
 const RUN_LIMIT = 10000;
+const ABORT_LIMIT = 60000; // WSL and some systems save a crash dump first
 
 function options(argv) {
     const o = { backends: Object.keys(MODES), only: '', jobs: 4, verbose: false };
@@ -73,20 +75,13 @@ function options(argv) {
 // still checks its programs for memory errors.
 const LEGACY_ENV = { ...process.env, ASAN_OPTIONS: 'detect_leaks=0' };
 
-function run(file, args, cwd, limit, env = process.env) {
-    return new Promise(resolve => {
-        const started = Date.now();
-        const child = execFile(file, args, { cwd, env, timeout: limit, maxBuffer: 1 << 26, windowsHide: true },
-            (error, stdout, stderr) => {
-                const clean = s => s.replace(/\r/g, '').replace(/\x1b\[[0-9;]*m/g, '');
-                resolve({
-                    code: error ? (error.killed ? 'timeout' : error.code ?? error.signal) : 0,
-                    stdout: clean(stdout), stderr: clean(stderr), ms: Date.now() - started,
-                });
-            });
-        child.stdin.end();
-    });
+async function run(file, args, cwd, limit, env = process.env) {
+    const clean = s => s.replace(/\r/g, '').replace(/\x1b\[[0-9;]*m/g, '');
+    const result = await runProgram(file, args, limit, { cwd, env });
+    return { ...result, stdout: clean(result.stdout), stderr: clean(result.stderr) };
 }
+
+const limitOf = program => program.aborts ? ABORT_LIMIT : RUN_LIMIT;
 
 /* The line that explains a failed compilation. */
 function diagnostic(result) {
@@ -103,8 +98,8 @@ async function keepEvidence(o, dir, program, result, exe, env) {
     const record = { program, result, executable: about(exe), compiler: { path: o.compiler, ...about(o.compiler) },
         time: new Date().toISOString(), load: os.loadavg(), jobs: o.jobs, repeats: [] };
     for (let i = 0; i < 20; i++) {
-        const again = await run(exe, [], dir, RUN_LIMIT, env);
-        record.repeats.push({ exit: again.code, same: again.stdout === result.stdout, stdout: again.stdout.slice(0, 200), stderr: again.stderr.slice(0, 200), ms: again.ms });
+        const again = await run(exe, [], dir, limitOf(program), env);
+        record.repeats.push({ exit: again.code, same: again.code === result.exit && again.stdout === result.stdout, stdout: again.stdout.slice(0, 200), stderr: again.stderr.slice(0, 200), ms: again.ms });
     }
     if (result.backend === 'native')
         await run(o.compiler, ['--emit-c', '-o', path.join(dir, 'program'), path.join(ROOT, program.file)], ROOT, COMPILE_LIMIT);
@@ -112,7 +107,7 @@ async function keepEvidence(o, dir, program, result, exe, env) {
     fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify(record, null, 1));
     fs.cpSync(dir, kept, { recursive: true });
     const same = record.repeats.filter(r => r.same).length;
-    result.evidence = `${same} of 20 repeats of the same executable gave this output; kept in ${kept}`;
+    result.evidence = `${same} of 20 repeats of the same executable did the same; kept in ${kept}`;
 }
 
 /* One program with one backend, in a directory of its own. */
@@ -146,7 +141,7 @@ async function attempt(o, scratch, program, backend) {
         if (!fs.existsSync(exe)) { result.compile = 'no output'; return result; }
         if (program.run === false || program.class === 'gui') return result;
         const env = backend === 'legacy' ? LEGACY_ENV : process.env;
-        const ran = await run(exe, [], dir, RUN_LIMIT, env);
+        const ran = await run(exe, [], dir, limitOf(program), env);
         Object.assign(result, { exit: ran.code, stdout: ran.stdout, stderr: ran.stderr, ms: ran.ms });
         const known = program.except && program.except[backend];
         if (program.class !== 'unknown' && !known && problem(program, result)) await keepEvidence(o, dir, program, result, exe, env);

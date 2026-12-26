@@ -1037,6 +1037,10 @@ if(BUILD_COMPILER AND TARGET casprix)
                     --compiler $<TARGET_FILE:casprix>)
             set_tests_properties(compiler_backend_capabilities PROPERTIES
                 TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend")
+            add_test(NAME compat_run_program
+                COMMAND ${CASPRIX_NODE} ${CMAKE_SOURCE_DIR}/tests/compat/test_run_program.js)
+            set_tests_properties(compat_run_program PROPERTIES
+                TIMEOUT 300 LABELS "driver;compat")
             add_test(NAME compiler_program_compatibility
                 COMMAND ${CASPRIX_NODE} ${CMAKE_SOURCE_DIR}/tests/compat/audit.js
                     --compiler $<TARGET_FILE:casprix>)
