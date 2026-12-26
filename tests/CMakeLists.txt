@@ -355,6 +355,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_mir_regex.c")
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_opt.c
+        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_arc_opt.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_mem2reg.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_inline.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_async.c
@@ -382,6 +383,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_simd_virt.c")
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_opt.c
+        ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_arc_opt.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_mem2reg.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_inline.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_async.c
@@ -424,6 +426,7 @@ set(_CASPRIX_MIR_CORE_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_builder.c
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_opt.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_arc_opt.c
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_mem2reg.c
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_inline.c
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_async.c
@@ -978,6 +981,7 @@ if(BUILD_COMPILER AND TARGET casprix)
     add_managed_regression(temporaries        check_temporaries.cmake        4)
     add_managed_regression(print              check_print.cmake              1)
     add_managed_regression(exceptions         check_exceptions.cmake         8)
+    add_managed_regression(arc_passes         check_arc_passes.cmake         4)
     add_managed_regression(slice_lifetime     check_slice_lifetime.cmake     5)
     add_managed_regression(explicit_ownership check_explicit_ownership.cmake 4)
 

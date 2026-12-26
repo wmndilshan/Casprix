@@ -179,6 +179,7 @@ MIR_SOURCES = \
     $(SRC_DIR)/compiler/ir/mir_lower_arrays.c \
     $(SRC_DIR)/compiler/ir/mir_lower_control.c \
     $(SRC_DIR)/compiler/ir/mir_opt.c \
+    $(SRC_DIR)/compiler/ir/mir_arc_opt.c \
     $(SRC_DIR)/compiler/ir/mir_arc_report.c \
     $(SRC_DIR)/compiler/ir/mir_consteval.c \
     $(SRC_DIR)/compiler/ir/mir_borrow.c \

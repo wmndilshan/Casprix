@@ -507,6 +507,7 @@ MirValueId mir_build_move(MirBuilder* b, MirValueId source) {
 void mir_build_drop(MirBuilder* b, MirValueId value) {
     MirInst* inst = alloc_inst(b, MIR_DROP, mir_type_void(b->module));
     inst->as.refop.ptr = value;
+    inst->as.refop.for_callee = false;
     emit_void(b, inst);
 }
 
@@ -517,12 +518,19 @@ void mir_build_drop(MirBuilder* b, MirValueId value) {
 void mir_build_arc_retain(MirBuilder* b, MirValueId ptr) {
     MirInst* inst = alloc_inst(b, MIR_ARC_RETAIN, mir_type_void(b->module));
     inst->as.refop.ptr = ptr;
+    inst->as.refop.for_callee = false;
     emit_void(b, inst);
+}
+
+void mir_build_arc_retain_for_callee(MirBuilder* b, MirValueId ptr) {
+    mir_build_arc_retain(b, ptr);
+    b->current_block->last->as.refop.for_callee = true;
 }
 
 void mir_build_arc_release(MirBuilder* b, MirValueId ptr) {
     MirInst* inst = alloc_inst(b, MIR_ARC_RELEASE, mir_type_void(b->module));
     inst->as.refop.ptr = ptr;
+    inst->as.refop.for_callee = false;
     emit_void(b, inst);
 }
 

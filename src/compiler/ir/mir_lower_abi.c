@@ -186,7 +186,7 @@ void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
                     mir_lower_temp_push(ctx, value);
                 }
             } else {
-                if (!fresh) mir_build_arc_retain(&ctx->builder, value);
+                if (!fresh) mir_build_arc_retain_for_callee(&ctx->builder, value);
                 mir_lower_temp_push(ctx, value);
             }
         }

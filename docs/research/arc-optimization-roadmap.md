@@ -1,6 +1,7 @@
 # Phase U Roadmap: Ownership-Aware ARC Optimization
 
-No pass here is implemented. Steps U0 and U1, the measurements, are. This page
+Steps U0 and U1 are done, and U3 inside one block and across an exception test.
+The rest is a plan. This page
 says what the compiler emits today, which operations are redundant, what proves that they are, and in which
 order to build the passes.
 
@@ -15,9 +16,9 @@ order to build the passes.
 | `mir_lower.c`, `for x in` | Each iteration | retain the element, release it at the end |
 | `mir_lower_closure.c` | Creating and entering a closure | retain each managed capture |
 
-`mir_pass_arc_elision` (`mir_opt.c`) removes some pairs. It works in one basic
-block and stops at any store, call or allocation, so it misses almost every pair
-above. `mir_assert_ownership_valid` checks each function after every pass.
+Two passes in `mir_arc_opt.c` remove pairs, `mir_pass_arc_elision` and
+`mir_pass_arc_handover`; see U3. `mir_assert_ownership_valid` checks each function
+after every pass.
 
 A real example, `main` of a program that passes a local object to a function:
 
@@ -50,26 +51,25 @@ Done. `CASPRIX_NATIVE_ARC_STATS=2` and `CASPRIX_CVM_ARC_STATS=2` print what
 happened at run time. `--arc-report` prints what a pass could do about each
 retain, looking at one block at a time (`mir_arc_report.c`):
 
-| Class | Meaning | Repository programs | Generated programs |
-| --- | --- | ---: | ---: |
-| `adjacent` | Released again before anything can notice | 0 | 280 |
-| `handover` | Released after its only use, an argument of a call | 177 | 227 |
-| `borrow` | Only read until the release, across stores or calls | 0 | 85 |
-| `kept` | Used in another way before the release | 17 | 1207 |
-| `throwing` | As `handover`, but the block ends with an exception test | 0 | 1454 |
-| `crossing` | Released in another block, or by somebody else | 62 | 4880 |
-| All retains | | 256 | 8133 |
+| Class | Meaning | Repository, before | now | Generated, before | now |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `adjacent` | Released again before anything can notice | 0 | 0 | 413 | 20 |
+| `handover` | Made for a callee, and the object is not used again | 177 with `guard` | 9 | 598 with `guard` | 227 |
+| `guard` | Holds an object during a call that only looks at it | | 170 | | 297 |
+| `borrow` | Only read until the release, across stores or calls | 0 | 11 | 179 | 208 |
+| `kept` | Used in another way before the release | 17 | 9 | 2510 | 2605 |
+| `throwing` | As `handover`, but the block ends with an exception test | 0 | 0 | 2565 | 2907 |
+| `crossing` | Released in another block, or by somebody else | 62 | 43 | 9840 | 7440 |
+| All retains | | 256 | 242 | 16105 | 13704 |
 
 Measured at `-O2`: the repository programs are `examples` and
-`tests/compiler/conformance`, the generated ones 60 files of the program fuzzer
-and the exception tests. Two conclusions: U3 alone is worth it for ordinary
-programs, and as soon as a program throws, a pass that stays in one block reaches
-almost nothing.
+`tests/compiler/conformance`, the generated ones 120 files of the program fuzzer
+(seeds 7000 to 7119).
 
-Part of `crossing` is only an artifact: `simplify_cfg` does not join a block to
-its only predecessor, so inlined bodies and calls whose exception test was
-removed leave chains of blocks. Joining them first makes the block-local steps
-reach further.
+The first version of this page took all 177 for candidates of U3. That was wrong:
+170 of them hold an object from a module variable while one of its methods runs,
+and the method may replace that variable. They are needed until something proves
+that it does not (U2). Most are in one program, the GUI demo.
 
 ### U1. Collection threshold
 
@@ -91,9 +91,25 @@ belong to the direct backend now. They have to become a MIR analysis first.
 becomes `call f(x)`. The same rule covers storing a dying variable into a field
 and returning it.
 
-Needs: the value comes from one definition or slot, the release post-dominates
-the call, and nothing between them can observe or clear the slot. A module
-variable never qualifies, because any call can read it.
+Done for calls and stores, in one block, and for calls that end with an exception
+test if each way out has its own cleanup block:
+
+- `mir_pass_arc_handover` runs before inlining, because then each retain that
+  lowering made for a callee (`refop.for_callee`) is still followed by its call.
+  It asks that the object is a parameter, a new object or the result of a call;
+  that the callee gets it once, and gets nothing borrowed from it; and that nothing
+  is read between the call and the release.
+- `mir_pass_arc_elision` removes a pair if no count goes down between the two, or
+  if after the first one that does nothing looks at memory any more. The second
+  case is a dying variable stored into a field.
+- `simplify_cfg` joins a block to its only predecessor, so that inlined bodies do
+  not end the search.
+
+A program that passes a new object through four calls, 3 million times, makes 3
+million retains instead of 12 and takes 2.9 s instead of 4.7 s.
+
+Missing: cleanup blocks shared by several calls (section 5), values that a phi
+joins, and variables that did not become SSA values.
 
 ### U4. Remove pairs around borrowed use
 
@@ -188,5 +204,5 @@ edge goes on, the other one enters the cleanup chain
 | ASan and LSan on Linux | Use after free that gives the right result by luck |
 | `mir_assert_ownership_valid` | A pass that breaks the ownership rules in one function |
 
-Still missing before U3: a mode of the program fuzzer that turns single passes on
-and off, so that a failure names the pass.
+`CASPRIX_SKIP_PASSES=join-blocks,arc-elision,arc-handover` turns single passes off,
+so that a failure can be traced to one of them.

@@ -487,6 +487,51 @@ static void cfg_remove_succ(MirBlock* pred, MirBlock* succ) {
     }
 }
 
+/* Appends a block to its only predecessor if that one goes nowhere else.
+ * Inlining and exceptions leave chains of such blocks, and the passes that look
+ * at one block at a time would stop at each of them. */
+static int join_chains(MirFunction* func) {
+    Replacements repl = begin_replacing(func);
+    int changes = 0;
+    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
+        while (bb->last && bb->last->opcode == MIR_BR && bb->succ_count == 1) {
+            MirBlock* next = bb->last->as.br.target;
+            if (next == bb || next == func->entry_block || next->pred_count != 1 || !next->first)
+                break;
+            while (next->first && next->first->opcode == MIR_PHI) {
+                MirInst* phi = next->first;
+                if (phi->as.phi.n_edges != 1) break;
+                replace_uses(&repl, phi->result, phi->as.phi.edges[0].value);
+                remove_inst(next, phi);
+            }
+            if (!next->first || next->first->opcode == MIR_PHI) break;
+            remove_inst(bb, bb->last);
+            next->first->prev = bb->last;
+            if (bb->last) bb->last->next = next->first;
+            else bb->first = next->first;
+            bb->last = next->last;
+            bb->inst_count += next->inst_count;
+            bb->succ_count = 0;
+            for (int i = 0; i < next->succ_count; i++) {
+                MirBlock* succ = next->successors[i];
+                mir_block_add_successor(bb, succ);
+                for (int k = 0; k < succ->pred_count; k++)
+                    if (succ->predecessors[k] == next) succ->predecessors[k] = bb;
+                for (MirInst* phi = succ->first; phi && phi->opcode == MIR_PHI; phi = phi->next)
+                    for (int k = 0; k < phi->as.phi.n_edges; k++)
+                        if (phi->as.phi.edges[k].block == next) phi->as.phi.edges[k].block = bb;
+            }
+            /* Unreachable now, and removed with the other blocks like it. */
+            next->first = next->last = NULL;
+            next->inst_count = 0;
+            next->pred_count = next->succ_count = 0;
+            changes++;
+        }
+    }
+    finish_replacing(func, &repl);
+    return changes;
+}
+
 int mir_pass_simplify_cfg(MirFunction* func) {
     int changes = 0;
     DefTable defs = build_defs(func);
@@ -557,6 +602,7 @@ int mir_pass_simplify_cfg(MirFunction* func) {
         }
     }
     free(defs.defs);
+    if (mir_pass_enabled("join-blocks")) changes += join_chains(func);
     /* Constant-folded branches leave unreachable blocks in the list. Their
      * stale dominators make the later intersection walk fail to terminate,
      * so drop them before the next dominator rebuild. */
@@ -568,52 +614,16 @@ int mir_pass_simplify_cfg(MirFunction* func) {
     return changes;
 }
 
-/* ================================================================
- * Pass 6: ARC Elision
- *
- * Eliminates redundant retain/release pairs.
- * Pattern: arc.retain %x followed by arc.release %x in the same
- * block with no intervening use → remove both.
- * ================================================================ */
-
-int mir_pass_arc_elision(MirFunction* func) {
-    int changes = 0;
-
-    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
-        for (MirInst* retain = bb->first; retain; retain = retain->next) {
-            if (retain->opcode != MIR_ARC_RETAIN) continue;
-            MirValueId ptr = retain->as.refop.ptr;
-
-            /* Search forward for a matching release */
-            for (MirInst* release = retain->next; release; release = release->next) {
-                if (release->opcode == MIR_ARC_RELEASE &&
-                    release->as.refop.ptr == ptr) {
-                    /* Check no intervening use/escape of ptr between retain and release.
-                     * Stores, calls, and field ops can alias or observe the object. */
-                    bool intervening_use = false;
-                    for (MirInst* mid = retain->next; mid != release; mid = mid->next) {
-                        if (mir_inst_uses(mid, ptr) ||
-                            mid->opcode == MIR_STORE ||
-                            mid->opcode == MIR_CALL ||
-                            mid->opcode == MIR_CALL_INDIRECT ||
-                            mid->opcode == MIR_OBJ_ALLOC) {
-                            intervening_use = true;
-                            break;
-                        }
-                    }
-                    if (!intervening_use) {
-                        retain->opcode = MIR_NOP;
-                        release->opcode = MIR_NOP;
-                        changes++;
-                    }
-                    break;
-                }
-                /* If ptr is used, stop searching (it may escape) */
-                if (mir_inst_uses(release, ptr)) break;
-            }
-        }
+bool mir_pass_enabled(const char* name) {
+    const char* at = getenv("CASPRIX_SKIP_PASSES");
+    const size_t length = strlen(name);
+    while (at && *at) {
+        const size_t word = strcspn(at, ",");
+        if (word == length && strncmp(at, name, length) == 0) return false;
+        at += word;
+        if (*at == ',') at++;
     }
-    return changes;
+    return true;
 }
 
 /* ================================================================
@@ -677,7 +687,7 @@ void mir_optimize_function(MirFunction* func, MirOptLevel level, MirOptStats* st
         }
 
         /* Phase 6: ARC elision */
-        if (level >= MIR_OPT_BASIC) {
+        if (level >= MIR_OPT_BASIC && mir_pass_enabled("arc-elision")) {
             int c = mir_pass_arc_elision(func);
             if (stats) stats->arc_pairs_elided += c;
             total_changes += c;

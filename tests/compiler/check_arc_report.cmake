@@ -26,9 +26,9 @@ func used_twice() -> int { let n: Node = new Node()
  return a + n.v }
 func main() -> int { return hand_over() + used_twice() }
 "
-    "ARC hand_over: retains=1 releases=1 adjacent=0 handover=1 borrow=0 kept=0 throwing=0 crossing=0"
-    "ARC used_twice: retains=1 releases=1 adjacent=0 handover=0 borrow=0 kept=1 throwing=0 crossing=0"
-    "ARC total: retains=2 releases=3 adjacent=0 handover=1 borrow=0 kept=1 throwing=0 crossing=0")
+    "ARC hand_over: retains=1 releases=1 adjacent=0 handover=1 guard=0 borrow=0 kept=0 throwing=0 crossing=0"
+    "ARC used_twice: retains=1 releases=1 adjacent=0 handover=0 guard=0 borrow=0 kept=1 throwing=0 crossing=0"
+    "ARC total: retains=2 releases=3 adjacent=0 handover=1 guard=0 borrow=0 kept=1 throwing=0 crossing=0")
 
 # The release waits behind the exception test, on both of its branches.
 report(throwing "${node}
@@ -38,4 +38,4 @@ func can_throw() -> int { let n: Node = new Node()
  return risky(n) }
 func main() -> int { try { return can_throw() } catch (e: E) { return 1 } }
 "
-    "ARC can_throw: retains=1 releases=2 adjacent=0 handover=0 borrow=0 kept=0 throwing=1 crossing=0")
+    "ARC can_throw: retains=1 releases=2 adjacent=0 handover=0 guard=0 borrow=0 kept=0 throwing=1 crossing=0")

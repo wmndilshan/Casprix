@@ -11,6 +11,7 @@ typedef struct {
     int releases;
     int adjacent;     /* released again before anything can notice */
     int handover;     /* released after its only use, an argument of a call */
+    int guard;        /* held during a call that only looks at it: mostly needed */
     int borrow;       /* only read until it is released, across stores or calls */
     int kept;         /* released in the block, but used in another way */
     int throwing;     /* the block ends to test for an exception first */

@@ -338,7 +338,8 @@ struct MirInst {
         struct { MirValueId source; } transfer;
 
         /* ARC retain/release, drop */
-        struct { MirValueId ptr; } refop;
+        struct { MirValueId ptr;
+                 bool for_callee; /* retain: the next call that gets ptr releases it */ } refop;
 
         /* Obj alloc — managed_offsets are byte offsets of ARC-owned fields */
         struct {
@@ -688,6 +689,8 @@ void       mir_build_drop(MirBuilder* b, MirValueId value);
 
 /* Reference counting */
 void       mir_build_arc_retain(MirBuilder* b, MirValueId ptr);
+/* The same, when the next call that gets `ptr` takes the reference over. */
+void       mir_build_arc_retain_for_callee(MirBuilder* b, MirValueId ptr);
 void       mir_build_arc_release(MirBuilder* b, MirValueId ptr);
 MirValueId mir_build_obj_alloc(MirBuilder* b, const char* class_name, int size);
 MirValueId mir_build_obj_alloc_ex(MirBuilder* b, const char* class_name, int size,
