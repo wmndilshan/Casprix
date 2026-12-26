@@ -623,6 +623,11 @@ if(BUILD_COMPILER AND TARGET casprix)
                 ENVIRONMENT "CASPRIX_SOURCE_ROOT=${CMAKE_SOURCE_DIR}")
         endif()
     endforeach()
+    # Async functions are parsed and checked, but no backend can compile them.
+    if(TEST compiler_test_async)
+        set_tests_properties(compiler_test_async PROPERTIES
+            PASS_REGULAR_EXPRESSION "cannot be compiled: no backend implements")
+    endif()
 
     add_test(
         NAME compiler_c_entrypoint_linkage

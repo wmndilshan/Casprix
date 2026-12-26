@@ -1510,7 +1510,7 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
             generate_asm_variable(gen, expr, reg, symbols);
             break;
         case EXPR_AWAIT:
-            /* Await is handled by async lowering; no-op in asm gen */
+            /* Unreachable: the driver rejects async functions. */
             break;
         case EXPR_BINARY:
             generate_asm_binary(gen, expr, reg, symbols);

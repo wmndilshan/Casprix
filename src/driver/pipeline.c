@@ -610,6 +610,19 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
         result = 0; goto done;
     }
 
+    /* The state machines above are not connected to any backend, and running
+     * an async function as an ordinary call would change what it means. */
+    for (int i = 0; i < ctx.stmt_count; i++) {
+        const Stmt* stmt = ctx.statements[i];
+        if (stmt && stmt->type == STMT_FUNCTION && stmt->as.function.is_async) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "async function '%s' cannot be compiled: "
+                     "no backend implements 'async' and 'await' yet", stmt->as.function.name);
+            report_semantic_error(stmt->line, stmt->column, msg);
+            result = 65; goto done;
+        }
+    }
+
     /* --- Phase 5: canonical MIR preparation (shared across consumers) --- */
     if (g_config.use_mir || g_config.safe_mode) {
         MirPipelineOptions mir_opts;
