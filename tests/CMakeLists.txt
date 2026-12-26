@@ -194,6 +194,25 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/android/test_text_input_states.c" AND
     add_test(NAME android_test_text_input_states COMMAND android_test_text_input_states)
 endif()
 
+# Layout engine, without a window: the drawing calls are stubs.
+add_executable(skia_layout_stability
+    skia/test_layout_stability.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/scene_graph.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/widgets.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/layout.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/events.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/style.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/animation.c
+    ${CMAKE_SOURCE_DIR}/runtime/skia/text.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/android/a11y_skia_stub.c
+)
+target_include_directories(skia_layout_stability PRIVATE
+    ${CMAKE_SOURCE_DIR}/runtime/skia
+    ${CMAKE_SOURCE_DIR}/runtime
+)
+target_link_libraries(skia_layout_stability PRIVATE m)
+add_test(NAME skia_layout_stability COMMAND skia_layout_stability)
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/android/test_android_runtime.c")
     add_executable(android_test_runtime
         android/test_android_runtime.c
