@@ -235,6 +235,70 @@ static inline CvmReg cvm_safe_fptosi(double d) {
     return (CvmReg)(uint64_t)(int64_t)d;
 }
 
+/* A register holds every floating-point value as the bits of a double. An f32
+ * is rounded whenever one is produced, so it has the value a float would. */
+static inline bool cvm_is_float(const MirType* type) {
+    return type && (type->kind == MIR_TYPE_F32 || type->kind == MIR_TYPE_F64);
+}
+
+static inline CvmReg cvm_float_reg(double value, const MirType* type) {
+    if (type && type->kind == MIR_TYPE_F32) value = (double)(float)value;
+    return cvm_f64_to_bits(value);
+}
+
+static CvmReg cvm_float_arith(MirOpcode opcode, CvmReg lhs_bits, CvmReg rhs_bits,
+                              const MirType* type) {
+    double lhs = cvm_bits_to_f64(lhs_bits);
+    double rhs = cvm_bits_to_f64(rhs_bits);
+    switch (opcode) {
+        case MIR_FADD: lhs += rhs; break;
+        case MIR_FSUB: lhs -= rhs; break;
+        case MIR_FMUL: lhs *= rhs; break;
+        default:       lhs /= rhs; break;
+    }
+    return cvm_float_reg(lhs, type);
+}
+
+static bool cvm_compare(MirOpcode opcode, CvmReg lhs, CvmReg rhs, MirType* type) {
+    int order;
+    if (cvm_is_float(type)) {
+        /* A NaN is unordered: only != holds. */
+        double a = cvm_bits_to_f64(lhs);
+        double b = cvm_bits_to_f64(rhs);
+        switch (opcode) {
+            case MIR_CMP_EQ: return a == b;
+            case MIR_CMP_NE: return a != b;
+            case MIR_CMP_LT: return a < b;
+            case MIR_CMP_LE: return a <= b;
+            case MIR_CMP_GT: return a > b;
+            default:         return a >= b;
+        }
+    }
+    if (opcode == MIR_CMP_EQ) return lhs == rhs;
+    if (opcode == MIR_CMP_NE) return lhs != rhs;
+    order = cvm_integer_compare(lhs, rhs, type);
+    switch (opcode) {
+        case MIR_CMP_LT: return order < 0;
+        case MIR_CMP_LE: return order <= 0;
+        case MIR_CMP_GT: return order > 0;
+        default:         return order >= 0;
+    }
+}
+
+/* MIR_CAST, MIR_TRUNC, MIR_ZEXT, MIR_SEXT, MIR_SITOFP and MIR_FPTOSI: the
+ * types of the operand and of the result say what has to happen. */
+static CvmReg cvm_convert(CvmReg value, MirType* from, MirType* to) {
+    if (!to) return value;
+    if (cvm_is_float(to)) {
+        if (cvm_is_float(from)) return cvm_float_reg(cvm_bits_to_f64(value), to);
+        return cvm_float_reg(from && mir_type_is_unsigned(from)
+            ? (double)value : (double)(int64_t)value, to);
+    }
+    if (cvm_is_float(from)) value = cvm_safe_fptosi(cvm_bits_to_f64(value));
+    if (!mir_type_is_integer(to)) return value;
+    return cpx_int_normalize(value, cvm_integer_width(to), !mir_type_is_unsigned(to));
+}
+
 /* ─────────────────────────────────────────────────────────────
  * Profile management
  * ───────────────────────────────────────────────────────────── */
@@ -424,12 +488,22 @@ static uint64_t cvm_load_bits(const void* ptr, const MirType* ty) {
         case MIR_TYPE_U16:  return v & 0xffffu;
         case MIR_TYPE_I32:  return (uint64_t)(int64_t)(int32_t)v;
         case MIR_TYPE_U32:  return v & 0xffffffffu;
+        case MIR_TYPE_F32: {
+            float f;
+            memcpy(&f, ptr, sizeof(f));
+            return cvm_f64_to_bits((double)f);
+        }
         default:            return v;
     }
 }
 
 static void cvm_store_bits(void* ptr, uint64_t v, const MirType* ty) {
     if (ty && ty->kind == MIR_TYPE_BOOL) v &= 1u;
+    if (ty && ty->kind == MIR_TYPE_F32) {
+        float f = (float)cvm_bits_to_f64(v);
+        memcpy(ptr, &f, sizeof(f));
+        return;
+    }
     memcpy(ptr, &v, (size_t)cvm_mem_width(ty));
 }
 
@@ -883,7 +957,7 @@ op_const_int:
     NEXT_INST();
 
 op_const_float:
-    SET(inst->result, cvm_f64_to_bits(inst->as.imm_f64));
+    SET(inst->result, cvm_float_reg(inst->as.imm_f64, inst->type));
     NEXT_INST();
 
 op_const_bool:
@@ -955,11 +1029,15 @@ op_neg: {
     NEXT_INST();
 }
 
-op_fadd: SET(inst->result, cvm_f64_to_bits(cvm_bits_to_f64(REG(inst->as.binary.lhs)) + cvm_bits_to_f64(REG(inst->as.binary.rhs)))); NEXT_INST();
-op_fsub: SET(inst->result, cvm_f64_to_bits(cvm_bits_to_f64(REG(inst->as.binary.lhs)) - cvm_bits_to_f64(REG(inst->as.binary.rhs)))); NEXT_INST();
-op_fmul: SET(inst->result, cvm_f64_to_bits(cvm_bits_to_f64(REG(inst->as.binary.lhs)) * cvm_bits_to_f64(REG(inst->as.binary.rhs)))); NEXT_INST();
-op_fdiv: SET(inst->result, cvm_f64_to_bits(cvm_bits_to_f64(REG(inst->as.binary.lhs)) / cvm_bits_to_f64(REG(inst->as.binary.rhs)))); NEXT_INST();
-op_fneg: SET(inst->result, cvm_f64_to_bits(-cvm_bits_to_f64(REG(inst->as.unary.operand)))); NEXT_INST();
+op_fadd:
+op_fsub:
+op_fmul:
+op_fdiv:
+    SET(inst->result, cvm_float_arith(inst->opcode, REG(inst->as.binary.lhs), REG(inst->as.binary.rhs), inst->type));
+    NEXT_INST();
+op_fneg:
+    SET(inst->result, cvm_float_reg(-cvm_bits_to_f64(REG(inst->as.unary.operand)), inst->type));
+    NEXT_INST();
 
 op_band:
 op_bor:
@@ -1002,70 +1080,32 @@ op_ushr: {
     NEXT_INST();
 }
 
-op_cmp_eq: SET(inst->result, REG(inst->as.binary.lhs) == REG(inst->as.binary.rhs) ? 1u : 0u); NEXT_INST();
-op_cmp_ne: SET(inst->result, REG(inst->as.binary.lhs) != REG(inst->as.binary.rhs) ? 1u : 0u); NEXT_INST();
-op_cmp_lt: {
-    CvmReg lhs = REG(inst->as.binary.lhs), rhs = REG(inst->as.binary.rhs);
-    MirType* type = mir_function_value_type(func, inst->as.binary.lhs);
-    SET(inst->result, cvm_integer_compare(lhs, rhs, type) < 0 ? 1u : 0u); NEXT_INST();
-}
-op_cmp_le: {
-    CvmReg lhs = REG(inst->as.binary.lhs), rhs = REG(inst->as.binary.rhs);
-    MirType* type = mir_function_value_type(func, inst->as.binary.lhs);
-    SET(inst->result, cvm_integer_compare(lhs, rhs, type) <= 0 ? 1u : 0u); NEXT_INST();
-}
-op_cmp_gt: {
-    CvmReg lhs = REG(inst->as.binary.lhs), rhs = REG(inst->as.binary.rhs);
-    MirType* type = mir_function_value_type(func, inst->as.binary.lhs);
-    SET(inst->result, cvm_integer_compare(lhs, rhs, type) > 0 ? 1u : 0u); NEXT_INST();
-}
-op_cmp_ge: {
-    CvmReg lhs = REG(inst->as.binary.lhs), rhs = REG(inst->as.binary.rhs);
-    MirType* type = mir_function_value_type(func, inst->as.binary.lhs);
-    SET(inst->result, cvm_integer_compare(lhs, rhs, type) >= 0 ? 1u : 0u); NEXT_INST();
-}
+op_cmp_eq:
+op_cmp_ne:
+op_cmp_lt:
+op_cmp_le:
+op_cmp_gt:
+op_cmp_ge:
+    SET(inst->result, cvm_compare(inst->opcode, REG(inst->as.binary.lhs), REG(inst->as.binary.rhs),
+        mir_function_value_type(func, inst->as.binary.lhs)) ? 1u : 0u);
+    NEXT_INST();
 
 op_logic_and: SET(inst->result, (REG(inst->as.binary.lhs) && REG(inst->as.binary.rhs)) ? 1u : 0u); NEXT_INST();
 op_logic_or:  SET(inst->result, (REG(inst->as.binary.lhs) || REG(inst->as.binary.rhs)) ? 1u : 0u); NEXT_INST();
 op_logic_not: SET(inst->result, !REG(inst->as.unary.operand) ? 1u : 0u); NEXT_INST();
 
 op_cast:
-    /* Integer widening / narrowing / float conversion based on target_type */
-    if (inst->as.unary.target_type) {
-        MirTypeKind k = inst->as.unary.target_type->kind;
-        if (k == MIR_TYPE_F64 || k == MIR_TYPE_F32) {
-            SET(inst->result, cvm_f64_to_bits((double)(int64_t)REG(inst->as.unary.operand)));
-        } else {
-            SET(inst->result, REG(inst->as.unary.operand));
-        }
-    } else {
-        SET(inst->result, REG(inst->as.unary.operand));
-    }
+op_trunc:
+op_zext:
+op_sext:
+op_sitofp:
+op_fptosi:
+    SET(inst->result, cvm_convert(REG(inst->as.unary.operand),
+        mir_function_value_type(func, inst->as.unary.operand), inst->as.unary.target_type));
     NEXT_INST();
 
 op_bitcast:
     SET(inst->result, REG(inst->as.unary.operand));
-    NEXT_INST();
-
-op_trunc:
-    SET(inst->result, REG(inst->as.unary.operand) & 0xFFFFFFFFu);
-    NEXT_INST();
-
-op_zext:
-    SET(inst->result, REG(inst->as.unary.operand));
-    NEXT_INST();
-
-op_sext:
-    /* Sign-extend 32-bit to 64-bit */
-    SET(inst->result, (CvmReg)(int64_t)(int32_t)REG(inst->as.unary.operand));
-    NEXT_INST();
-
-op_sitofp:
-    SET(inst->result, cvm_f64_to_bits((double)(int64_t)REG(inst->as.unary.operand)));
-    NEXT_INST();
-
-op_fptosi:
-    SET(inst->result, cvm_safe_fptosi(cvm_bits_to_f64(REG(inst->as.unary.operand))));
     NEXT_INST();
 
 op_global_addr: {
@@ -1313,7 +1353,7 @@ done:
             vm->inst_executed++;
             switch (inst->opcode) {
                 case MIR_CONST_INT:   SET(inst->result, (CvmReg)(uint64_t)inst->as.imm_i64); break;
-                case MIR_CONST_FLOAT: SET(inst->result, cvm_f64_to_bits(inst->as.imm_f64)); break;
+                case MIR_CONST_FLOAT: SET(inst->result, cvm_float_reg(inst->as.imm_f64, inst->type)); break;
                 case MIR_CONST_BOOL:  SET(inst->result, inst->as.imm_bool ? 1u : 0u); break;
                 case MIR_CONST_STRING: {
                     char* s = casprix_native_str_from_cstr(inst->as.imm_string);
@@ -1348,11 +1388,12 @@ done:
                     SET(inst->result, result); break;
                 }
                 case MIR_NEG: { MirType* t = mir_function_value_type(func, inst->as.unary.operand); CvmReg result; if (!cvm_integer_result(vm, cpx_int_negate_checked(REG(inst->as.unary.operand), cvm_integer_width(t)), t, &result)) goto done_sw; SET(inst->result, result); break; }
-                case MIR_FADD: SET(inst->result, cvm_f64_to_bits(cvm_bits_to_f64(REG(inst->as.binary.lhs)) + cvm_bits_to_f64(REG(inst->as.binary.rhs)))); break;
-                case MIR_FSUB: SET(inst->result, cvm_f64_to_bits(cvm_bits_to_f64(REG(inst->as.binary.lhs)) - cvm_bits_to_f64(REG(inst->as.binary.rhs)))); break;
-                case MIR_FMUL: SET(inst->result, cvm_f64_to_bits(cvm_bits_to_f64(REG(inst->as.binary.lhs)) * cvm_bits_to_f64(REG(inst->as.binary.rhs)))); break;
-                case MIR_FDIV: SET(inst->result, cvm_f64_to_bits(cvm_bits_to_f64(REG(inst->as.binary.lhs)) / cvm_bits_to_f64(REG(inst->as.binary.rhs)))); break;
-                case MIR_FNEG: SET(inst->result, cvm_f64_to_bits(-cvm_bits_to_f64(REG(inst->as.unary.operand)))); break;
+                case MIR_FADD: case MIR_FSUB: case MIR_FMUL: case MIR_FDIV:
+                    SET(inst->result, cvm_float_arith(inst->opcode, REG(inst->as.binary.lhs),
+                        REG(inst->as.binary.rhs), inst->type)); break;
+                case MIR_FNEG:
+                    SET(inst->result, cvm_float_reg(
+                        -cvm_bits_to_f64(REG(inst->as.unary.operand)), inst->type)); break;
                 case MIR_BAND: case MIR_BOR: case MIR_BXOR: { MirType* t = mir_function_value_type(func, inst->as.binary.lhs); char op = inst->opcode == MIR_BAND ? '&' : inst->opcode == MIR_BOR ? '|' : '^'; CvmReg result; if (!cvm_integer_result(vm, cpx_int_bitwise_checked(REG(inst->as.binary.lhs), REG(inst->as.binary.rhs), cvm_integer_width(t), op), t, &result)) goto done_sw; SET(inst->result, result); break; }
                 case MIR_BNOT: { MirType* t = mir_function_value_type(func, inst->as.unary.operand); CvmReg result; if (!cvm_integer_result(vm, cpx_int_bitwise_checked(REG(inst->as.unary.operand), 0, cvm_integer_width(t), '~'), t, &result)) goto done_sw; SET(inst->result, result); break; }
                 case MIR_SHL: case MIR_SHR: case MIR_USHR: {
@@ -1362,26 +1403,21 @@ done:
                     SET(inst->result, shifted);
                     break;
                 }
-                case MIR_CMP_EQ: SET(inst->result, REG(inst->as.binary.lhs) == REG(inst->as.binary.rhs) ? 1u : 0u); break;
-                case MIR_CMP_NE: SET(inst->result, REG(inst->as.binary.lhs) != REG(inst->as.binary.rhs) ? 1u : 0u); break;
-                case MIR_CMP_LT: { MirType* t=mir_function_value_type(func,inst->as.binary.lhs); SET(inst->result,cvm_integer_compare(REG(inst->as.binary.lhs),REG(inst->as.binary.rhs),t)<0?1u:0u); break; }
-                case MIR_CMP_LE: { MirType* t=mir_function_value_type(func,inst->as.binary.lhs); SET(inst->result,cvm_integer_compare(REG(inst->as.binary.lhs),REG(inst->as.binary.rhs),t)<=0?1u:0u); break; }
-                case MIR_CMP_GT: { MirType* t=mir_function_value_type(func,inst->as.binary.lhs); SET(inst->result,cvm_integer_compare(REG(inst->as.binary.lhs),REG(inst->as.binary.rhs),t)>0?1u:0u); break; }
-                case MIR_CMP_GE: { MirType* t=mir_function_value_type(func,inst->as.binary.lhs); SET(inst->result,cvm_integer_compare(REG(inst->as.binary.lhs),REG(inst->as.binary.rhs),t)>=0?1u:0u); break; }
+                case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT:
+                case MIR_CMP_LE: case MIR_CMP_GT: case MIR_CMP_GE:
+                    SET(inst->result, cvm_compare(inst->opcode, REG(inst->as.binary.lhs),
+                        REG(inst->as.binary.rhs),
+                        mir_function_value_type(func, inst->as.binary.lhs)) ? 1u : 0u); break;
                 case MIR_LOGIC_AND: SET(inst->result, (REG(inst->as.binary.lhs) && REG(inst->as.binary.rhs)) ? 1u : 0u); break;
                 case MIR_LOGIC_OR:  SET(inst->result, (REG(inst->as.binary.lhs) || REG(inst->as.binary.rhs)) ? 1u : 0u); break;
                 case MIR_LOGIC_NOT: SET(inst->result, !REG(inst->as.unary.operand) ? 1u : 0u); break;
-                case MIR_CAST:
                 case MIR_BITCAST:
-                case MIR_ZEXT:
-                case MIR_SEXT:
                     SET(inst->result, REG(inst->as.unary.operand)); break;
-                case MIR_TRUNC:
-                    SET(inst->result, REG(inst->as.unary.operand) & 0xFFFFFFFFu); break;
-                case MIR_SITOFP:
-                    SET(inst->result, cvm_f64_to_bits((double)(int64_t)REG(inst->as.unary.operand))); break;
-                case MIR_FPTOSI:
-                    SET(inst->result, cvm_safe_fptosi(cvm_bits_to_f64(REG(inst->as.unary.operand)))); break;
+                case MIR_CAST: case MIR_TRUNC: case MIR_ZEXT: case MIR_SEXT:
+                case MIR_SITOFP: case MIR_FPTOSI:
+                    SET(inst->result, cvm_convert(REG(inst->as.unary.operand),
+                        mir_function_value_type(func, inst->as.unary.operand),
+                        inst->as.unary.target_type)); break;
                 case MIR_GLOBAL_ADDR: {
                     CvmReg* slot = cvm_global_addr(vm, inst->as.global_name);
                     if (!slot) { vm->trap_code = 7; goto done_sw; }
