@@ -77,5 +77,13 @@ func main() -> int { print(1)
         if(NOT outv STREQUAL "1\ntwo\nthree\nfour\n")
             message(FATAL_ERROR "order ${mode} printed:\n${outv}")
         endif()
+        # Lost output is not silent.
+        if(EXISTS /dev/full)
+            execute_process(COMMAND sh -c "exec \"$0\" > /dev/full" "${OUTPUT_DIR}/order"
+                ERROR_VARIABLE errv TIMEOUT 30)
+            if(NOT errv MATCHES "output could not be written")
+                message(FATAL_ERROR "order ${mode} lost its output and said nothing:\n${errv}")
+            endif()
+        endif()
     endforeach()
 endif()
