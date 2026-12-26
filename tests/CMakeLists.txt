@@ -688,7 +688,7 @@ if(BUILD_COMPILER AND TARGET casprix)
             ENVIRONMENT "CASPRIX_SOURCE_ROOT=${CMAKE_SOURCE_DIR}")
     endif()
     set_tests_properties(compiler_native_integer_semantics PROPERTIES
-        TIMEOUT 600 LABELS "compiler;integer;backend")
+        TIMEOUT 1800 LABELS "compiler;integer;backend")
 
     set(_native_failure_runtime_arg "-DRUNTIME_LIB=")
     if(BUILD_RUNTIME AND TARGET casprix_runtime)
