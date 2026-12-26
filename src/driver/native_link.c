@@ -72,6 +72,7 @@ static const char* const k_inline_runtime_sources[] = {
     "runtime/memory/tlocal_heap.c", "runtime/memory/native_class.c",
     "runtime/memory/native_string.c", "runtime/memory/native_strbuf.c",
     "runtime/memory/native_array.c",
+    "runtime/print.c", "runtime/io/direct_io.c", "runtime/io/fast_format.c",
     "runtime/object.c", "src/support/arena.c", "runtime/stdlib/string_ops.c"
 };
 
@@ -79,6 +80,10 @@ static const char* const k_inline_ai_sources[] = {
     "runtime/ai/core/tensor.c", "runtime/ai/core/autograd.c",
     "runtime/ai/core/bindings.c"
 };
+
+#define INLINE_SOURCE_COUNT                                                    \
+    (sizeof(k_inline_runtime_sources) / sizeof(k_inline_runtime_sources[0]) +  \
+     sizeof(k_inline_ai_sources) / sizeof(k_inline_ai_sources[0]))
 
 static void append_inline_runtime_includes(DriverArgv* args, const char* root,
                                            bool have_root, char inc_bufs[3][1200]) {
@@ -98,7 +103,7 @@ static void append_inline_runtime_includes(DriverArgv* args, const char* root,
 
 static void append_inline_runtime_sources(DriverArgv* args, const char* root,
                                           bool have_root, bool include_ai,
-                                          char source_bufs[14][1200]) {
+                                          char source_bufs[INLINE_SOURCE_COUNT][1200]) {
     size_t basic_count = sizeof(k_inline_runtime_sources) / sizeof(k_inline_runtime_sources[0]);
     size_t ai_count = include_ai
         ? sizeof(k_inline_ai_sources) / sizeof(k_inline_ai_sources[0])
@@ -411,7 +416,7 @@ int native_link(const char* input, const char* exe_path, const NativeLinkNeeds* 
     const char* gcc = get_tool_command(TOOL_GCC);
     char runtime[1024] = "", stdlib[1024] = "", gui[1024] = "", gui_c[1024] = "";
     char final_path[1200], temp_path[1300];
-    char root[1024] = "", sources[14][1200], includes[3][1200];
+    char root[1024] = "", sources[INLINE_SOURCE_COUNT][1200], includes[3][1200];
     const bool need_full = needs->gui || needs->full_runtime;
     bool is_managed_rt = false;
     bool have_runtime = find_preferred_runtime_lib(input, exe_path, need_full,

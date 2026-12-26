@@ -2,6 +2,7 @@
  * bounds checks, literals, and what keeps a sliced array alive. */
 #include "mir_lower_internal.h"
 
+#include <limits.h>
 #include <string.h>
 
 /* Heap arrays reserve slot 0 for the backend metadata pointer
