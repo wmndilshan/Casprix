@@ -714,57 +714,39 @@ if(BUILD_COMPILER AND TARGET casprix)
     set_tests_properties(compiler_mir_native_direct PROPERTIES
         TIMEOUT 1800 LABELS "compiler;native;mir;backend")
 
-    add_test(NAME compiler_mir_native_direct_int
-        COMMAND ${CMAKE_COMMAND}
-            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
-            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
-            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/mir_native_direct_int
-            -DC_COMPILER=${CMAKE_C_COMPILER}
-            -DHOST_WINDOWS=${WIN32}
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_mir_native_direct_int.cmake)
-    set_tests_properties(compiler_mir_native_direct_int PROPERTIES
-        TIMEOUT 3600 LABELS "compiler;native;mir;backend")
+    # Every case compiles and runs about ten programs; host compiles dominate.
+    function(add_direct_differential name shards)
+        math(EXPR last "${shards} - 1")
+        foreach(index RANGE ${last})
+            set(test compiler_mir_native_direct_${name}.${index})
+            add_test(NAME ${test}
+                COMMAND ${CMAKE_COMMAND}
+                    -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+                    -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
+                    -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/mir_native_direct_${name}_${index}
+                    -DC_COMPILER=${CMAKE_C_COMPILER}
+                    -DHOST_WINDOWS=${WIN32}
+                    -DSHARD_INDEX=${index}
+                    -DSHARD_COUNT=${shards}
+                    ${ARGN}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_mir_native_direct_${name}.cmake)
+            set_tests_properties(${test} PROPERTIES
+                TIMEOUT 1800 LABELS "compiler;native;mir;backend")
+        endforeach()
+    endfunction()
 
-    add_test(NAME compiler_mir_native_direct_call
-        COMMAND ${CMAKE_COMMAND}
-            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
-            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
-            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/mir_native_direct_call
-            -DC_COMPILER=${CMAKE_C_COMPILER}
-            -DHOST_WINDOWS=${WIN32}
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_mir_native_direct_call.cmake)
-    set_tests_properties(compiler_mir_native_direct_call PROPERTIES
-        TIMEOUT 7200 LABELS "compiler;native;mir;backend")
-
-    add_test(NAME compiler_mir_native_direct_mem
-        COMMAND ${CMAKE_COMMAND}
-            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
-            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
-            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/mir_native_direct_mem
-            -DC_COMPILER=${CMAKE_C_COMPILER}
-            -DHOST_WINDOWS=${WIN32}
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_mir_native_direct_mem.cmake)
-    # 46 workloads x 4 paths x 2 levels. Host compiles dominate.
-    set_tests_properties(compiler_mir_native_direct_mem PROPERTIES
-        TIMEOUT 3600 LABELS "compiler;native;mir;backend")
-
-    add_test(NAME compiler_mir_native_direct_own
-        COMMAND ${CMAKE_COMMAND}
-            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
-            -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
-            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/mir_native_direct_own
-            -DHOST_WINDOWS=${WIN32}
-            -DNASM_EXE=${CMAKE_ASM_NASM_COMPILER}
-            -DC_COMPILER=${CMAKE_C_COMPILER}
-            -DRUNTIME_LIB=$<TARGET_FILE:casprix_runtime>
-            -DSANITIZER_FLAGS=${CASPRIX_SANITIZER_FLAGS}
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_mir_native_direct_own.cmake)
+    add_direct_differential(int  8)
+    add_direct_differential(call 8)
+    add_direct_differential(mem  8)
+    set(_own_args -DNASM_EXE=${CMAKE_ASM_NASM_COMPILER}
+        -DRUNTIME_LIB=$<TARGET_FILE:casprix_runtime>
+        -DSANITIZER_FLAGS=${CASPRIX_SANITIZER_FLAGS})
+    add_direct_differential(own  3 ${_own_args})
     if(BUILD_RUNTIME AND TARGET casprix_runtime)
-        set_tests_properties(compiler_mir_native_direct_own PROPERTIES
+        set_tests_properties(compiler_mir_native_direct_own.0 compiler_mir_native_direct_own.1
+            compiler_mir_native_direct_own.2 PROPERTIES
             ENVIRONMENT "CASPRIX_RUNTIME_LIB=$<TARGET_FILE:casprix_runtime>;CASPRIX_SOURCE_ROOT=${CMAKE_SOURCE_DIR}")
     endif()
-    set_tests_properties(compiler_mir_native_direct_own PROPERTIES
-        TIMEOUT 1800 LABELS "compiler;native;mir;backend")
 
     add_test(NAME compiler_cvm_cycle_reclaim
         COMMAND ${CMAKE_COMMAND}
@@ -928,8 +910,8 @@ if(BUILD_COMPILER AND TARGET casprix)
                     -DCASPRIX_EXE=$<TARGET_FILE:casprix>
                     -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
                     -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/${name}_${index}
-                    -DC_COMPILER=${CMAKE_C_COMPILER}
                     -DHOST_WINDOWS=${WIN32}
+                    -DC_COMPILER=${CMAKE_C_COMPILER}
                     -DSHARD_INDEX=${index}
                     -DSHARD_COUNT=${shards}
                     -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/${script})

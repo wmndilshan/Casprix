@@ -9,6 +9,7 @@ if(NOT DEFINED CASPRIX_EXE OR NOT DEFINED SOURCE_ROOT OR
     message(FATAL_ERROR "missing direct memory differential arguments")
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/direct_shards.cmake")
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
 if(HOST_WINDOWS)
     set(EXE_SUFFIX ".exe")
@@ -20,6 +21,7 @@ set(VALID_CELLS 0)
 set(FAIL_CELLS 0)
 
 function(run_mem name source)
+    direct_shard_gate(VALID)
     set(input "${OUTPUT_DIR}/${name}.cpx")
     file(WRITE "${input}" "${source}\n")
     foreach(level IN ITEMS 0 2)
@@ -487,6 +489,7 @@ func main() -> bool {
 ]=])
 
 function(expect_reject name source needle)
+    direct_shard_gate(REJECT)
     set(input "${OUTPUT_DIR}/${name}.cpx")
     file(WRITE "${input}" "${source}\n")
     execute_process(COMMAND "${CASPRIX_EXE}" --check-only "${input}"
@@ -611,6 +614,7 @@ if(at LESS 0)
 endif()
 
 function(run_genc name source)
+    direct_shard_gate(GENC)
     set(input "${OUTPUT_DIR}/${name}.cpx")
     set(base "${OUTPUT_DIR}/${name}_genc")
     file(WRITE "${input}" "${source}\n")
@@ -656,6 +660,5 @@ func main() -> bool {
 ]=])
 
 message(STATUS "direct memory source cells valid=${VALID_CELLS} failed=${FAIL_CELLS}")
-if(NOT VALID_CELLS EQUAL 368)
-    message(FATAL_ERROR "expected 368 memory source cells, got ${VALID_CELLS}")
-endif()
+direct_check_cells(VALID "${VALID_CELLS}" 8)
+direct_check_total(52)

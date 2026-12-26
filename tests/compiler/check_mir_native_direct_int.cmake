@@ -8,6 +8,7 @@ if(NOT DEFINED CASPRIX_EXE OR NOT DEFINED SOURCE_ROOT OR
     message(FATAL_ERROR "missing direct integer differential arguments")
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/direct_shards.cmake")
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
 if(HOST_WINDOWS)
     set(EXE_SUFFIX ".exe")
@@ -19,6 +20,7 @@ set(VALID_CELLS 0)
 set(FAIL_CELLS 0)
 
 function(run_bool name mnemonic source)
+    direct_shard_gate(VALID)
     set(input "${OUTPUT_DIR}/${name}.cpx")
     file(WRITE "${input}" "${source}\n")
     foreach(level IN ITEMS 0 2)
@@ -110,6 +112,7 @@ function(run_bool name mnemonic source)
 endfunction()
 
 function(run_trap name trap_code message source)
+    direct_shard_gate(TRAP)
     set(input "${OUTPUT_DIR}/${name}.cpx")
     file(WRITE "${input}" "${source}\n")
     foreach(level IN ITEMS 0 2)
@@ -253,6 +256,6 @@ run_trap(taken 10 "division by zero" [=[func main() -> i64 {
 }]=])
 
 message(STATUS "direct integer differential valid_cells=${VALID_CELLS} fail_cells=${FAIL_CELLS}")
-if(NOT VALID_CELLS EQUAL 440 OR NOT FAIL_CELLS EQUAL 170)
-    message(FATAL_ERROR "cell count valid=${VALID_CELLS} fail=${FAIL_CELLS}, expected 440 and 170")
-endif()
+direct_check_cells(VALID "${VALID_CELLS}" 10)
+direct_check_cells(TRAP "${FAIL_CELLS}" 10)
+direct_check_total(61)
