@@ -383,39 +383,18 @@ static void emit_mov(AssemblyGenerator* gen, const char* dest, const char* src) 
     emit_asm(gen, "    mov %s, %s\n", dest, src);
 }
 
-/* NASM `db "..."` must not contain raw newlines/quotes; escape for printf + NASM. */
+/* NASM does not interpret anything inside double quotes, so whatever cannot
+ * stand there is written as a number: db "a", 10, "b", 0. */
 static void emit_data_string_literal(AssemblyGenerator* gen, int idx, const char* raw) {
-    char esc[4096];
-    size_t j = 0;
-    for (size_t i = 0; raw[i] && j + 8 < sizeof(esc); i++) {
-        unsigned char c = (unsigned char)raw[i];
-        if (c == '%') {
-            esc[j++] = '%';
-            esc[j++] = '%';
-        } else if (c == '\\') {
-            esc[j++] = '\\';
-            esc[j++] = '\\';
-        } else if (c == '"') {
-            esc[j++] = '\\';
-            esc[j++] = '"';
-        } else if (c == '\n') {
-            esc[j++] = '\\';
-            esc[j++] = 'n';
-        } else if (c == '\r') {
-            esc[j++] = '\\';
-            esc[j++] = 'r';
-        } else if (c == '\t') {
-            esc[j++] = '\\';
-            esc[j++] = 't';
-        } else if (c >= 32 && c < 127) {
-            esc[j++] = (char)c;
-        } else {
-            int n = snprintf(esc + j, sizeof(esc) - j, "\\x%02X", (unsigned)c);
-            if (n > 0) j += (size_t)n;
-        }
+    emit_asm(gen, "    str_%d db ", idx);
+    for (const unsigned char* p = (const unsigned char*)raw; *p;) {
+        const unsigned char* end = p;
+        while (*end >= 32 && *end < 127 && *end != '"') end++;
+        if (end == p) emit_asm(gen, "%u, ", (unsigned)*p++);
+        else emit_asm(gen, "\"%.*s\", ", (int)(end - p), (const char*)p);
+        if (end > p) p = end;
     }
-    esc[j] = '\0';
-    emit_asm(gen, "    str_%d db \"%s\", 0\n", idx, esc);
+    emit_asm(gen, "0\n");
 }
 
 /* ── Local variable frame management ─────────────────────────────────────── */

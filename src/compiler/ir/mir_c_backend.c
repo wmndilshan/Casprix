@@ -175,7 +175,8 @@ static void c_emit_escaped_string(FILE* out, const char* text) {
             case '\r': fputs("\\r", out); break;
             case '\t': fputs("\\t", out); break;
             default:
-                if (c < 32 || c > 126) fprintf(out, "\\x%02X", c);
+                /* Octal: a hexadecimal escape would take following digits in. */
+                if (c < 32 || c > 126) fprintf(out, "\\%03o", c);
                 else fputc((int)c, out);
                 break;
         }
