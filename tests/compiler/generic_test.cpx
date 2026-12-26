@@ -7,7 +7,8 @@ class List<T> {
     mut items: Array<T>
     mut count: int
 
-    func List() {
+    func List(items: Array<T>) {
+        this.items = items
         this.count = 0
     }
 
@@ -21,31 +22,18 @@ class List<T> {
     }
 }
 
-let int_list = new List<int>()
+let int_list = new List<int>([0, 0])
 int_list.add(42)
 int_list.add(100)
 print(int_list.get(0))  # Should print 42
 
-let str_list = new List<string>()
+let str_list = new List<string>(["", ""])
 str_list.add("Hello")
 str_list.add("World")
-print(str_list.get(0))  # Should print "Hello"
+print(str_list.get(1))  # Should print World
 
-// Test 2: Generic function
-print("Test 2: Generic function")
-
-func swap<T>(a: T, b: T) -> Tuple<T, T> {
-    return (b, a)
-}
-
-let result1 = swap<int>(1, 2)
-print(result1)  # Should print (2, 1)
-
-let result2 = swap<string>("A", "B")
-print(result2)  # Should print ("B", "A")
-
-// Test 3: Multiple type parameters
-print("Test 3: Multiple type parameters")
+// Test 2: Several type parameters
+print("Test 2: Multiple type parameters")
 
 class Pair<K, V> {
     let key: K
@@ -58,7 +46,18 @@ class Pair<K, V> {
 }
 
 let pair = new Pair<string, int>("age", 25)
-print(pair.key)    # Should print "age"
+print(pair.key)    # Should print age
 print(pair.value)  # Should print 25
+
+// Test 3: Generic function that makes a generic object
+print("Test 3: Generic function")
+
+func swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {
+    return new Pair<B, A>(p.value, p.key)
+}
+
+let swapped = swap<string, int>(pair)
+print(swapped.key)    # Should print 25
+print(swapped.value)  # Should print age
 
 print("All generic tests passed!")

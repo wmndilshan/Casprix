@@ -283,6 +283,77 @@ static void release_globals(MirLowerCtx* ctx) {
     }
 }
 
+static MirValueId coerce_int_width(MirLowerCtx* ctx, MirValueId val, MirType* target);
+
+/* A static field is a module variable. The dot keeps its name apart from
+ * every variable of the program. */
+static const char* static_field_name(MirLowerCtx* ctx, const char* class_name,
+                                     const char* field_name) {
+    size_t length = strlen(class_name) + strlen(field_name) + 2;
+    char* name = (char*)mir_arena_alloc(ctx->module->arena, length);
+    snprintf(name, length, "%s.%s", class_name, field_name);
+    return name;
+}
+
+/* Address of the field named by a non-call EXPR_STATIC_ACCESS. The analyzer has
+ * already replaced the class by the one that declares the field. */
+static MirValueId static_field_slot(MirLowerCtx* ctx, const Expr* expr, MirType** type) {
+    const StaticAccessExpr* access = &expr->as.static_access;
+    *type = mir_lower_named_type(ctx, expr->data_type, expr->class_name);
+    return lower_global_addr(ctx,
+        static_field_name(ctx, access->class_name, access->member_name), *type, false);
+}
+
+/* The class declaration in `stmt`, unless it is a template that is never used. */
+static const ClassStmt* concrete_class(const Stmt* stmt) {
+    return stmt && stmt->type == STMT_CLASS && stmt->as.class_stmt.type_param_count == 0
+        ? &stmt->as.class_stmt : NULL;
+}
+
+/* Returns true if the class has static fields. */
+static bool register_static_fields(MirLowerCtx* ctx, const Stmt* stmt) {
+    const ClassStmt* cls = concrete_class(stmt);
+    bool found = false;
+    for (int i = 0; cls && i < cls->field_count; i++) {
+        const FieldDecl* field = &cls->fields[i];
+        const char* name;
+        if (!field->is_static) continue;
+        found = true;
+        if (field->type == TYPE_SLICE || field->type == TYPE_STATIC_ARRAY) {
+            mir_lower_error(ctx, "static field '%s.%s' cannot be a %s", cls->name, field->name,
+                            field->type == TYPE_SLICE ? "slice" : "fixed-size array");
+            continue;
+        }
+        name = static_field_name(ctx, cls->name, field->name);
+        mir_module_add_global(ctx->module, name,
+            mir_lower_named_type(ctx, field->type, field->class_name), false);
+        if (mir_lower_type_is_arc_class(ctx, field->type, field->class_name))
+            own_global(ctx, name);
+    }
+    return found;
+}
+
+/* Static fields get their values before the first module statement runs, in
+ * the order of their declaration. Until then a field holds zero. */
+static void initialize_static_fields(MirLowerCtx* ctx, const Stmt* stmt) {
+    const ClassStmt* cls = concrete_class(stmt);
+    for (int i = 0; cls && i < cls->field_count; i++) {
+        const FieldDecl* field = &cls->fields[i];
+        MirType* type;
+        MirValueId value;
+        MirValueId slot;
+        if (!field->is_static || !field->default_value) continue;
+        type = mir_lower_named_type(ctx, field->type, field->class_name);
+        value = mir_lower_expr(ctx, field->default_value);
+        slot = lower_global_addr(ctx, static_field_name(ctx, cls->name, field->name), type, false);
+        if (mir_lower_type_is_arc_class(ctx, field->type, field->class_name))
+            mir_lower_store_arc_owned(ctx, slot, value,
+                mir_lower_expr_transfers_fresh_arc(ctx, field->default_value));
+        else
+            mir_build_store(&ctx->builder, slot, coerce_int_width(ctx, value, type));
+    }
+}
+
 /* Makes every use of a function name in the module mean another one. */
 static void rename_function_uses(MirModule* module, const char* from, const char* to) {
     for (MirFunction* func = module->func_list; func; func = func->next_func)
@@ -1444,8 +1515,9 @@ MirValueId mir_lower_expr(MirLowerCtx* ctx, Expr* expr) {
                 mir_lower_release_temps(ctx, &args);
                 return value;
             }
-            mir_lower_error(ctx, "static fields are not supported by the MIR backends");
-            return mir_build_const_int(&ctx->builder, 0, mir_type_i64(ctx->module));
+            MirType* type;
+            MirValueId slot = static_field_slot(ctx, expr, &type);
+            return mir_build_load(&ctx->builder, slot, type);
         }
         case EXPR_AWAIT: {
             MirValueId future = mir_lower_expr(ctx, expr->as.await_expr.expression);
@@ -1759,6 +1831,16 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
         }
         /* An array that is a temporary dies with the statement. */
         mir_lower_release_if_fresh(ctx, place.array, place.object);
+    } else if (assign->target->type == EXPR_STATIC_ACCESS &&
+               !assign->target->as.static_access.is_method_call) {
+        MirType* type;
+        MirValueId value = mir_lower_expr(ctx, assign->value);
+        MirValueId slot = static_field_slot(ctx, assign->target, &type);
+        if (mir_lower_type_is_arc_class(ctx, assign->target->data_type, assign->target->class_name))
+            mir_lower_store_arc_owned(ctx, slot, value,
+                                      mir_lower_expr_transfers_fresh_arc(ctx, assign->value));
+        else
+            mir_build_store(&ctx->builder, slot, coerce_int_width(ctx, value, type));
     } else {
         mir_lower_error(ctx, "assignment to this expression is not supported by the MIR backends");
     }
@@ -2459,6 +2541,7 @@ static void lower_extern(MirLowerCtx* ctx, Stmt* stmt) {
 MirModule* mir_lower_program(Stmt** statements, int stmt_count,
                               SymbolTable* symtable, const char* module_name) {
     MirModule* module = mir_module_create(module_name);
+    bool has_static_fields = false;
 
     MirLowerCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -2505,6 +2588,9 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
             case STMT_CONST_DECL:
                 register_global_declaration(&ctx, statements[i]);
                 break;
+            case STMT_CLASS:
+                if (register_static_fields(&ctx, statements[i])) has_static_fields = true;
+                break;
             default:
                 break;
         }
@@ -2539,7 +2625,7 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
      * The legacy AST codegen already emits these as _start / main, so this
      * mirrors that behaviour on the MIR path. */
     {
-        bool has_toplevel = false;
+        bool has_toplevel = has_static_fields && mir_module_find_function(module, "main");
         for (int i = 0; i < stmt_count; i++) {
             if (!statements[i]) continue;
             switch (statements[i]->type) {
@@ -2568,6 +2654,8 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
             mir_builder_set_block(&ctx.builder, entry_bb);
             ctx.lowering_toplevel = true;
 
+            for (int i = 0; i < stmt_count; i++)
+                initialize_static_fields(&ctx, statements[i]);
             for (int i = 0; i < stmt_count; i++) {
                 if (!statements[i]) continue;
                 switch (statements[i]->type) {

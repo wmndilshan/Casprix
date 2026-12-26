@@ -163,3 +163,13 @@ managed_reject(tuple_type
 "func pair(a: int) -> Tuple<int, int> { return a }
 func main() -> int { return 0 }"
 "Tuple types are not implemented")
+
+managed_case(call_as_statement
+"mut total: int = 0
+func add<T>(value: T, by: int) { total = total + by }
+class Log<T> { static func note(by: int) { total = total + by } }
+func main() -> int { add<string>(\"a\", 3)
+ Log<int>.note(4)
+ add<int>(1, 5)
+ return total }"
+12)

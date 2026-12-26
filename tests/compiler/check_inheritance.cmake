@@ -223,12 +223,6 @@ func main() -> int { let a: Animal = new Dog()
  return f(4) }"
 14)
 
-managed_reject_lowering(static_field
-"class Tally { static mut count: int = 4
- func n() -> int { return 1 } }
-func main() -> int { return Tally.count }"
-"static fields are not supported by the MIR backends")
-
 # An override is called through the declaration it replaces.
 managed_reject(override_parameter_count
 "class A { func f(a: int) -> int { return 1 } }

@@ -344,7 +344,8 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         }
     }
 
-    if (assign->target->type == EXPR_MEMBER_ACCESS &&
+    if ((assign->target->type == EXPR_MEMBER_ACCESS ||
+         assign->target->type == EXPR_STATIC_ACCESS) &&
         assign->value->type == EXPR_VARIABLE &&
         assign->value->as.variable.name) {
         Symbol* vs = lookup_symbol(analyzer->symbols, assign->value->as.variable.name);
