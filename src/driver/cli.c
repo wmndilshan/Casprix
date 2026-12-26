@@ -10,7 +10,7 @@
 /* The backend for a program compiled without a backend option; chosen by the
  * CMake setting CASPRIX_DEFAULT_BACKEND. */
 #ifndef CASPRIX_DEFAULT_BACKEND_MIR
-#define CASPRIX_DEFAULT_BACKEND_MIR 0
+#define CASPRIX_DEFAULT_BACKEND_MIR 1
 #endif
 
 #ifndef CASPRIX_VERSION

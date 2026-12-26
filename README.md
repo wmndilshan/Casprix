@@ -164,8 +164,9 @@ the resulting local static library is also ignored.
 
 ## Known limitations
 
-- The default backend is the legacy one, which lacks several features. `--native`
-  compiles more; see [Backend capabilities](docs/architecture/backend-capabilities.md).
+- Without an option, programs are compiled through C (`--native`). The old backend,
+  `--legacy-backend`, lacks several features; see
+  [Backend capabilities](docs/architecture/backend-capabilities.md).
 - `async` and `await` are checked but not compiled by any backend. The legacy
   backend refuses `try` and `throw`; see [Exceptions](docs/architecture/exceptions.md).
 - Ownership/borrow checking is enforced in the frontend and under `--safe-mode`;

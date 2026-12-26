@@ -100,7 +100,7 @@ written for an older language. The test is `compiler_program_compatibility`.
 ## Choosing a Backend
 
 - Without an option, the build setting `CASPRIX_DEFAULT_BACKEND` decides:
-  `legacy` (the default) or `mir`, which means `--native`.
+  `mir` (the default), which means `--native`, or `legacy`.
 - An option always wins over the setting. Two different backend options are a
   usage error (exit 64), and so is `--execute` with a native backend.
 - A backend that cannot compile a program reports an error (exit 65). No other
@@ -109,3 +109,17 @@ written for an older language. The test is `compiler_program_compatibility`.
   depend on the default. With one, it also asks that backend's lowering.
 
 `compiler_backend_selection` tests these rules.
+
+### If a Program Relied on the Old Default
+
+Until December 2026 the default was the legacy backend.
+
+- `--legacy-backend` selects it as before. `-DCASPRIX_DEFAULT_BACKEND=legacy`
+  builds a compiler with the old default. An existing build directory keeps the
+  value in its cache.
+- Compiling a small program on Windows takes about 1 s instead of 0.25 s; see
+  [Compile time of `--native`](../benchmarks/native-compile-time.md).
+- An index outside an array stops the program. The legacy backend did not check.
+- A closure that captures a variable which changes later is refused. The legacy
+  backend gave a wrong result.
+- `try` and `throw`, static arrays and other features work without an option.
