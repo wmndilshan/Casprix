@@ -171,6 +171,10 @@ MIR_SOURCES = \
     $(SRC_DIR)/compiler/ir/mir_lower_abi.c \
     $(SRC_DIR)/compiler/ir/mir_lower_strbuf.c \
     $(SRC_DIR)/compiler/ir/mir_lower_closure.c \
+    $(SRC_DIR)/compiler/ir/mir_extern.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_globals.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_arrays.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_control.c \
     $(SRC_DIR)/compiler/ir/mir_opt.c \
     $(SRC_DIR)/compiler/ir/mir_consteval.c \
     $(SRC_DIR)/compiler/ir/mir_borrow.c \

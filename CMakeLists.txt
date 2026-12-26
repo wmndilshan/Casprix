@@ -222,6 +222,9 @@ set(MIR_SOURCES
     src/compiler/ir/mir_builder.c
     src/compiler/ir/mir_printer.c
     src/compiler/ir/mir_lower.c
+    src/compiler/ir/mir_lower_globals.c
+    src/compiler/ir/mir_lower_arrays.c
+    src/compiler/ir/mir_lower_control.c
     src/compiler/ir/mir_lower_ownership.c
     src/compiler/ir/mir_lower_abi.c
     src/compiler/ir/mir_lower_strbuf.c
