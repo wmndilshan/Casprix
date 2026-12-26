@@ -19,24 +19,6 @@ static bool bit_get(const uint64_t* bits, uint32_t words, MirValueId id) {
     return (bits[id / 64u] & (UINT64_C(1) << (id % 64u))) != 0;
 }
 
-static void bit_clear(uint64_t* bits, uint32_t words, MirValueId id) {
-    if (!bits || id == MIR_VALUE_NONE) return;
-    if ((id / 64u) >= words) return;
-    bits[id / 64u] &= ~(UINT64_C(1) << (id % 64u));
-}
-
-static bool bit_union(uint64_t* dst, const uint64_t* src, uint32_t words) {
-    bool changed = false;
-    for (uint32_t i = 0; i < words; i++) {
-        uint64_t next = dst[i] | src[i];
-        if (next != dst[i]) {
-            dst[i] = next;
-            changed = true;
-        }
-    }
-    return changed;
-}
-
 static void note_use(uint64_t* use, uint64_t* def, uint32_t words, MirValueId id) {
     if (id == MIR_VALUE_NONE) return;
     if (!bit_get(def, words, id)) bit_set(use, words, id);
@@ -227,14 +209,12 @@ bool mir_liveness_compute(MirFunction* func, MirLiveness* out) {
                 uint64_t* succ_in;
                 if (si < 0) continue;
                 succ_in = out->live_in + (size_t)si * words;
+                /* A block's own phis are not live into it, so an old value of
+                 * one is live here only if a phi or another block reads it. */
                 for (uint32_t w = 0; w < words; w++) next_out[w] |= succ_in[w];
                 for (MirInst* phi = bb->successors[s]->first;
-                     phi && phi->opcode == MIR_PHI; phi = phi->next) {
-                    MirValueId operand;
-                    bit_clear(next_out, words, phi->result);
-                    operand = phi_operand(phi, bb);
-                    bit_set(next_out, words, operand);
-                }
+                     phi && phi->opcode == MIR_PHI; phi = phi->next)
+                    bit_set(next_out, words, phi_operand(phi, bb));
             }
             for (uint32_t w = 0; w < words; w++) {
                 next_in[w] = use[w] | (next_out[w] & ~def[w]);
@@ -253,6 +233,5 @@ bool mir_liveness_compute(MirFunction* func, MirLiveness* out) {
         mir_liveness_release(out);
         return false;
     }
-    (void)bit_union;
     return true;
 }

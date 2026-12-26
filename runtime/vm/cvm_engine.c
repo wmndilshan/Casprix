@@ -447,6 +447,51 @@ static inline void cvm_reg_set(CvmState* vm, CvmFrame* frame, MirValueId id, Cvm
     frame->regs[id] = value;
 }
 
+static CvmReg cvm_phi_input(CvmState* vm, CvmFrame* frame, const MirInst* phi,
+                            const MirBlock* from) {
+    for (int i = 0; i < phi->as.phi.n_edges; i++)
+        if (phi->as.phi.edges[i].block == from)
+            return cvm_reg_get(vm, frame, phi->as.phi.edges[i].value);
+    /* No edge matches (a phi in the entry block, or an incomplete predecessor
+     * list): take the first value there is. */
+    for (int i = 0; i < phi->as.phi.n_edges; i++)
+        if (phi->as.phi.edges[i].value != MIR_VALUE_NONE)
+            return cvm_reg_get(vm, frame, phi->as.phi.edges[i].value);
+    return 0;
+}
+
+/* Runs the phis at the head of a block entered from `from` and returns the
+ * last one. They all read their inputs before any of them is written: in a
+ * loop that swaps two variables, each phi is the input of the other. */
+static MirInst* cvm_run_phis(CvmState* vm, CvmFrame* frame, MirInst* first,
+                             const MirBlock* from) {
+    CvmReg few[16];
+    CvmReg* values = few;
+    MirInst* last = first;
+    MirInst* phi;
+    int count = 1;
+    while (last->next && last->next->opcode == MIR_PHI) {
+        last = last->next;
+        count++;
+    }
+    if (count > 16) {
+        values = (CvmReg*)malloc((size_t)count * sizeof(*values));
+        if (!values) {
+            vm->trap_code = 1;
+            return last;
+        }
+    }
+    phi = first;
+    for (int i = 0; i < count; i++, phi = phi->next)
+        values[i] = cvm_phi_input(vm, frame, phi, from);
+    phi = first;
+    for (int i = 0; i < count; i++, phi = phi->next)
+        cvm_reg_set(vm, frame, phi->result, values[i]);
+    if (values != few) free(values);
+    vm->inst_executed += (uint64_t)(count - 1);
+    return last;
+}
+
 /* Canonical MIR memory is byte-addressed. Object size and alignment come
  * from mir_type_size / mir_type_align. Pointer-to-array element scale is the
  * element size, and pointer-to-struct field offsets use that align-and-add
@@ -1265,36 +1310,9 @@ op_call_indirect: {
     NEXT_INST();
 }
 
-op_phi: {
-    /* Predecessor-aware PHI: pick the incoming value on the edge whose
-     * source block is the one we actually transitioned from (prev_block),
-     * as recorded by the BR / CONDBR / SWITCH / fall-through handlers.
-     * This is required for loop-carried values: without it a loop counter's
-     * PHI always reads the entry-edge value and the loop never terminates. */
-    CvmReg phi_val = 0;
-    bool matched = false;
-    for (int ei = 0; ei < inst->as.phi.n_edges; ei++) {
-        if (inst->as.phi.edges[ei].block == prev_block) {
-            if (inst->as.phi.edges[ei].value != MIR_VALUE_NONE)
-                phi_val = REG(inst->as.phi.edges[ei].value);
-            matched = true;
-            break;
-        }
-    }
-    if (!matched) {
-        /* No edge matched prev_block (e.g. entry block has a PHI, or the
-         * predecessor list is incomplete). Fall back to the first non-NONE
-         * edge so behaviour is no worse than before. */
-        for (int ei = 0; ei < inst->as.phi.n_edges; ei++) {
-            if (inst->as.phi.edges[ei].value != MIR_VALUE_NONE) {
-                phi_val = REG(inst->as.phi.edges[ei].value);
-                break;
-            }
-        }
-    }
-    SET(inst->result, phi_val);
+op_phi:
+    inst = cvm_run_phis(vm, frame, inst, prev_block);
     NEXT_INST();
-}
 
 op_copy:
     SET(inst->result, REG(inst->as.transfer.source));
@@ -1521,27 +1539,9 @@ done:
                     if (inst->result != MIR_VALUE_NONE) SET(inst->result, r);
                     break;
                 }
-                case MIR_PHI: {
-                    /* Predecessor-aware PHI (see the computed-goto op_phi). */
-                    CvmReg pv = 0;
-                    bool m = false;
-                    for (int ei = 0; ei < inst->as.phi.n_edges; ei++) {
-                        if (inst->as.phi.edges[ei].block == prev_block) {
-                            if (inst->as.phi.edges[ei].value != MIR_VALUE_NONE)
-                                pv = REG(inst->as.phi.edges[ei].value);
-                            m = true;
-                            break;
-                        }
-                    }
-                    if (!m) {
-                        for (int ei = 0; ei < inst->as.phi.n_edges; ei++)
-                            if (inst->as.phi.edges[ei].value != MIR_VALUE_NONE) {
-                                pv = REG(inst->as.phi.edges[ei].value); break;
-                            }
-                    }
-                    SET(inst->result, pv);
+                case MIR_PHI:
+                    inst = cvm_run_phis(vm, frame, inst, prev_block);
                     break;
-                }
                 case MIR_BR:
                     prev_block = cur_block;
                     cur_block = inst->as.br.target;

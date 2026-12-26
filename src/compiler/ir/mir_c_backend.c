@@ -270,8 +270,6 @@ static void c_emit_decl_for_value(FILE* out, MirFunction* func, MirValueId id) {
 }
 
 static void c_emit_locals(FILE* out, MirFunction* func) {
-    fprintf(out, "    int cpx_pred = -1;\n");
-
     for (int i = 0; i < func->param_count; i++) {
         char type_buf[64];
         c_type_name(func->params[i].type, type_buf, sizeof(type_buf));
@@ -399,15 +397,46 @@ static void c_emit_integer_unary(CBackendData* data, MirInst* inst, char op) {
             width, is_signed ? "true" : "false", op, suffix);
 }
 
-static void c_emit_phi_assignments(CBackendData* data, MirBlock* block) {
-    for (MirInst* inst = block->first; inst && inst->opcode == MIR_PHI; inst = inst->next) {
-        for (int i = 0; i < inst->as.phi.n_edges; i++) {
-            if (i == 0) fprintf(data->out, "    if (cpx_pred == %u) cpx_v%u = ", inst->as.phi.edges[i].block->id, inst->result);
-            else fprintf(data->out, "    else if (cpx_pred == %u) cpx_v%u = ", inst->as.phi.edges[i].block->id, inst->result);
-            c_emit_value(data->out, data->current_func, inst->as.phi.edges[i].value, inst->type);
-            fprintf(data->out, ";\n");
+static MirValueId c_phi_input(const MirInst* phi, const MirBlock* from) {
+    for (int i = 0; i < phi->as.phi.n_edges; i++)
+        if (phi->as.phi.edges[i].block == from) return phi->as.phi.edges[i].value;
+    return phi->result;
+}
+
+/* Leaves the current block for `target`, giving the phis there their values.
+ * The phis change together: in a loop that swaps two variables, each phi is
+ * the input of the other, so then all inputs are read first. */
+static void c_emit_jump(CBackendData* data, MirBlock* target) {
+    FILE* out = data->out;
+    const MirBlock* from = data->current_block;
+    bool overlap = false;
+    char type_buf[64];
+
+    if (!target) {
+        fprintf(out, "abort();");
+        return;
+    }
+    for (MirInst* phi = target->first; phi && phi->opcode == MIR_PHI; phi = phi->next) {
+        MirValueId input = c_phi_input(phi, from);
+        for (MirInst* other = target->first; other != phi; other = other->next)
+            if (other->result == input) overlap = true;
+    }
+    for (int pass = overlap ? 0 : 1; pass < 2; pass++) {
+        for (MirInst* phi = target->first; phi && phi->opcode == MIR_PHI; phi = phi->next) {
+            MirValueId input = c_phi_input(phi, from);
+            if (input == phi->result) continue;
+            if (pass == 1 && overlap) {
+                fprintf(out, "cpx_v%u = cpx_in%u; ", phi->result, phi->result);
+                continue;
+            }
+            c_type_name(phi->type, type_buf, sizeof(type_buf));
+            if (overlap) fprintf(out, "%s cpx_in%u = ", type_buf, phi->result);
+            else fprintf(out, "cpx_v%u = ", phi->result);
+            c_emit_value(out, data->current_func, input, phi->type);
+            fprintf(out, "; ");
         }
     }
+    fprintf(out, "goto bb%u;", target->id);
 }
 
 /* One CasprixNativeClassInfo per class (see native_class.h). */
@@ -583,7 +612,6 @@ static void c_emit_block_label(MirBackend* self, MirBlock* block) {
     data->current_block = block;
     fprintf(data->out, "bb%u:\n", block->id);
     fprintf(data->out, "    (void)0;\n");
-    c_emit_phi_assignments(data, block);
 }
 
 static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
@@ -954,28 +982,31 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
         case MIR_DEBUGLOC:
             break;
         case MIR_BR:
-            fprintf(data->out, "    cpx_pred = %u; goto bb%u;\n", data->current_block ? data->current_block->id : 0, inst->as.br.target->id);
+            fprintf(data->out, "    { ");
+            c_emit_jump(data, inst->as.br.target);
+            fprintf(data->out, " }\n");
             break;
         case MIR_CONDBR:
             fprintf(data->out, "    if (");
             c_emit_value(data->out, func, inst->as.condbr.cond, NULL);
-            fprintf(data->out, ") { cpx_pred = %u; goto bb%u; } else { cpx_pred = %u; goto bb%u; }\n",
-                    data->current_block ? data->current_block->id : 0,
-                    inst->as.condbr.true_bb->id,
-                    data->current_block ? data->current_block->id : 0,
-                    inst->as.condbr.false_bb->id);
+            fprintf(data->out, ") { ");
+            c_emit_jump(data, inst->as.condbr.true_bb);
+            fprintf(data->out, " } else { ");
+            c_emit_jump(data, inst->as.condbr.false_bb);
+            fprintf(data->out, " }\n");
             break;
         case MIR_SWITCH:
             fprintf(data->out, "    switch ((int64_t)");
             c_emit_value(data->out, func, inst->as.sw.discriminant, NULL);
             fprintf(data->out, ") {\n");
             for (int i = 0; i < inst->as.sw.n_cases; i++) {
-                fprintf(data->out, "        case %lld: cpx_pred = %u; goto bb%u;\n",
-                        (long long)inst->as.sw.case_values[i],
-                        data->current_block ? data->current_block->id : 0,
-                        inst->as.sw.targets[i]->id);
+                fprintf(data->out, "        case %lld: { ", (long long)inst->as.sw.case_values[i]);
+                c_emit_jump(data, inst->as.sw.targets[i]);
+                fprintf(data->out, " }\n");
             }
-            fprintf(data->out, "        default: cpx_pred = %u; goto bb%u;\n", data->current_block ? data->current_block->id : 0, inst->as.sw.default_bb ? inst->as.sw.default_bb->id : 0);
+            fprintf(data->out, "        default: { ");
+            c_emit_jump(data, inst->as.sw.default_bb);
+            fprintf(data->out, " }\n");
             fprintf(data->out, "    }\n");
             break;
         case MIR_RET:

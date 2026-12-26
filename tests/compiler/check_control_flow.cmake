@@ -137,6 +137,52 @@ func main() -> int { let a: A = new A()
 33)
 
 # These used to return 0 without a word.
+# The variables of a loop change together, each from the old value of another.
+managed_case(loop_swaps_variables
+"func main() -> int { mut a: int = 1
+ mut b: int = 2
+ for i in 0..3 { let t: int = a
+  a = b
+  b = t }
+ return a * 10 + b }"
+21 LEGACY)
+
+managed_case(loop_rotates_objects
+"class Box { mut v: int }
+func box(v: int) -> Box { let b: Box = new Box()
+ b.v = v
+ return b }
+func main() -> int { mut a: Box = box(1)
+ mut b: Box = box(2)
+ mut c: Box = box(3)
+ for i in 0..4 { let t: Box = a
+  a = b
+  b = c
+  c = t
+  if i == 9 { c = box(i) } }
+ return a.v * 100 + b.v * 10 + c.v - 200 }"
+31 LEGACY)
+
+managed_case(loop_swaps_in_one_branch
+"func main() -> int { mut a: int = 1
+ mut b: int = 2
+ mut n: int = 0
+ while n < 5 { if n % 2 == 0 { let t: int = a
+   a = b
+   b = t } else { a = a + 1 }
+  n = n + 1 }
+ return a * 10 + b }"
+32 LEGACY)
+
+managed_case(loop_keeps_previous_values
+"func main() -> int { mut a: int = 0
+ mut b: int = 1
+ for i in 0..10 { let next: int = a + b
+  a = b
+  b = next }
+ return a }"
+55 LEGACY)
+
 managed_reject(match_may_fall_through
 "func f(x: int) -> int { match x { 1 => { return 5 } } }
 func main() -> int { return f(2) }"
