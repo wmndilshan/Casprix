@@ -1047,6 +1047,10 @@ static bool emit_one_function(DirectEmit* em, MirFunction* func) {
         }
         if (bb == func->entry_block) {
             ok = fprintf(out, "%s:\n    push rbp\n    mov rbp, rsp\n", label) >= 0;
+            for (size_t page = MIR_X86_64_DIRECT_PAGE; ok && page <= frame_size;
+                 page += MIR_X86_64_DIRECT_PAGE)
+                ok = fprintf(out, "    test qword [rsp - %" PRIu64 "], rsp\n",
+                             (uint64_t)page) >= 0;
             if (ok && frame_size)
                 ok = fprintf(out, "    sub rsp, %" PRIu64 "\n", (uint64_t)frame_size) >= 0;
             for (int s = 0; ok && em->alloc && s < em->alloc->save_count; s++) {

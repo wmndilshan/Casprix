@@ -40,7 +40,7 @@ func main() -> int { let one: Box = new Box()
  mut t: int = 0
 ${open} t = t + b.v * 3
 ${close30} return t }"
-18 NO_DIRECT)
+18)
 
 generate(objects 600 "let x@: Box = box(1)\nt = t + x@.v\n")
 managed_case(many_live_objects
@@ -50,7 +50,7 @@ func box(v: int) -> Box { let b: Box = new Box()
  return b }
 func main() -> int { mut t: int = 0
 ${objects} return t - 582 }"
-18 NO_DIRECT)
+18)
 
 set(constructors "")
 set(params "")
@@ -116,6 +116,16 @@ func f() -> void { mut head: Node = new Node()
 func main() -> int { try { f() } catch (e: E) { return 8 }
  return 1 }"
 8)
+
+# Each frame is larger than a page of the stack, so it has to be touched in order.
+string(REPEAT "0, " 1100 zeros)
+managed_case(large_frames
+"func deep(n: int) -> int { mut a: [int; 1101] = [${zeros}0]
+ a[n] = n
+ if n == 0 { return a[0] }
+ return deep(n - 1) + a[n] - n + 1 }
+func main() -> int { return deep(32) }"
+32)
 
 # Every loop is left by its own break, and the outer ones run on.
 generate(open 60 "for it@ in 0..2 {\nif it@ == 1 { break }\n")

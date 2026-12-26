@@ -68,7 +68,7 @@ node tests/compat/capabilities.js --compiler build/dev/casprix --markdown \
 
 | Limit | Where |
 | --- | --- |
-| Frames up to 4080 bytes | direct x86-64 |
+| Frames up to 65,520 bytes | direct x86-64 |
 | 32 loops inside each other | legacy |
 | 512 active calls | `--execute` |
 | Time in the C compiler | `--native`: at `-O2`, GCC needs about 40 s for one array literal of 2000 elements, and over 30 s for 36 loops inside each other |
@@ -82,7 +82,7 @@ functions with thousands of statements, deep nesting and many parameters.
 | --- | --- | --- |
 | `--native` | VERIFIED | Every program of the repository that is valid runs with the expected result |
 | `--execute`, both forms | VERIFIED_WITH_LIMITATIONS | Cannot call C functions |
-| direct, both forms | VERIFIED_WITH_LIMITATIONS | No floating point; frames up to 4080 bytes |
+| direct, both forms | VERIFIED_WITH_LIMITATIONS | No floating point; frames up to 65,520 bytes |
 | `--emit-c` | VERIFIED through `--native` | The same generated code |
 | legacy | FAILING for structs, fixed arrays and bounds checks | Kept working for what it does, not extended; leaks some temporaries |
 | GUI programs | IMPLEMENTED_UNVERIFIED | Windows only. They compile and link; no test opens a window. Elsewhere the driver reports that there is no GUI runtime |

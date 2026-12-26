@@ -57,8 +57,10 @@ and `src/compiler/ir/mir_x86_64_direct.c`):
   - Spill slots below callee-saved saves.
   - Max PHI temporary slots and outgoing call argument marshal slots.
   - Addressable `MIR_ALLOCA` objects below SSA/PHI/marshal slots.
-- Guard-page limit: `MIR_X86_64_DIRECT_FRAME_LIMIT` = `4080` bytes
-  (`src/compiler/ir/mir_x86_64_direct.h:15`).
+- Largest frame: `MIR_X86_64_DIRECT_FRAME_LIMIT` = 65,520 bytes
+  (`src/compiler/ir/mir_x86_64_direct.h`). The prologue touches every page of a
+  frame larger than 4 KiB before it moves `rsp`, so that no frame steps over the
+  guard page.
 - ABI descriptor (`DIRECT_HOST_ABI` in
   `src/compiler/ir/mir_x86_64_direct_frame.c:14-22`):
   - Windows x64 (`win64`): 4 reg args (`rcx`, `rdx`, `r8`, `r9`), 32B shadow
@@ -986,7 +988,7 @@ The compiler rejects these unless the entry says otherwise:
 - Returning a slice, from any function. A slice does not own its array, and the
   language has no way to say which argument a returned slice borrows from. A
   caller could not know what to keep alive.
-- Direct x86-64 frames larger than 4080 bytes, and floating point there.
+- Direct x86-64 frames larger than 65,520 bytes, and floating point there.
 - Class names beginning with `$` or `_` on direct x86-64.
 - Owning slice views and dynamic array resizing.
 - Resurrection inside destructors. **Not detected.**

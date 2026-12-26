@@ -753,7 +753,7 @@ static int frame_fits_bytes(int n) {
 
 static void test_frame_reserve(void) {
     int lo = 1;
-    int hi = 8000;
+    int hi = 2 * (int)MIR_X86_64_DIRECT_FRAME_LIMIT;
     int fit = 0;
     MirModule* module;
     while (lo <= hi) {
@@ -765,7 +765,7 @@ static void test_frame_reserve(void) {
             hi = mid - 1;
         }
     }
-    CHECK(fit > 1000);
+    CHECK(fit > 60000);
     module = div_frame_case();
     prepend_u8_array(module, module->func_list, fit);
     check_module("frame_div_ok", module, canon(5, 64, 1), "idiv", 0);

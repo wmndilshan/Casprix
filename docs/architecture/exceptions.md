@@ -7,7 +7,7 @@ them.
 | --- | --- |
 | `--native`, `--emit-c` | yes |
 | `--execute`, both dispatch forms | yes |
-| direct x86-64, register allocated and spill-all | yes, within its general limits: no floating point, frames up to 4080 bytes |
+| direct x86-64, register allocated and spill-all | yes, within its general limits: no floating point, frames up to 65,520 bytes |
 | legacy | refused with an error |
 
 ```casprix

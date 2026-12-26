@@ -138,7 +138,7 @@ only for programs that need them. Capability validation lives in `src/compiler/i
 | Backend | Flag | Capability profile | Ordinary classes | Cycles | Unsupported / Rejected |
 | --- | --- | --- | --- | --- | --- |
 | CVM | `--execute` | `MIR_CAP_CVM` | Yes | Yes (`mem_arc_release`) | Unsupported opcodes, unresolved functions and extern calls trap (exit 70); closures, `strbuf`, heap arrays & managed strings supported |
-| Direct x86-64 | `--mir-native-direct` | `MIR_CAP_MIR_X86_64_DIRECT` | Yes (`casprix_native_*`) | Yes | Floats, `$`/`_`-prefixed class names, frames > 4080 bytes; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays (`MIR_ALLOC_ARRAY`) & managed strings (`MIR_CONST_STRING`) supported |
+| Direct x86-64 | `--mir-native-direct` | `MIR_CAP_MIR_X86_64_DIRECT` | Yes (`casprix_native_*`) | Yes | Floats, `$`/`_`-prefixed class names, frames > 65,520 bytes; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays (`MIR_ALLOC_ARRAY`) & managed strings (`MIR_CONST_STRING`) supported |
 | Generated C | `--emit-c` | `MIR_CAP_EMIT_C` | Yes (`casprix_native_*`) | Yes when linked to runtime | `$`/`_`-prefixed class names, non-pointer refops; heap arrays & managed strings supported |
 | MIR→C→native | `--native` | `MIR_CAP_MIR_C_NATIVE` | Yes (`casprix_native_*`) | Yes | `MIR_SUSPEND`, `$`/`_`-prefixed class names; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays & managed strings supported |
 | Legacy native | `--legacy-backend` | N/A (AST codegen) | Yes (scanner + cycle-clear attached) | Yes for ordinary class cycles | Static arrays, `strbuf`, escaping closures; leaks some temporaries |
@@ -155,7 +155,7 @@ Defined in `src/compiler/ir/mir_x86_64_direct_frame.c` (`DIRECT_HOST_ABI`):
 | Incoming stack arg bias from `rbp` | 48 bytes | 16 bytes |
 | NASM object format | `win64` | `elf64` |
 | Checked failure reserve | 48 bytes | 48 bytes |
-| Guard-page frame cap | 4080 bytes | 4080 bytes |
+| Largest frame (each page probed) | 65,520 bytes | 65,520 bytes |
 
 ## 5. Build Targets
 

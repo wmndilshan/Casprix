@@ -915,7 +915,7 @@ def run_cell(compiler: str, path: str, base: str, mode: str, level: int, expect:
                                    capture_output=True, text=True, errors="replace",
                                    env=env, timeout=180)
             output = build.stdout + build.stderr
-            if mode == "spill" and "exceeds the 4080-byte guard-page limit" in output:
+            if mode == "spill" and "-byte guard-page limit" in output:
                 return Unsupported(cell)
             if build.returncode != 0:
                 return f"{cell}: compile failed\n{output[-800:]}"

@@ -855,7 +855,7 @@ static int frame_fits_bytes(MirModule* (*build)(void), int n) {
 
 static int largest_fitting_bytes(MirModule* (*build)(void)) {
     int lo = 1;
-    int hi = 8000;
+    int hi = 2 * (int)MIR_X86_64_DIRECT_FRAME_LIMIT;
     int best = 0;
     while (lo <= hi) {
         int mid = lo + (hi - lo) / 2;
@@ -896,7 +896,7 @@ static void test_frame_and_slots(void) {
 
     {
         int fit = largest_fitting_bytes(loop_limit_case);
-        CHECK(fit > 1000);
+        CHECK(fit > 60000);
         module = loop_limit_case();
         func = find_main_fn(module);
         prepend_u8_array(module, func, fit);
