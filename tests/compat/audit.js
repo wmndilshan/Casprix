@@ -63,10 +63,14 @@ function options(argv) {
     return o;
 }
 
-function run(file, args, cwd, limit) {
+// The legacy backend leaks some temporaries (documented); a sanitizer build
+// still checks its programs for memory errors.
+const LEGACY_ENV = { ...process.env, ASAN_OPTIONS: 'detect_leaks=0' };
+
+function run(file, args, cwd, limit, env = process.env) {
     return new Promise(resolve => {
         const started = Date.now();
-        const child = execFile(file, args, { cwd, timeout: limit, maxBuffer: 1 << 26, windowsHide: true },
+        const child = execFile(file, args, { cwd, env, timeout: limit, maxBuffer: 1 << 26, windowsHide: true },
             (error, stdout, stderr) => {
                 const clean = s => s.replace(/\r/g, '').replace(/\x1b\[[0-9;]*m/g, '');
                 resolve({
@@ -81,7 +85,7 @@ function run(file, args, cwd, limit) {
 /* The line that explains a failed compilation. */
 function diagnostic(result) {
     const lines = (result.stderr + '\n' + result.stdout).split('\n').map(s => s.trim());
-    return (lines.find(s => /undefined reference|error|MIR_CAPABILITY/i.test(s) && !/^\|/.test(s)) || '').slice(0, 240);
+    return (lines.find(s => /undefined reference|error|MIR_CAPABILITY|has no GUI/i.test(s) && !/^\|/.test(s)) || '').slice(0, 240);
 }
 
 /* One program with one backend, in a directory of its own. */
@@ -114,7 +118,7 @@ async function attempt(o, scratch, program, backend) {
         const exe = process.platform === 'win32' ? `${base}.exe` : base;
         if (!fs.existsSync(exe)) { result.compile = 'no output'; return result; }
         if (program.run === false || program.class === 'gui') return result;
-        const ran = await run(exe, [], dir, RUN_LIMIT);
+        const ran = await run(exe, [], dir, RUN_LIMIT, backend === 'legacy' ? LEGACY_ENV : process.env);
         Object.assign(result, { exit: ran.code, stdout: ran.stdout, stderr: ran.stderr, ms: ran.ms });
         return result;
     } finally {

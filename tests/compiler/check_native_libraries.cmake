@@ -52,6 +52,13 @@ func main() -> int { if nuwan_math_sqrt(9.0) == 3.0 { return 6 }
     endif()
     run(math${mode} 6)
 
+    # Integers and floats mixed: System V numbers their registers separately.
+    source("extern func ldexp(x: f64, e: int) -> f64
+func main() -> int { if ldexp(3.0, 2) != 12.0 { return 1 }
+ return 8 }")
+    compile("${CASPRIX_EXE}" mixed${mode} ${mode} 0)
+    run(mixed${mode} 8)
+
     source("import \"lib/std/sync/atomic\"
 extern func nuwan_socket_init() -> int
 extern func nuwan_socket_cleanup() -> void

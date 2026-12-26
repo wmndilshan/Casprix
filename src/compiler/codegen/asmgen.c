@@ -307,6 +307,29 @@ static void call_area_narrow_f32(AssemblyGenerator* gen, const CallArea* area,
     }
 }
 
+/* Arguments of a C function. Casprix functions number both kinds of register
+ * by position, as Win64 does; System V counts integers and floats separately. */
+static void call_area_load_c(AssemblyGenerator* gen, const CallArea* area,
+                             const DataType* types, int type_count) {
+    if (ABI_SHADOW_SPACE > 0) {
+        call_area_load(gen, area, 0, types, type_count);
+        return;
+    }
+    int ints = 0, floats = 0, stacked = 0;
+    for (int i = 0; i < area->total; i++) {
+        DataType type = types && i < type_count ? types[i] : TYPE_I64;
+        bool is_float = type == TYPE_FLOAT || type == TYPE_F32 || type == TYPE_F64;
+        if (is_float && floats < 8) {
+            emit_asm(gen, "    movq xmm%d, [rsp + %d]\n", floats++, call_slot(area, i));
+        } else if (!is_float && ints < ABI_I_REG_COUNT) {
+            emit_asm(gen, "    mov %s, [rsp + %d]\n", ABI_I_REGS[ints++], call_slot(area, i));
+        } else {
+            emit_asm(gen, "    mov rax, [rsp + %d]\n", call_slot(area, i));
+            emit_asm(gen, "    mov [rsp + %d], rax\n", 8 * stacked++);
+        }
+    }
+}
+
 static void call_area_end(AssemblyGenerator* gen, const CallArea* area, const char* reg) {
     emit_asm(gen, "    add rsp, %d\n", area->size);
     emit_mov(gen, reg, "rax");
@@ -1598,10 +1621,13 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                 call_area_args(gen, &area, 0, call->arguments, call->arg_count,
                                is_function && !is_extern ? func_sym->param_ownerships : NULL,
                                is_function ? func_sym->param_count : 0, symbols);
-                if (is_extern)
+                if (is_extern) {
                     call_area_narrow_f32(gen, &area, func_sym->param_types, func_sym->param_count);
-                call_area_load(gen, &area, 0, func_sym ? func_sym->param_types : NULL,
-                               func_sym ? func_sym->param_count : 0);
+                    call_area_load_c(gen, &area, func_sym->param_types, func_sym->param_count);
+                } else {
+                    call_area_load(gen, &area, 0, func_sym ? func_sym->param_types : NULL,
+                                   func_sym ? func_sym->param_count : 0);
+                }
                 if (is_extern) {
                     emit_asm(gen, "    call %s\n", call->name);
                     /* Casprix carries floating-point values as their 64-bit bit pattern

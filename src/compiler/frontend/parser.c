@@ -116,11 +116,20 @@ static void consume_generic_close(Parser* parser, const char* message) {
     error_at_current(parser, message);
 }
 
+/* Skip a token that no part of the program will own. */
+static void discard(Parser* parser) {
+    if (parser->current.type == TOKEN_STRING) {
+        free(parser->current.literal.string_value);
+        parser->current.literal.string_value = NULL;
+    }
+    advance(parser);
+}
+
 static void synchronize(Parser* parser) {
     parser->panic_mode = false;
     
     // Guarantee progress by advancing at least once
-    advance(parser);
+    discard(parser);
     
     while (parser->current.type != TOKEN_EOF) {
         if (parser->previous.type == TOKEN_SEMICOLON) return;
@@ -137,7 +146,7 @@ static void synchronize(Parser* parser) {
                 ; // Do nothing
         }
         
-        advance(parser);
+        discard(parser);
     }
 }
 
@@ -145,7 +154,7 @@ static void synchronize_block(Parser* parser) {
     parser->panic_mode = false;
     
     // Guarantee progress by advancing at least once
-    advance(parser);
+    discard(parser);
     
     while (parser->current.type != TOKEN_EOF) {
         if (parser->current.type == TOKEN_RBRACE) return;
@@ -181,7 +190,7 @@ static void synchronize_block(Parser* parser) {
                 break;
         }
         
-        advance(parser);
+        discard(parser);
     }
 }
 

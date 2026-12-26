@@ -659,7 +659,9 @@ endif()
 # Skia GUI framework
 # ============================================================================
 
-if(EXISTS "${CMAKE_SOURCE_DIR}/runtime/skia/scene_graph.c")
+# The window and drawing code exists for Windows and Android only. Elsewhere
+# there is no archive, and the driver says that the GUI runtime is missing.
+if((WIN32 OR ANDROID) AND EXISTS "${CMAKE_SOURCE_DIR}/runtime/skia/scene_graph.c")
     set(SKIA_DIR "${CMAKE_SOURCE_DIR}/third_party/skia")
     option(USE_SKIA_BACKEND
         "Use real Skia C++ backend (requires MSVC-compatible toolchain)" OFF)

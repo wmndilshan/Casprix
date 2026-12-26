@@ -125,7 +125,7 @@ func main() -> int { let f = mk(10)
  return f(8) }` },
     { name: 'C functions', expect: all('refused', 'cvm', 'cvm-switch'), source: `extern func strlen(s: string) -> int
 func main() -> int { return strlen("abc") + 15 }` },
-    { name: 'try and throw', expect: { legacy: 'broken', ...all('refused', ...MIR) }, source: `class E { mut c: int }
+    { name: 'try and throw', expect: { legacy: process.platform === 'win32' ? 'broken' : 'ok', ...all('refused', ...MIR) }, source: `class E { mut c: int }
 func f(x: int) -> int { if x > 1 { throw new E() }
  return x }
 func main() -> int { mut r: int = 0
@@ -147,6 +147,9 @@ function run(file, args, env) {
     });
 }
 
+// The legacy backend leaks some temporaries (documented); a sanitizer build
+// still checks its programs for memory errors.
+const LEGACY_ENV = { ASAN_OPTIONS: 'detect_leaks=0' };
 const ABORTS = [3221226505, 3221225501, 'SIGABRT', 'SIGILL', 'SIGTRAP'];
 
 /* ok, refused, or what went wrong. */
@@ -164,7 +167,7 @@ async function cell(o, dir, feature, index, backend) {
         const built = await run(o.compiler, [flag, '-o', base, source], { CASPRIX_DIRECT_SPILL_ALL: backend === 'spill' ? '1' : '0' });
         if (built.code === 65) return 'refused';
         if (built.code !== 0) return `does not build (${built.code})`;
-        ran = await run(process.platform === 'win32' ? `${base}.exe` : base, [], { CASPRIX_NATIVE_ARC_STATS: '1' });
+        ran = await run(process.platform === 'win32' ? `${base}.exe` : base, [], { CASPRIX_NATIVE_ARC_STATS: '1', ...(backend === 'legacy' ? LEGACY_ENV : {}) });
     }
     if (feature.trap) return ABORTS.includes(ran.code) ? 'ok' : `does not stop (${ran.code})`;
     if (ran.code !== 18) return `returns ${ran.code}`;
