@@ -776,6 +776,25 @@ if(BUILD_COMPILER AND TARGET casprix)
         ENVIRONMENT "CASPRIX_CVM_ARC_STATS=1")
 
     find_program(CASPRIX_PYTHON NAMES python3 python py)
+
+    # How much the two fuzzers do: smoke (seconds), regular (minutes, the
+    # default) or extended (hours). Graphs are "trials:seed"; programs are
+    # "mode:programs:seeds", run at -O0 and -O2.
+    set(CASPRIX_FUZZ_TIER regular CACHE STRING "Fuzzing effort: smoke, regular or extended")
+    set_property(CACHE CASPRIX_FUZZ_TIER PROPERTY STRINGS smoke regular extended)
+    if(CASPRIX_FUZZ_TIER STREQUAL "smoke")
+        set(CASPRIX_FUZZ_GRAPHS 50:1)
+        set(CASPRIX_FUZZ_PROGRAMS "cvm:20:1" "direct:3:1" "spill:3:1" "native:3:1")
+    elseif(CASPRIX_FUZZ_TIER STREQUAL "regular")
+        set(CASPRIX_FUZZ_GRAPHS 50:1 500:2 2500:3)
+        set(CASPRIX_FUZZ_PROGRAMS "cvm:100:1 101" "direct:8:1 9" "spill:8:1 9" "native:8:1 9")
+    elseif(CASPRIX_FUZZ_TIER STREQUAL "extended")
+        set(CASPRIX_FUZZ_GRAPHS 2500:3 20000:4 100000:5)
+        set(CASPRIX_FUZZ_PROGRAMS "cvm:1000:1 1001 2001 3001" "direct:200:1 201"
+            "spill:200:1 201" "native:200:1 201")
+    else()
+        message(FATAL_ERROR "CASPRIX_FUZZ_TIER must be smoke, regular or extended")
+    endif()
     if(CASPRIX_PYTHON)
         add_test(NAME compiler_managed_graph_oracle
             COMMAND ${CASPRIX_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/compiler/managed_graph_oracle.py --self-check)
@@ -787,8 +806,8 @@ if(BUILD_COMPILER AND TARGET casprix)
                     --compare-runtime $<TARGET_FILE:test_managed_graph>)
             set_tests_properties(compiler_managed_graph_runtime PROPERTIES
                 TIMEOUT 30 LABELS "compiler;runtime")
-            # Random object graphs of every managed kind, "trials:seed".
-            foreach(_fuzz IN ITEMS 50:1 500:2 2500:3)
+            # Random object graphs of every managed kind.
+            foreach(_fuzz IN LISTS CASPRIX_FUZZ_GRAPHS)
                 string(REPLACE ":" ";" _fuzz "${_fuzz}")
                 list(GET _fuzz 0 _trials)
                 list(GET _fuzz 1 _seed)
@@ -797,7 +816,7 @@ if(BUILD_COMPILER AND TARGET casprix)
                         --fuzz-runtime $<TARGET_FILE:test_managed_graph>
                         --random-trials ${_trials} --seed ${_seed})
                 set_tests_properties(compiler_managed_graph_fuzz_${_trials} PROPERTIES
-                    TIMEOUT 300 LABELS "compiler;runtime;managed")
+                    TIMEOUT 1800 LABELS "compiler;runtime;managed;fuzz")
             endforeach()
         endif()
     endif()
@@ -921,29 +940,38 @@ if(BUILD_COMPILER AND TARGET casprix)
     add_managed_regression(managed_arrays     check_managed_arrays.cmake     4)
     add_managed_regression(managed_strings    check_managed_strings.cmake    2)
     add_managed_regression(managed_strbuf     check_managed_strbuf.cmake     3)
-    add_managed_regression(managed_closures   check_managed_closures.cmake   7)
+    add_managed_regression(managed_closures   check_managed_closures.cmake   8)
     add_managed_regression(managed_lifetimes  check_managed_lifetimes.cmake  6)
+    add_managed_regression(module_variables   check_module_variables.cmake   6)
+    add_managed_regression(enums              check_enums.cmake              3)
+    add_managed_regression(inheritance        check_inheritance.cmake        5)
+    add_managed_regression(temporaries        check_temporaries.cmake        4)
+    add_managed_regression(print              check_print.cmake              1)
     add_managed_regression(slice_lifetime     check_slice_lifetime.cmake     5)
     add_managed_regression(explicit_ownership check_explicit_ownership.cmake 4)
 
-    # Random whole programs against a Python model of the language, at -O0 and
-    # -O2: "modes:programs:seeds" runs that many programs for each seed.
+    # Random whole programs against a Python model of the language. The CVM run,
+    # which is the cheapest, also checks that a spoiled copy of each is rejected.
     if(CASPRIX_PYTHON)
-        foreach(_run IN ITEMS "cvm:100:1 101" "direct:8:1 9" "spill:8:1 9" "native:8:1 9")
+        foreach(_run IN LISTS CASPRIX_FUZZ_PROGRAMS)
             string(REPLACE ":" ";" _run "${_run}")
             list(GET _run 0 _mode)
             list(GET _run 1 _programs)
             list(GET _run 2 _seeds)
             separate_arguments(_seeds)
+            set(_invalid)
+            if(_mode STREQUAL "cvm")
+                set(_invalid --invalid)
+            endif()
             foreach(_seed IN LISTS _seeds)
                 add_test(NAME compiler_managed_program_fuzz_${_mode}.${_seed}
                     COMMAND ${CASPRIX_PYTHON}
                         ${CMAKE_CURRENT_SOURCE_DIR}/compiler/managed_program_fuzz.py
                         $<TARGET_FILE:casprix> --modes ${_mode} --seed ${_seed}
-                        --programs ${_programs}
+                        --programs ${_programs} ${_invalid}
                         --output ${CMAKE_BINARY_DIR}/ctest/program_fuzz_${_mode}_${_seed})
                 set_tests_properties(compiler_managed_program_fuzz_${_mode}.${_seed} PROPERTIES
-                    TIMEOUT 900 LABELS "compiler;native;mir;cvm;backend;ownership;managed")
+                    TIMEOUT 7200 LABELS "compiler;native;mir;cvm;backend;ownership;managed;fuzz")
             endforeach()
         endforeach()
     endif()

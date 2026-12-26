@@ -101,6 +101,7 @@ static void extend_inst_uses(Interval* iv, uint32_t n, MirInst* inst, int pos) {
             extend_use(iv, n, inst->as.gep.base, pos);
             extend_use(iv, n, inst->as.gep.index, pos);
             break;
+        case MIR_METHOD_ADDR:
         case MIR_GET_FIELD_PTR:
             extend_use(iv, n, inst->as.gep.base, pos);
             break;
@@ -123,7 +124,7 @@ static void extend_inst_uses(Interval* iv, uint32_t n, MirInst* inst, int pos) {
             extend_use(iv, n, inst->as.binary.lhs, pos);
             extend_use(iv, n, inst->as.binary.rhs, pos);
             break;
-        case MIR_NEG: case MIR_BNOT:
+        case MIR_NEG: case MIR_BNOT: case MIR_LOGIC_NOT:
         case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
             extend_use(iv, n, inst->as.unary.operand, pos);
             break;

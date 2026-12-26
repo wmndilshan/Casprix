@@ -34,12 +34,28 @@ MirValueId mir_lower_strbuf_method(MirLowerCtx* ctx, Expr* expr);
 
 void mir_lower_error(MirLowerCtx* ctx, const char* format, ...);
 MirType* mir_lower_type(MirLowerCtx* ctx, DataType dt);
+/* Use this wherever the declared type name is known. */
+MirType* mir_lower_named_type(MirLowerCtx* ctx, DataType dt, const char* class_name);
+bool mir_lower_is_enum(MirLowerCtx* ctx, const char* type_name);
 
 /* True for element types stored inline (packed) in heap arrays. */
 bool mir_lower_scalar_elem_type(DataType dt);
 
 bool mir_lower_expr_is_slice_range(Expr* expr);
-MirValueId mir_lower_slice_expr(MirLowerCtx* ctx, Expr* expr, MirValueId* out_len);
+/* A slice value, and the heap array object it points into (MIR_VALUE_NONE for
+ * a stack array or an existing slice binding). Whoever uses the slice decides
+ * how long `object`, the value of `array`, has to be kept alive. */
+typedef struct {
+    MirValueId data;
+    MirValueId length;
+    MirValueId object;
+    Expr* array;
+} MirSlice;
+MirSlice mir_lower_slice_expr(MirLowerCtx* ctx, Expr* expr);
+/* The same for any slice-typed expression: a range or a slice variable. */
+MirSlice mir_lower_slice_value(MirLowerCtx* ctx, Expr* expr);
+/* The expression a (possibly repeated) range index is applied to. */
+Expr* mir_lower_slice_base(Expr* expr);
 
 /* Lexical name → storage map. Inner bindings shadow outer ones. */
 void mir_lower_var_set(MirLowerCtx* ctx, const char* name,

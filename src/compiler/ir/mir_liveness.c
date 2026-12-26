@@ -61,6 +61,7 @@ static bool collect_inst(MirInst* inst, uint64_t* use, uint64_t* def, uint32_t w
         case MIR_CONST_STRING:
         case MIR_CONST_FUNC:
         case MIR_ALLOCA:
+        case MIR_GLOBAL_ADDR:
             break;
         case MIR_CONDBR:
             note_use(use, def, words, inst->as.condbr.cond);
@@ -88,6 +89,7 @@ static bool collect_inst(MirInst* inst, uint64_t* use, uint64_t* def, uint32_t w
             note_use(use, def, words, inst->as.gep.base);
             note_use(use, def, words, inst->as.gep.index);
             break;
+        case MIR_METHOD_ADDR:
         case MIR_GET_FIELD_PTR:
             note_use(use, def, words, inst->as.gep.base);
             break;
@@ -110,6 +112,7 @@ static bool collect_inst(MirInst* inst, uint64_t* use, uint64_t* def, uint32_t w
         case MIR_TRUNC:
         case MIR_NEG:
         case MIR_BNOT:
+        case MIR_LOGIC_NOT:
             note_use(use, def, words, inst->as.unary.operand);
             break;
         case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:

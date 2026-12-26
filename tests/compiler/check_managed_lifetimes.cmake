@@ -422,7 +422,7 @@ func main() -> int {
     a = new Box()
     return b.v * 10 + f(N)
 }"
-66 NO_DIRECT)
+66)
 
 managed_case(globals_dropped_moved_cyclic
 "class Box {
@@ -445,7 +445,7 @@ func main() -> int {
     if s == \"xy\" { return f(4) }
     return 0
 }"
-7 NO_DIRECT)
+7)
 
 # A loop or catch variable once shared the scope number of an unrelated block.
 managed_case(loop_variable_scope
@@ -489,26 +489,3 @@ func main() -> int {
     endif()
 endfunction()
 check_cvm_extern()
-
-# Overridden methods need virtual dispatch, which MIR does not have.
-managed_reject_lowering(neg_virtual_dispatch
-"class Shape {
-    mut n: int
-    func area() -> int {
-        return 1
-    }
-}
-class Sq extends Shape {
-    func area() -> int {
-        return this.n * this.n
-    }
-}
-func f(s: Shape) -> int {
-    return s.area()
-}
-func main() -> int {
-    let q: Sq = new Sq()
-    q.n = 5
-    return f(q)
-}"
-"virtual dispatch is not supported")

@@ -10,6 +10,12 @@ static void emit_asm(AssemblyGenerator* gen, const char* format, ...);
 static void emit_load_var(AssemblyGenerator* gen, const char* name, const char* reg);
 static bool legacy_type_is_managed(DataType type);
 static bool legacy_expr_is_fresh_arc(Expr* expr);
+static bool legacy_is_managed(SymbolTable* symbols, DataType type, const char* class_name);
+static bool class_has_managed_field(SymbolTable* symbols, ClassSymbol* cls);
+static void emit_mov(AssemblyGenerator* gen, const char* dest, const char* src);
+static void emit_store_var(AssemblyGenerator* gen, const char* name, const char* reg);
+static void emit_legacy_release_rdi(AssemblyGenerator* gen);
+static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* reg, SymbolTable* symbols);
 static void emit_legacy_retain_rax(AssemblyGenerator* gen);
 static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* reg, SymbolTable* symbols);
 static void reject_static_array(AssemblyGenerator* gen);
@@ -164,6 +170,12 @@ static bool lambda_direct_call_supported(const LambdaExpr* lambda) {
     return lambda != NULL;
 }
 
+/* The receiver is captured under its frame name. */
+static const char* capture_slot_name(const LambdaExpr* lambda, int index) {
+    const char* name = lambda->captured_vars[index];
+    return strcmp(name, "this") == 0 ? "__this" : name;
+}
+
 static DataType lambda_call_arg_type(const LambdaExpr* lambda, int arg_index) {
     if (!lambda) return TYPE_I64;
     if (arg_index < lambda->capture_count) {
@@ -209,49 +221,95 @@ static void emit_load_var_addr(AssemblyGenerator* gen, const char* name, const c
     }
 }
 
-static void emit_lambda_call_arg(AssemblyGenerator* gen, const LambdaExpr* lambda,
-                                 Expr** call_args, int call_arg_count, int arg_index,
-                                 const char* reg, SymbolTable* symbols) {
-    if (arg_index < lambda->capture_count) {
-        emit_load_var_addr(gen, lambda->captured_vars[arg_index], reg);
-        return;
-    }
-
-    arg_index -= lambda->capture_count;
-    if (arg_index >= 0 && arg_index < call_arg_count) {
-        generate_asm_expr(gen, call_args[arg_index], reg, symbols);
-        return;
-    }
-
-    emit_asm(gen, "    xor %s, %s\n", reg, reg);
+/* The declared parameter types of a lambda; the caller frees the array. */
+static DataType* lambda_param_types(const LambdaExpr* lambda) {
+    DataType* types = lambda->param_count > 0
+        ? malloc(sizeof(DataType) * (size_t)lambda->param_count) : NULL;
+    for (int i = 0; types && i < lambda->param_count; i++)
+        types[i] = lambda->parameters[i].type;
+    return types;
 }
 
-static DataType closure_call_arg_type_from_var(const VariableExpr* var, int arg_index) {
-    if (!var) return TYPE_I64;
-    if (arg_index < var->closure_capture_count) {
-        return TYPE_PTR;
-    }
-    return TYPE_I64;
+/* ── Call arguments ──────────────────────────────────────────────────────
+ *
+ * Every Casprix and extern call passes its arguments through this one path.
+ * Arguments are evaluated left to right into a scratch area above the outgoing
+ * argument area, and only then loaded into registers, so evaluating one
+ * argument cannot destroy another and rsp stays aligned throughout.
+ *
+ *   [rsp]               shadow space (Win64)
+ *   [rsp + SHADOW]      arguments that do not fit in registers
+ *   [rsp + CallArea.scratch]  one slot per argument, hidden ones first
+ */
+typedef struct {
+    int total;    /* hidden + explicit arguments */
+    int scratch;  /* offset of the first scratch slot */
+    int size;     /* bytes reserved */
+} CallArea;
+
+static CallArea call_area_begin(AssemblyGenerator* gen, int hidden, int arg_count) {
+    CallArea area;
+    area.total = hidden + arg_count;
+    int stacked = area.total > ABI_I_REG_COUNT ? area.total - ABI_I_REG_COUNT : 0;
+    area.scratch = ABI_SHADOW_SPACE + stacked * 8;
+    /* One extra slot: closure calls keep the handle there. */
+    area.size = (area.scratch + (area.total + 1) * 8 + 15) & ~15;
+    emit_asm(gen, "    sub rsp, %d  ; call area\n", area.size);
+    return area;
 }
 
-static void emit_closure_call_arg_from_var(AssemblyGenerator* gen, const VariableExpr* var,
-                                           Expr** call_args, int call_arg_count, int arg_index,
-                                           const char* reg, SymbolTable* symbols) {
-    if (var && arg_index < var->closure_capture_count) {
-        emit_asm(gen, "    mov %s, [r12 + %d]\n", reg, 8 * (arg_index + 1));
-        return;
-    }
+static int call_slot(const CallArea* area, int index) {
+    return area->scratch + index * 8;
+}
 
-    if (var) {
-        arg_index -= var->closure_capture_count;
+/* Evaluate the explicit arguments. An owned managed parameter receives one
+ * strong reference, which the callee releases; `owns` is NULL when the callee
+ * takes no ownership (extern functions and closures). */
+static void call_area_args(AssemblyGenerator* gen, const CallArea* area, int hidden,
+                           Expr** args, int arg_count, const OwnershipMode* owns,
+                           int own_count, SymbolTable* symbols) {
+    for (int i = 0; i < arg_count; i++) {
+        generate_asm_expr(gen, args[i], "rax", symbols);
+        if (owns && i < own_count && owns[i] == OWNERSHIP_OWNED && args[i] &&
+            legacy_is_managed(symbols, args[i]->data_type, args[i]->class_name) &&
+            !legacy_expr_is_fresh_arc(args[i]))
+            emit_legacy_retain_rax(gen);
+        emit_asm(gen, "    mov [rsp + %d], rax  ; argument %d\n",
+                 call_slot(area, hidden + i), i);
     }
+}
 
-    if (arg_index >= 0 && arg_index < call_arg_count) {
-        generate_asm_expr(gen, call_args[arg_index], reg, symbols);
-        return;
+/* Move the evaluated arguments to where the ABI wants them. */
+static void call_area_load(AssemblyGenerator* gen, const CallArea* area, int hidden,
+                           const DataType* types, int type_count) {
+    for (int i = ABI_I_REG_COUNT; i < area->total; i++) {
+        emit_asm(gen, "    mov rax, [rsp + %d]\n", call_slot(area, i));
+        emit_asm(gen, "    mov [rsp + %d], rax\n",
+                 ABI_SHADOW_SPACE + (i - ABI_I_REG_COUNT) * 8);
     }
+    for (int i = 0; i < area->total && i < ABI_I_REG_COUNT; i++) {
+        DataType type = (types && i >= hidden && i - hidden < type_count)
+            ? types[i - hidden] : TYPE_I64;
+        emit_asm(gen, "    mov %s, [rsp + %d]\n", ABI_I_REGS[i], call_slot(area, i));
+        if (type == TYPE_FLOAT || type == TYPE_F32 || type == TYPE_F64)
+            emit_asm(gen, "    movq xmm%d, %s\n", i, ABI_I_REGS[i]);
+    }
+}
 
-    emit_asm(gen, "    xor %s, %s\n", reg, reg);
+static void call_area_end(AssemblyGenerator* gen, const CallArea* area, const char* reg) {
+    emit_asm(gen, "    add rsp, %d\n", area->size);
+    emit_mov(gen, reg, "rax");
+}
+
+/* drop(x): release now and clear the variable, so its scope skips it. */
+static void emit_drop_variable(AssemblyGenerator* gen, Expr* arg, SymbolTable* symbols) {
+    const char* name = arg->as.variable.name;
+    if (!legacy_is_managed(symbols, arg->data_type, arg->class_name)) return;
+    emit_load_var(gen, name, "rax");
+    emit_asm(gen, "    push rax\n    xor eax, eax\n");
+    emit_store_var(gen, name, "rax");
+    emit_asm(gen, "    pop %s\n", ABI_I_REGS[0]);
+    emit_legacy_release_rdi(gen);
 }
 
 static void format_global_var_symbol(const char* name, char* buf, size_t buf_size) {
@@ -285,6 +343,8 @@ void free_asm_generator(AssemblyGenerator* gen) {
     free(gen->local_names);
     free(gen->local_offsets);
     free(gen->local_is_ref);
+    free(gen->local_owner);
+    free(gen->local_order);
     gen->local_names = NULL;
     gen->local_offsets = NULL;
     gen->local_is_ref = NULL;
@@ -310,11 +370,6 @@ static void emit_asm(AssemblyGenerator* gen, const char* format, ...) {
 static void emit_mov(AssemblyGenerator* gen, const char* dest, const char* src) {
     if (strcmp(dest, src) == 0) return;
     emit_asm(gen, "    mov %s, %s\n", dest, src);
-}
-
-static void emit_stack_adj(AssemblyGenerator* gen, const char* op, int size) {
-    if (size == 0) return;
-    emit_asm(gen, "    %s rsp, %d\n", op, size);
 }
 
 /* NASM `db "..."` must not contain raw newlines/quotes; escape for printf + NASM. */
@@ -360,16 +415,18 @@ static void begin_local_frame(AssemblyGenerator* gen) {
     for (int i = 0; i < gen->local_count; i++) free(gen->local_names[i]);
     gen->local_count = 0;
     gen->frame_size = 0;
+    gen->bind_sequence = 0;
     drop_planner_reset(&gen->drop_ctx);
 }
 
 /* Allocate a slot for 'name' on the current stack frame.
  * Returns the positive displacement from the frame base
- * (access as [rbp - offset]). */
-static int alloc_local(AssemblyGenerator* gen, const char* name) {
+ * (access as [rbp - offset]). Each declaring statement gets its own slot, so
+ * a shadowing variable cannot overwrite the one it hides. */
+static int alloc_slot(AssemblyGenerator* gen, const char* name, const void* owner) {
     /* Check if already allocated */
     for (int i = 0; i < gen->local_count; i++) {
-        if (strcmp(gen->local_names[i], name) == 0)
+        if (gen->local_owner[i] == owner && strcmp(gen->local_names[i], name) == 0)
             return gen->local_offsets[i];
     }
     /* Grow arrays */
@@ -378,6 +435,8 @@ static int alloc_local(AssemblyGenerator* gen, const char* name) {
         gen->local_names   = realloc(gen->local_names,   sizeof(char*) * nc);
         gen->local_offsets = realloc(gen->local_offsets, sizeof(int)   * nc);
         gen->local_is_ref  = realloc(gen->local_is_ref,  sizeof(int)   * nc);
+        gen->local_owner   = realloc(gen->local_owner,   sizeof(void*) * nc);
+        gen->local_order   = realloc(gen->local_order,   sizeof(int)   * nc);
         gen->local_capacity = nc;
     }
     int size = 8;
@@ -388,35 +447,64 @@ static int alloc_local(AssemblyGenerator* gen, const char* name) {
     gen->local_names[gen->local_count]   = strdup(name);
     gen->local_offsets[gen->local_count] = gen->frame_size;
     gen->local_is_ref[gen->local_count]  = 0;
+    gen->local_owner[gen->local_count]   = owner;
+    gen->local_order[gen->local_count]   = owner ? 0 : ++gen->bind_sequence;
     gen->local_count++;
     return gen->frame_size;
+}
+
+/* A slot that is visible in the whole function: parameters and temporaries. */
+static int alloc_local(AssemblyGenerator* gen, const char* name) {
+    return alloc_slot(gen, name, NULL);
+}
+
+/* Bring the variable declared by `owner` into scope and return its slot, or 0
+ * for a module-level variable, which has no slot. Until this point the name
+ * still means whatever an enclosing scope declared. */
+static int bind_declared(AssemblyGenerator* gen, const char* name, const void* owner) {
+    for (int i = 0; i < gen->local_count; i++) {
+        if (gen->local_owner[i] == owner && strcmp(gen->local_names[i], name) == 0) {
+            gen->local_order[i] = ++gen->bind_sequence;
+            return gen->local_offsets[i];
+        }
+    }
+    return 0;
+}
+
+/* End every binding made since `mark` (a saved bind_sequence). */
+static void unbind_since(AssemblyGenerator* gen, int mark) {
+    for (int i = 0; i < gen->local_count; i++)
+        if (gen->local_owner[i] && gen->local_order[i] > mark)
+            gen->local_order[i] = 0;
+}
+
+/* Index of the innermost binding of 'name', or -1 for a module variable. */
+static int find_local_index(AssemblyGenerator* gen, const char* name) {
+    int best = -1;
+    for (int i = 0; i < gen->local_count; i++) {
+        if (gen->local_order[i] == 0 || strcmp(gen->local_names[i], name) != 0) continue;
+        if (best < 0 || gen->local_order[i] > gen->local_order[best]) best = i;
+    }
+    return best;
 }
 
 /* Mark an already-allocated local as a by-reference slot (holds a pointer to
  * the real storage). Used for mutated closure captures. */
 static void mark_local_ref(AssemblyGenerator* gen, const char* name) {
-    for (int i = 0; i < gen->local_count; i++) {
-        if (strcmp(gen->local_names[i], name) == 0) {
-            gen->local_is_ref[i] = 1;
-            return;
-        }
-    }
+    int i = find_local_index(gen, name);
+    if (i >= 0) gen->local_is_ref[i] = 1;
 }
 
 /* 1 if 'name' is a by-reference local slot, 0 otherwise (incl. globals). */
 static int local_is_ref(AssemblyGenerator* gen, const char* name) {
-    for (int i = 0; i < gen->local_count; i++)
-        if (strcmp(gen->local_names[i], name) == 0)
-            return gen->local_is_ref[i];
-    return 0;
+    int i = find_local_index(gen, name);
+    return i >= 0 ? gen->local_is_ref[i] : 0;
 }
 
-/* Find the stack offset for 'name', or 0 if it is a global. */
+/* Find the stack offset for 'name', or 0 if it is a module variable. */
 static int find_local(AssemblyGenerator* gen, const char* name) {
-    for (int i = 0; i < gen->local_count; i++)
-        if (strcmp(gen->local_names[i], name) == 0)
-            return gen->local_offsets[i];
-    return 0;  /* not a local — fall back to .bss global */
+    int i = find_local_index(gen, name);
+    return i >= 0 ? gen->local_offsets[i] : 0;
 }
 
 /* Emit a load: mov reg, <variable>.  Prefers stack slot, falls back to .bss. */
@@ -536,7 +624,7 @@ static void emit_scope_drops(AssemblyGenerator* gen, const DropEntry* drops,
             if (off)
                 emit_asm(gen, "    mov %s, [rbp - %d]\n", ABI_I_REGS[0], off);
             else
-                emit_asm(gen, "    mov %s, [rel %s]\n", ABI_I_REGS[0], d->var_name);
+                emit_asm(gen, "    mov %s, [rel __var_%s]\n", ABI_I_REGS[0], d->var_name);
         } else {
             continue;
         }
@@ -713,74 +801,12 @@ static void add_variable_name(const char* name) {
     var_list.names[var_list.count++] = strdup(name);
 }
 
-static void collect_variables_from_stmt(Stmt* stmt) {
-    if (!stmt) return;
-    
-    switch (stmt->type) {
-        case STMT_CONST_DECL:  /* fall through */
-        case STMT_DECLARATION: {
-            DeclarationStmt* decl = &stmt->as.declaration;
-            if (decl->name) {
-                add_variable_name(decl->name);
-            }
-            break;
-        }
-        case STMT_FOR: {
-            ForStmt* for_stmt = &stmt->as.for_stmt;
-            if (for_stmt->variable) {
-                add_variable_name(for_stmt->variable);
-            }
-            collect_variables_from_stmt(for_stmt->body);
-            collect_variables_from_stmt(for_stmt->increment);
-            break;
-        }
-        case STMT_FUNCTION: {
-            FunctionStmt* func = &stmt->as.function;
-            for (int i = 0; i < func->param_count; i++) {
-                if (func->parameters[i].name) {
-                    add_variable_name(func->parameters[i].name);
-                }
-            }
-            collect_variables_from_stmt(func->body);
-            break;
-        }
-        case STMT_IF: {
-            IfStmt* if_stmt = &stmt->as.if_stmt;
-            collect_variables_from_stmt(if_stmt->then_branch);
-            collect_variables_from_stmt(if_stmt->else_branch);
-            break;
-        }
-        case STMT_WHILE: {
-            WhileStmt* while_stmt = &stmt->as.while_stmt;
-            collect_variables_from_stmt(while_stmt->body);
-            break;
-        }
-        case STMT_BLOCK: {
-            BlockStmt* block = &stmt->as.block;
-            for (int i = 0; i < block->stmt_count; i++) {
-                collect_variables_from_stmt(block->statements[i]);
-            }
-            break;
-        }
-        case STMT_CLASS: {
-            ClassStmt* class_stmt = &stmt->as.class_stmt;
-            // Collect variables from all methods
-            for (int i = 0; i < class_stmt->method_count; i++) {
-                MethodDecl* method = &class_stmt->methods[i];
-                // Add method parameters
-                for (int j = 0; j < method->param_count; j++) {
-                    if (method->parameters[j].name) {
-                        add_variable_name(method->parameters[j].name);
-                    }
-                }
-                // Collect variables from method body
-                collect_variables_from_stmt(method->body);
-            }
-            break;
-        }
-        default:
-            break;
-    }
+/* A variable declared directly at module level. It is initialized by `main`
+ * and visible to every function, so it lives in .bss and never in a frame.
+ * Variables of nested top-level blocks and loops are locals of `main`. */
+static bool is_module_variable(const Stmt* stmt) {
+    return (stmt->type == STMT_DECLARATION || stmt->type == STMT_CONST_DECL) &&
+           stmt->as.declaration.name;
 }
 
 static void collect_strings_from_stmt(AssemblyGenerator* gen, Stmt* stmt) {
@@ -990,11 +1016,6 @@ static void prescan_expr_locals(AssemblyGenerator* gen, Expr* expr) {
             break;
         case EXPR_MEMBER_ACCESS: {
             MemberAccessExpr* member = &expr->as.member;
-            if (member->is_method_call) {
-                char this_name[64];
-                snprintf(this_name, sizeof(this_name), "__cpx_this_%p", (void*)expr);
-                alloc_local(gen, this_name);
-            }
             prescan_expr_locals(gen, member->object);
             for (int i = 0; i < member->arg_count; i++) {
                 prescan_expr_locals(gen, member->arguments[i]);
@@ -1050,19 +1071,19 @@ static void prescan_locals(AssemblyGenerator* gen, Stmt* stmt) {
     switch (stmt->type) {
         case STMT_CONST_DECL:  /* fall through */
         case STMT_DECLARATION:
-            alloc_local(gen, stmt->as.declaration.name);
+            alloc_slot(gen, stmt->as.declaration.name, stmt);
             prescan_expr_locals(gen, stmt->as.declaration.initializer);
             break;
         case STMT_FOR:
             prescan_expr_locals(gen, stmt->as.for_stmt.initializer);
             prescan_expr_locals(gen, stmt->as.for_stmt.condition);
             if (stmt->as.for_stmt.variable)
-                alloc_local(gen, stmt->as.for_stmt.variable);
+                alloc_slot(gen, stmt->as.for_stmt.variable, stmt);
             prescan_locals(gen, stmt->as.for_stmt.body);
             prescan_locals(gen, stmt->as.for_stmt.increment);
             break;
         case STMT_FOR_IN: {
-            alloc_local(gen, stmt->as.for_in_stmt.var_name);
+            alloc_slot(gen, stmt->as.for_in_stmt.var_name, stmt);
             if (stmt->as.for_in_stmt.iterable &&
                 stmt->as.for_in_stmt.iterable->type == EXPR_BINARY &&
                 (stmt->as.for_in_stmt.iterable->as.binary.operator == TOKEN_RANGE ||
@@ -1100,7 +1121,7 @@ static void prescan_locals(AssemblyGenerator* gen, Stmt* stmt) {
             prescan_locals(gen, t->try_body);
             for (int i = 0; i < t->catch_count; i++) {
                 if (t->catches[i].exception_var)
-                    alloc_local(gen, t->catches[i].exception_var);
+                    alloc_slot(gen, t->catches[i].exception_var, &t->catches[i]);
                 prescan_locals(gen, t->catches[i].body);
             }
             prescan_locals(gen, t->finally_body);
@@ -1144,6 +1165,9 @@ static void prescan_locals(AssemblyGenerator* gen, Stmt* stmt) {
         case STMT_RETURN:
             prescan_expr_locals(gen, stmt->as.return_stmt.value);
             break;
+        case STMT_THROW:
+            prescan_expr_locals(gen, stmt->as.throw_stmt.value);
+            break;
         default: break;
     }
 }
@@ -1178,6 +1202,47 @@ static void generate_asm_variable(AssemblyGenerator* gen, Expr* expr, const char
     }
 }
 
+/* Left operand in `reg`, right in rbx. Floating-point values travel in general
+ * registers as their 64-bit pattern. Comparisons with NaN are false, except !=. */
+static void generate_float_binary(AssemblyGenerator* gen, const BinaryExpr* binary,
+                                  const char* reg) {
+    const char* op = NULL;
+    emit_asm(gen, type_is_float(binary->left->data_type)
+        ? "    movq xmm0, %s\n" : "    cvtsi2sd xmm0, %s\n", reg);
+    emit_asm(gen, type_is_float(binary->right->data_type)
+        ? "    movq xmm1, rbx\n" : "    cvtsi2sd xmm1, rbx\n");
+    switch (binary->operator) {
+        case TOKEN_PLUS:  op = "addsd"; break;
+        case TOKEN_MINUS: op = "subsd"; break;
+        case TOKEN_STAR:  op = "mulsd"; break;
+        case TOKEN_SLASH: op = "divsd"; break;
+        case TOKEN_LESS:
+            emit_asm(gen, "    ucomisd xmm1, xmm0\n    seta al\n");
+            break;
+        case TOKEN_LESS_EQUAL:
+            emit_asm(gen, "    ucomisd xmm1, xmm0\n    setae al\n");
+            break;
+        case TOKEN_GREATER:
+            emit_asm(gen, "    ucomisd xmm0, xmm1\n    seta al\n");
+            break;
+        case TOKEN_GREATER_EQUAL:
+            emit_asm(gen, "    ucomisd xmm0, xmm1\n    setae al\n");
+            break;
+        case TOKEN_EQUAL:
+            emit_asm(gen, "    ucomisd xmm0, xmm1\n    sete al\n    setnp r11b\n    and al, r11b\n");
+            break;
+        case TOKEN_NOT_EQUAL:
+            emit_asm(gen, "    ucomisd xmm0, xmm1\n    setne al\n    setp r11b\n    or al, r11b\n");
+            break;
+        default:
+            fprintf(stderr, "legacy native backend: unsupported floating-point operator\n");
+            gen->error_count++;
+            return;
+    }
+    if (op) emit_asm(gen, "    %s xmm0, xmm1\n    movq %s, xmm0\n", op, reg);
+    else emit_asm(gen, "    movzx %s, al\n", reg);
+}
+
 static void generate_asm_binary(AssemblyGenerator* gen, Expr* expr, const char* reg, SymbolTable* symbols) {
     BinaryExpr* binary = &expr->as.binary;
     
@@ -1210,6 +1275,11 @@ static void generate_asm_binary(AssemblyGenerator* gen, Expr* expr, const char* 
     // Restore left operand
     emit_asm(gen, "    pop %s\n", reg);
     
+    if (type_is_float(binary->left->data_type) || type_is_float(binary->right->data_type)) {
+        generate_float_binary(gen, binary, reg);
+        return;
+    }
+
     // Perform operation
     switch (binary->operator) {
         case TOKEN_PLUS:
@@ -1452,6 +1522,10 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
             switch (unary->operator) {
                 case TOKEN_MINUS:
                     // Arithmetic negation: -value
+                    if (type_is_float(expr->data_type)) {
+                        emit_asm(gen, "    btc %s, 63  ; flip the sign bit\n", reg);
+                        break;
+                    }
                     emit_asm(gen, "    neg %s\n", reg);
                     asm_normalize_reg(gen, reg, expr->data_type);
                     break;
@@ -1480,168 +1554,93 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                 call->callee->type == EXPR_LAMBDA &&
                 call->callee->as.lambda.capture_count > 0) {
                 LambdaExpr* lambda = &call->callee->as.lambda;
-                int total_args = lambda->capture_count + call->arg_count;
-                int extra_args = (total_args > ABI_I_REG_COUNT) ? (total_args - ABI_I_REG_COUNT) : 0;
-                int stack_size = ABI_SHADOW_SPACE + (extra_args * 8);
-                if (stack_size % 16 != 0) stack_size += 8;
-                
-                emit_asm(gen, "    sub rsp, %d\n", stack_size);
+                int hidden = lambda->capture_count;
+                CallArea area = call_area_begin(gen, hidden, call->arg_count);
+                DataType* types = lambda_param_types(lambda);
 
-                for (int i = total_args - 1; i >= ABI_I_REG_COUNT; i--) {
-                    int offset = ABI_SHADOW_SPACE + (i - ABI_I_REG_COUNT) * 8;
-                    emit_lambda_call_arg(gen, lambda, call->arguments, call->arg_count,
-                                         i, "rax", symbols);
-                    emit_asm(gen, "    mov [rsp + %d], rax\n", offset);
+                for (int i = 0; i < hidden; i++) {
+                    emit_load_var_addr(gen, capture_slot_name(lambda, i), "rax");
+                    emit_asm(gen, "    mov [rsp + %d], rax  ; capture %d\n",
+                             call_slot(&area, i), i);
                 }
-
-                int n_reg = total_args < ABI_I_REG_COUNT ? total_args : ABI_I_REG_COUNT;
-                for (int i = 0; i < n_reg; i++) {
-                    emit_lambda_call_arg(gen, lambda, call->arguments, call->arg_count,
-                                         i, ABI_I_REGS[i], symbols);
-                }
-
-                {
-                    int n = total_args < ABI_I_REG_COUNT ? total_args : ABI_I_REG_COUNT;
-                    for (int i = 0; i < n; i++) {
-                        DataType pt = lambda_call_arg_type(lambda, i);
-                        if (pt == TYPE_FLOAT || pt == TYPE_F32 || pt == TYPE_F64) {
-                            emit_asm(gen, "    movq xmm%d, %s  ; lambda arg %d\n",
-                                     i, ABI_I_REGS[i], i);
-                        }
-                    }
-                }
-
-                if (lambda_direct_call_supported(lambda)) {
-                    emit_asm(gen, "    call __lambda_%d\n", lambda->closure_id);
-                } else {
-                    emit_asm(gen, "    ; ERROR: mutable-capture lambda calls are not implemented\n");
-                    emit_asm(gen, "    xor rax, rax\n");
-                }
-
-                emit_stack_adj(gen, "add", stack_size);
-                emit_mov(gen, reg, "rax");
+                call_area_args(gen, &area, hidden, call->arguments, call->arg_count,
+                               NULL, 0, symbols);
+                call_area_load(gen, &area, hidden, types, lambda->param_count);
+                emit_asm(gen, "    call __lambda_%d\n", lambda->closure_id);
+                call_area_end(gen, &area, reg);
+                free(types);
                 break;
             }
 
             if (call->callee &&
                 call->callee->type == EXPR_VARIABLE &&
-                call->callee->as.variable.name) {
-                VariableExpr* var = &call->callee->as.variable;
-                if (var->is_closure_value) {
-                    int total_args = var->closure_capture_count + call->arg_count;
-                    int extra_args = (total_args > ABI_I_REG_COUNT) ? (total_args - ABI_I_REG_COUNT) : 0;
-                    int stack_size = ABI_SHADOW_SPACE + (extra_args * 8);
+                call->callee->as.variable.name &&
+                call->callee->as.variable.is_closure_value) {
+                /* A closure handle points at [code][capture address]... */
+                int hidden = call->callee->as.variable.closure_capture_count;
+                CallArea area = call_area_begin(gen, hidden, call->arg_count);
 
-                    if (stack_size % 16 != 0) stack_size += 8;
-
-                    generate_asm_expr(gen, call->callee, "rax", symbols);
-                    emit_asm(gen, "    mov r12, rax  ; closure handle\n");
-                    emit_asm(gen, "    sub rsp, %d\n", stack_size);
-
-                    for (int i = total_args - 1; i >= ABI_I_REG_COUNT; i--) {
-                        int offset = ABI_SHADOW_SPACE + (i - ABI_I_REG_COUNT) * 8;
-                        emit_closure_call_arg_from_var(gen, var, call->arguments,
-                                              call->arg_count, i, "rax", symbols);
-                        emit_asm(gen, "    mov [rsp + %d], rax\n", offset);
-                    }
-
-                    int n_reg = total_args < ABI_I_REG_COUNT ? total_args : ABI_I_REG_COUNT;
-                    for (int i = 0; i < n_reg; i++) {
-                        emit_closure_call_arg_from_var(gen, var, call->arguments,
-                                              call->arg_count, i, ABI_I_REGS[i], symbols);
-                    }
-
-                    {
-                        int n = total_args < ABI_I_REG_COUNT ? total_args : ABI_I_REG_COUNT;
-                        for (int i = 0; i < n; i++) {
-                            DataType pt = closure_call_arg_type_from_var(var, i);
-                            if (pt == TYPE_FLOAT || pt == TYPE_F32 || pt == TYPE_F64) {
-                                emit_asm(gen, "    movq xmm%d, %s  ; closure arg %d\n",
-                                         i, ABI_I_REGS[i], i);
-                            }
-                        }
-                    }
-
-                    emit_asm(gen, "    call qword [r12]\n");
-                    emit_asm(gen, "    add rsp, %d\n", stack_size);
-                    emit_asm(gen, "    mov %s, rax\n", reg);
-                    break;
-                }
-            }
-
-            // ABI-specific argument passing
-            int extra_args = (call->arg_count > ABI_I_REG_COUNT) ? (call->arg_count - ABI_I_REG_COUNT) : 0;
-            int stack_size = ABI_SHADOW_SPACE + (extra_args * 8);
-            // Ensure 16-byte alignment
-            if (stack_size % 16 != 0) {
-                stack_size += 8;
-            }
-
-            emit_asm(gen, "    sub rsp, %d\n", stack_size);
-
-            // Push stack arguments
-            for (int i = call->arg_count - 1; i >= ABI_I_REG_COUNT; i--) {
-                generate_asm_expr(gen, call->arguments[i], "rax", symbols);
-                int offset = ABI_SHADOW_SPACE + (i - ABI_I_REG_COUNT) * 8;
-                emit_asm(gen, "    mov [rsp + %d], rax\n", offset);
-            }
-
-            // Load register arguments
-            int reg_args = call->arg_count < ABI_I_REG_COUNT ? call->arg_count : ABI_I_REG_COUNT;
-            for (int i = 0; i < reg_args; i++) {
-                /* Evaluating a later argument can use caller-saved registers,
-                 * including RAX/RDX for integer division. Preserve earlier
-                 * argument values until all register arguments are ready. */
-                if (i > 0) {
-                    if (i & 1) emit_asm(gen, "    sub rsp, 8  ; align saved call arguments\n");
-                    for (int j = 0; j < i; j++)
-                        emit_asm(gen, "    push %s  ; preserve argument %d\n", ABI_I_REGS[j], j);
-                }
-                generate_asm_expr(gen, call->arguments[i], ABI_I_REGS[i], symbols);
-                if (i > 0) {
-                    for (int j = i - 1; j >= 0; j--)
-                        emit_asm(gen, "    pop %s  ; restore argument %d\n", ABI_I_REGS[j], j);
-                    if (i & 1) emit_asm(gen, "    add rsp, 8  ; restore argument alignment\n");
-                }
-            }
-
-            // Handle float arguments
-            Symbol* func_sym = call->name ? lookup_symbol(symbols, call->name) : NULL;
-            if (func_sym && func_sym->param_types) {
-                int n = call->arg_count < 8 ? call->arg_count : 8; // Linux supports up to 8 XMM
-                for (int i = 0; i < n; i++) {
-                    DataType pt = func_sym->param_types[i];
-                    if (pt == TYPE_FLOAT || pt == TYPE_F32 || pt == TYPE_F64) {
-#ifdef _WIN32
-                        if (i < 4) emit_asm(gen, "    movq xmm%d, %s\n", i, ABI_I_REGS[i]);
-#else
-                        // On Linux, floats are often already in XMM if we changed generate_asm_expr,
-                        // but here we copy from the GPR we just loaded.
-                        emit_asm(gen, "    movq xmm%d, %s\n", i, ABI_I_REGS[i]);
-#endif
-                    }
-                }
-            }
-
-            if (func_sym && func_sym->kind == SYMBOL_FUNCTION && func_sym->is_extern) {
-                emit_asm(gen, "    call %s\n", call->name);
-                /* Casprix carries floating-point values as their 64-bit bit pattern
-                 * in general-purpose registers.  Native C ABIs return floating
-                 * values in xmm0, so bridge the representation at the FFI edge. */
-                if (func_sym->return_type == TYPE_FLOAT ||
-                    func_sym->return_type == TYPE_F32) {
-                    emit_asm(gen, "    movq rax, xmm0  ; native float return\n");
-                }
-            } else if (func_sym && func_sym->kind == SYMBOL_FUNCTION) {
-                emit_asm(gen, "    call __casprix_%s\n", call->name);
-            } else if (call->callee) {
                 generate_asm_expr(gen, call->callee, "rax", symbols);
-                emit_asm(gen, "    call rax\n");
-            } else {
-                emit_asm(gen, "    ; ERROR: invalid call target\n");
+                emit_asm(gen, "    mov [rsp + %d], rax  ; closure handle\n",
+                         call_slot(&area, area.total));
+                call_area_args(gen, &area, hidden, call->arguments, call->arg_count,
+                               NULL, 0, symbols);
+                emit_asm(gen, "    mov r11, [rsp + %d]\n", call_slot(&area, area.total));
+                for (int i = 0; i < hidden; i++) {
+                    emit_asm(gen, "    mov rax, [r11 + %d]\n", 8 * (i + 1));
+                    emit_asm(gen, "    mov [rsp + %d], rax  ; capture %d\n",
+                             call_slot(&area, i), i);
+                }
+                call_area_load(gen, &area, hidden, NULL, 0);
+                emit_asm(gen, "    call qword [r11]\n");
+                call_area_end(gen, &area, reg);
+                break;
             }
-            emit_asm(gen, "    add rsp, %d\n", stack_size); // Restore stack
-            emit_asm(gen, "    mov %s, rax\n", reg);
+
+            if (call->callee && call->callee->type == EXPR_VARIABLE &&
+                call->callee->as.variable.name &&
+                strcmp(call->callee->as.variable.name, "drop") == 0 &&
+                call->arg_count == 1 && call->arguments[0]->type == EXPR_VARIABLE &&
+                !lookup_symbol(symbols, "drop")) {
+                emit_drop_variable(gen, call->arguments[0], symbols);
+                break;
+            }
+
+            {
+                Symbol* func_sym = call->name ? lookup_symbol(symbols, call->name) : NULL;
+                bool is_function = func_sym && func_sym->kind == SYMBOL_FUNCTION;
+                bool is_extern = is_function && func_sym->is_extern;
+                CallArea area = call_area_begin(gen, 0, call->arg_count);
+
+                if (!is_function && call->callee) {
+                    generate_asm_expr(gen, call->callee, "rax", symbols);
+                    emit_asm(gen, "    mov [rsp + %d], rax  ; function value\n",
+                             call_slot(&area, area.total));
+                }
+                call_area_args(gen, &area, 0, call->arguments, call->arg_count,
+                               is_function && !is_extern ? func_sym->param_ownerships : NULL,
+                               is_function ? func_sym->param_count : 0, symbols);
+                call_area_load(gen, &area, 0, func_sym ? func_sym->param_types : NULL,
+                               func_sym ? func_sym->param_count : 0);
+                if (is_extern) {
+                    emit_asm(gen, "    call %s\n", call->name);
+                    /* Casprix carries floating-point values as their 64-bit bit pattern
+                     * in general-purpose registers.  Native C ABIs return floating
+                     * values in xmm0, so bridge the representation at the FFI edge. */
+                    if (func_sym->return_type == TYPE_FLOAT ||
+                        func_sym->return_type == TYPE_F32) {
+                        emit_asm(gen, "    movq rax, xmm0  ; native float return\n");
+                    }
+                } else if (is_function) {
+                    emit_asm(gen, "    call __casprix_%s\n", call->name);
+                } else if (call->callee) {
+                    emit_asm(gen, "    call qword [rsp + %d]\n", call_slot(&area, area.total));
+                } else {
+                    fprintf(stderr, "legacy native backend: invalid call target\n");
+                    gen->error_count++;
+                }
+                call_area_end(gen, &area, reg);
+            }
             break;
         }
         case EXPR_MEMBER_ACCESS: {
@@ -1681,37 +1680,9 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                 // Method call: obj.method(args)
                 emit_asm(gen, "    ; Method call: %s\n", member->member_name);
 
-                // Generate code to get the object pointer
+                CallArea area = call_area_begin(gen, 1, member->arg_count);
                 generate_asm_expr(gen, member->object, "rax", symbols);
-
-                /* Save object pointer in a frame slot — avoids clobbering callee-saved
-                   registers (r14/r15) without a matching prologue push. */
-                char this_name[64];
-                snprintf(this_name, sizeof(this_name), "__cpx_this_%p", (void*)expr);
-                int mc_this_off = alloc_local(gen, this_name);
-                emit_asm(gen, "    mov [rbp - %d], rax  ; save object ptr\n", mc_this_off);
-
-                // Allocate shadow space + stack args (must be 16-byte aligned)
-                int reg_args_limit = ABI_I_REG_COUNT - 1; // 1 for 'this'
-                int method_stack_args = member->arg_count > reg_args_limit ? member->arg_count - reg_args_limit : 0;
-                int method_stack_size = ABI_SHADOW_SPACE + (method_stack_args * 8);
-                if (method_stack_size % 16 != 0) method_stack_size += 8;
-                emit_asm(gen, "    sub rsp, %d\n", method_stack_size);
-
-                // Evaluate and place arguments directly into registers/stack
-                int r_args = member->arg_count < reg_args_limit ? member->arg_count : reg_args_limit;
-                for (int i = 0; i < r_args; i++) {
-                    generate_asm_expr(gen, member->arguments[i], ABI_I_REGS[i + 1], symbols);
-                }
-                // Handle remaining args on stack
-                for (int i = reg_args_limit; i < member->arg_count; i++) {
-                    generate_asm_expr(gen, member->arguments[i], "rax", symbols);
-                    emit_asm(gen, "    mov [rsp + %d], rax  ; Arg %d on stack\n",
-                            ABI_SHADOW_SPACE + (i - reg_args_limit) * 8, i);
-                }
-
-                // Object pointer ('this') goes in the first argument register
-                emit_asm(gen, "    mov %s, [rbp - %d]  ; Load object pointer (this)\n", ABI_I_REGS[0], mc_this_off);
+                emit_asm(gen, "    mov [rsp + %d], rax  ; receiver\n", call_slot(&area, 0));
 
                 // Determine the class of the object to find the method
                 // Use the class_name from the object expression (set by semantic analyzer)
@@ -1727,30 +1698,15 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                 if (class_name) {
                     // Look up the class and method to determine if it's virtual
                     ClassSymbol* class_sym = lookup_class(symbols, class_name);
-                    MethodSymbol* method_sym = NULL;
-                    
-                    if (class_sym) {
-                        // Find the method
-                        for (int m = 0; m < class_sym->method_count; m++) {
-                            if (strcmp(class_sym->methods[m].name, member->member_name) == 0) {
-                                method_sym = &class_sym->methods[m];
-                                break;
-                            }
-                        }
-                    }
-                    
-                    // Copy float method args into XMM registers
-                    // Method param 0 → RDX (pos 1), param 1 → R8 (pos 2), param 2 → R9 (pos 3)
-                    if (method_sym && method_sym->param_types) {
-                        int mn = method_sym->param_count < (ABI_I_REG_COUNT - 1) ? method_sym->param_count : (ABI_I_REG_COUNT - 1);
-                        for (int mi = 0; mi < mn; mi++) {
-                            DataType pt = method_sym->param_types[mi];
-                            if (pt == TYPE_FLOAT || pt == TYPE_F32 || pt == TYPE_F64) {
-                                emit_asm(gen, "    movq xmm%d, %s  ; float method arg %d\n",
-                                        mi + 1, ABI_I_REGS[mi + 1], mi);
-                            }
-                        }
-                    }
+                    ClassSymbol* owner = NULL;
+                    MethodSymbol* method_sym = class_sym
+                        ? find_method_owner(class_sym, member->member_name, &owner) : NULL;
+
+                    call_area_args(gen, &area, 1, member->arguments, member->arg_count,
+                                   method_sym ? method_sym->param_ownerships : NULL,
+                                   method_sym ? method_sym->param_count : 0, symbols);
+                    call_area_load(gen, &area, 1, method_sym ? method_sym->param_types : NULL,
+                                   method_sym ? method_sym->param_count : 0);
 
                     // Check if method is virtual (has vtable_index >= 0)
                     if (method_sym && method_sym->vtable_index >= 0 && !method_sym->is_static) {
@@ -1761,19 +1717,16 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                         emit_asm(gen, "    call [rbx + %d]  ; Indirect call through vtable\n",
                                 method_sym->vtable_index * 8);
                     } else {
-                        // Direct method call (static or non-virtual)
-                        emit_asm(gen, "    call %s_%s\n", class_name, member->member_name);
+                        // Methods added by an impl block have no symbol here.
+                        emit_asm(gen, "    call %s_%s\n", owner ? owner->name : class_name,
+                                 member->member_name);
                     }
                 } else {
-                    emit_asm(gen, "    ; ERROR: Cannot determine class for method call\n");
+                    fprintf(stderr, "legacy native backend: cannot determine the class of "
+                            "the receiver of '%s'\n", member->member_name);
+                    gen->error_count++;
                 }
-
-                emit_asm(gen, "    add rsp, %d  ; Clean up stack\n", method_stack_size);
-
-                // Result is in rax
-                if (strcmp(reg, "rax") != 0) {
-                    emit_asm(gen, "    mov %s, rax\n", reg);
-                }
+                call_area_end(gen, &area, reg);
             }
             break;
         }
@@ -1785,43 +1738,29 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
             SuperExpr* super_expr = &expr->as.super_expr;
             
             if (super_expr->is_method_call) {
-                // Calculate stack space
-                int reg_args_limit = ABI_I_REG_COUNT - 1;
-                int extra_args = (super_expr->arg_count > reg_args_limit) ? (super_expr->arg_count - reg_args_limit) : 0;
-                int stack_size = ABI_SHADOW_SPACE + (extra_args * 8);
-                if (stack_size % 16 != 0) stack_size += 8;
-                
-                emit_asm(gen, "    sub rsp, %d\n", stack_size);
-                
-                // Push extra arguments onto stack
-                for (int i = super_expr->arg_count - 1; i >= reg_args_limit; i--) {
-                    generate_asm_expr(gen, super_expr->arguments[i], "rax", symbols);
-                    int offset = ABI_SHADOW_SPACE + (i - reg_args_limit) * 8;
-                    emit_asm(gen, "    mov [rsp + %d], rax\n", offset);
-                }
-                
-                // First argument is always 'this' for method calls
-                emit_asm(gen, "    mov %s, [rbp - %d]\n", ABI_I_REGS[0],
-                         find_local(gen, "__this"));
-                
-                // Load remaining arguments into registers
-                int s_args = super_expr->arg_count < reg_args_limit ? super_expr->arg_count : reg_args_limit;
-                for (int i = 0; i < s_args; i++) {
-                    generate_asm_expr(gen, super_expr->arguments[i], ABI_I_REGS[i + 1], symbols);
-                }
-                
-                // Call parent's method directly (no virtual dispatch)
-                // Method name format: __casprix_ParentClassName_methodName
-                if (gen->current_class && gen->current_class->parent_class) {
-                    emit_asm(gen, "    call __casprix_%s_%s\n",
-                            gen->current_class->parent_class, super_expr->member_name);
+                /* super.m() always runs the nearest base implementation above
+                 * the class that contains the call, whatever the receiver. */
+                ClassSymbol* base = gen->current_class && gen->current_class->parent_class
+                    ? lookup_class(symbols, gen->current_class->parent_class) : NULL;
+                ClassSymbol* owner = NULL;
+                MethodSymbol* method = base
+                    ? find_method_owner(base, super_expr->member_name, &owner) : NULL;
+                CallArea area = call_area_begin(gen, 1, super_expr->arg_count);
+                emit_asm(gen, "    mov rax, [rbp - %d]\n", find_local(gen, "__this"));
+                emit_asm(gen, "    mov [rsp + %d], rax  ; receiver\n", call_slot(&area, 0));
+                call_area_args(gen, &area, 1, super_expr->arguments, super_expr->arg_count,
+                               method ? method->param_ownerships : NULL,
+                               method ? method->param_count : 0, symbols);
+                call_area_load(gen, &area, 1, method ? method->param_types : NULL,
+                               method ? method->param_count : 0);
+                if (method && !method->is_abstract) {
+                    emit_asm(gen, "    call %s_%s\n", owner->name, super_expr->member_name);
                 } else {
-                    emit_asm(gen, "    ; ERROR: No parent class for Super.%s()\n",
+                    fprintf(stderr, "legacy native backend: 'super.%s' has no implementation\n",
                             super_expr->member_name);
+                    gen->error_count++;
                 }
-                
-                emit_asm(gen, "    add rsp, %d\n", stack_size);
-                emit_asm(gen, "    mov %s, rax\n", reg);
+                call_area_end(gen, &area, reg);
             } else {
                 // Super field access: Super.field
                 // Load this pointer, then access field at parent's offset
@@ -1883,15 +1822,7 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
             emit_asm(gen, "    mov %s, %d  ; Object size\n", ABI_I_REGS[0], class_sym->instance_size);
             emit_asm(gen, "    lea %s, [__dtor_%s]  ; Destructor\n", ABI_I_REGS[1], new_expr->class_name);
             {
-                int has_managed = 0;
-                for (int fi = 0; fi < class_sym->field_count; fi++) {
-                    if (class_sym->fields[fi].type == TYPE_CLASS ||
-                        class_sym->fields[fi].type == TYPE_STRING ||
-                        class_sym->fields[fi].type == TYPE_STRBUF) {
-                        has_managed = 1;
-                        break;
-                    }
-                }
+                int has_managed = class_has_managed_field(symbols, class_sym);
                 if (has_managed) {
                     emit_asm(gen, "    lea %s, [__scan_%s]  ; Scanner\n",
                              ABI_I_REGS[2], new_expr->class_name);
@@ -1908,15 +1839,7 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
             emit_asm(gen, "    lea rdx, [__vtable_%s]  ; Load vtable address\n", new_expr->class_name);
             emit_asm(gen, "    mov [rax], rdx  ; Set vtable pointer\n");
             {
-                int has_managed = 0;
-                for (int fi = 0; fi < class_sym->field_count; fi++) {
-                    if (class_sym->fields[fi].type == TYPE_CLASS ||
-                        class_sym->fields[fi].type == TYPE_STRING ||
-                        class_sym->fields[fi].type == TYPE_STRBUF) {
-                        has_managed = 1;
-                        break;
-                    }
-                }
+                int has_managed = class_has_managed_field(symbols, class_sym);
                 if (has_managed) {
                     /* Reuse the prescanned new-this slot. Allocating a new
                      * local here would write past the already-sized frame. */
@@ -1945,39 +1868,14 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
             int new_this_off = alloc_local(gen, new_this_name);
             emit_asm(gen, "    mov [rbp - %d], rax  ; save new object ptr\n", new_this_off);
 
-            // Allocate shadow space + space for stack args (must be 16-byte aligned)
-            int c_reg_limit = ABI_I_REG_COUNT - 1; // 1 for 'this'
-            int c_stack_args = new_expr->arg_count > c_reg_limit ? new_expr->arg_count - c_reg_limit : 0;
-            int c_stack_size = ABI_SHADOW_SPACE + (c_stack_args * 8);
-            if (c_stack_size % 16 != 0) c_stack_size += 8;
-            emit_asm(gen, "    sub rsp, %d  ; Shadow space + stack args\n", c_stack_size);
-
-            // Evaluate and place arguments
-            int c_r_args = new_expr->arg_count < c_reg_limit ? new_expr->arg_count : c_reg_limit;
-            for (int i = 0; i < c_r_args; i++) {
-                generate_asm_expr(gen, new_expr->arguments[i], ABI_I_REGS[i + 1], symbols);
-            }
-            // Handle args on stack
-            for (int i = c_reg_limit; i < new_expr->arg_count; i++) {
-                generate_asm_expr(gen, new_expr->arguments[i], "rax", symbols);
-                emit_asm(gen, "    mov [rsp + %d], rax  ; Arg %d on stack\n",
-                        ABI_SHADOW_SPACE + (i - c_reg_limit) * 8, i);
-            }
-
-            // Object pointer (this) goes in the first argument register
-            emit_asm(gen, "    mov %s, [rbp - %d]  ; Load object pointer (this)\n", ABI_I_REGS[0], new_this_off);
-
-            // Copy float constructor args into XMM registers
-            if (ctor && ctor->param_types) {
-                int cn = ctor->param_count < (ABI_I_REG_COUNT - 1) ? ctor->param_count : (ABI_I_REG_COUNT - 1);
-                for (int ci = 0; ci < cn; ci++) {
-                    DataType pt = ctor->param_types[ci];
-                    if (pt == TYPE_FLOAT || pt == TYPE_F32 || pt == TYPE_F64) {
-                        emit_asm(gen, "    movq xmm%d, %s  ; float ctor arg %d\n",
-                                ci + 1, ABI_I_REGS[ci + 1], ci);
-                    }
-                }
-            }
+            CallArea area = call_area_begin(gen, 1, new_expr->arg_count);
+            call_area_args(gen, &area, 1, new_expr->arguments, new_expr->arg_count,
+                           ctor ? ctor->param_ownerships : NULL,
+                           ctor ? ctor->param_count : 0, symbols);
+            emit_asm(gen, "    mov rax, [rbp - %d]\n", new_this_off);
+            emit_asm(gen, "    mov [rsp + %d], rax  ; receiver\n", call_slot(&area, 0));
+            call_area_load(gen, &area, 1, ctor ? ctor->param_types : NULL,
+                           ctor ? ctor->param_count : 0);
 
             // Call constructor
             if (ctor) {
@@ -1988,12 +1886,8 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                 emit_asm(gen, "    call %s\n", ctor_lbl);
             }
 
-            emit_asm(gen, "    add rsp, %d  ; Clean up stack\n", c_stack_size);
-
-            // Constructor returns object pointer in rax
-            if (strcmp(reg, "rax") != 0) {
-                emit_asm(gen, "    mov %s, rax  ; Move result to target register\n", reg);
-            }
+            emit_asm(gen, "    mov rax, [rsp + %d]\n", call_slot(&area, 0));
+            call_area_end(gen, &area, reg);
             break;
         }
         case EXPR_INDEX: {
@@ -2070,31 +1964,21 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                 emit_asm(gen, "    ; Static method call: %s.%s\n",
                         static_access->class_name, static_access->member_name);
 
-                // Calculate stack space needed
-                int extra_args = (static_access->arg_count > ABI_I_REG_COUNT) ? (static_access->arg_count - ABI_I_REG_COUNT) : 0;
-                int stack_size = ABI_SHADOW_SPACE + (extra_args * 8);
-                if (stack_size % 16 != 0) stack_size += 8;
-
-                emit_stack_adj(gen, "sub", stack_size);
-
-                // Push extra arguments onto stack
-                for (int i = static_access->arg_count - 1; i >= ABI_I_REG_COUNT; i--) {
-                    generate_asm_expr(gen, static_access->arguments[i], "rax", symbols);
-                    int offset = ABI_SHADOW_SPACE + (i - ABI_I_REG_COUNT) * 8;
-                    emit_asm(gen, "    mov [rsp + %d], rax\n", offset);
-                }
-
-                // Load first arguments into registers
-                int n_reg = static_access->arg_count < ABI_I_REG_COUNT ? static_access->arg_count : ABI_I_REG_COUNT;
-                for (int i = 0; i < n_reg; i++) {
-                    generate_asm_expr(gen, static_access->arguments[i], ABI_I_REGS[i], symbols);
-                }
-
+                ClassSymbol* class_sym = lookup_class(symbols, static_access->class_name);
+                ClassSymbol* owner = NULL;
+                MethodSymbol* method = class_sym
+                    ? find_method_owner(class_sym, static_access->member_name, &owner) : NULL;
+                CallArea area = call_area_begin(gen, 0, static_access->arg_count);
+                call_area_args(gen, &area, 0, static_access->arguments, static_access->arg_count,
+                               method ? method->param_ownerships : NULL,
+                               method ? method->param_count : 0, symbols);
+                call_area_load(gen, &area, 0, method ? method->param_types : NULL,
+                               method ? method->param_count : 0);
                 // Call static method with mangled name
                 emit_asm(gen, "    call __static_%s_%s\n",
-                        static_access->class_name, static_access->member_name);
-                emit_stack_adj(gen, "add", stack_size);
-                emit_mov(gen, reg, "rax");
+                        owner ? owner->name : static_access->class_name,
+                        static_access->member_name);
+                call_area_end(gen, &area, reg);
             } else {
                 // Static field access: ClassName.staticField
                 emit_asm(gen, "    ; Static field access: %s.%s\n",
@@ -2123,7 +2007,7 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                     int slot_off;
                     format_closure_slot_name(lambda->closure_id, i + 1, slot_name, sizeof(slot_name));
                     slot_off = find_local(gen, slot_name);
-                    emit_load_var_addr(gen, lambda->captured_vars[i], "rax");
+                    emit_load_var_addr(gen, capture_slot_name(lambda, i), "rax");
                     emit_asm(gen, "    mov [rbp - %d], rax\n", slot_off);
                 }
 
@@ -2192,6 +2076,11 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                 // Generate code for element i -> result in rax
                 generate_asm_expr(gen, array_literal->elements[i], "rax", symbols);
 
+                if (legacy_is_managed(symbols, array_literal->elements[i]->data_type,
+                                      array_literal->elements[i]->class_name) &&
+                    !legacy_expr_is_fresh_arc(array_literal->elements[i]))
+                    emit_legacy_retain_rax(gen);
+
                 // Load data pointer from stack (top of stack)
                 emit_asm(gen, "    mov rbx, [rsp]  ; load data pointer\n");
                 // Store element value
@@ -2224,12 +2113,14 @@ static void generate_asm_declaration(AssemblyGenerator* gen, Stmt* stmt, SymbolT
 
     if (decl->initializer) {
         generate_asm_expr(gen, decl->initializer, "rax", symbols);
-        if (legacy_type_is_managed(decl->type) &&
+        if (legacy_is_managed(symbols, decl->type, decl->class_name) &&
             !legacy_expr_is_fresh_arc(decl->initializer))
             emit_legacy_retain_rax(gen);
+        /* The initializer still sees an outer variable of the same name. */
+        bind_declared(gen, decl->name, stmt);
         emit_store_var(gen, decl->name, "rax");
     } else {
-        int off = find_local(gen, decl->name);
+        int off = bind_declared(gen, decl->name, stmt);
         if (off)
             emit_asm(gen, "    mov qword [rbp - %d], 0\n", off);
         else {
@@ -2240,10 +2131,7 @@ static void generate_asm_declaration(AssemblyGenerator* gen, Stmt* stmt, SymbolT
     }
 
     /* ── ARC: Register the variable for drop tracking if it is reference-counted ── */
-    ClassSymbol* declared_class = decl->class_name
-        ? lookup_class(symbols, decl->class_name) : NULL;
-    if ((decl->type == TYPE_CLASS && !(declared_class && declared_class->is_enum)) ||
-        decl->type == TYPE_STRING || decl->type == TYPE_STRBUF) {
+    if (legacy_is_managed(symbols, decl->type, decl->class_name)) {
         int off = find_local(gen, decl->name);
         drop_planner_register(&gen->drop_ctx, decl->name,
                                off, DROP_ARC, NULL, false);
@@ -2254,6 +2142,9 @@ static bool legacy_expr_is_fresh_arc(Expr* expr) {
     if (!expr) return false;
     if (expr->type == EXPR_NEW) return true;
     if (expr->type == EXPR_CALL) return true;
+    if (expr->type == EXPR_MEMBER_ACCESS) return expr->as.member.is_method_call;
+    if (expr->type == EXPR_STATIC_ACCESS) return expr->as.static_access.is_method_call;
+    if (expr->type == EXPR_SUPER) return expr->as.super_expr.is_method_call;
     if (expr->type == EXPR_LITERAL && expr->as.literal.type == TYPE_STRING) return true;
     if (expr->type == EXPR_BINARY && expr->as.binary.operator == TOKEN_PLUS &&
         expr->data_type == TYPE_STRING) return true;
@@ -2267,29 +2158,37 @@ static bool legacy_type_is_managed(DataType type) {
            type == TYPE_STRBUF;
 }
 
+/* Enum values also have TYPE_CLASS but are plain integers. */
+static bool legacy_is_managed(SymbolTable* symbols, DataType type, const char* class_name) {
+    ClassSymbol* cls;
+    if (type != TYPE_CLASS || !class_name) return legacy_type_is_managed(type);
+    cls = lookup_class(symbols, class_name);
+    return !(cls && cls->is_enum);
+}
+
+/* Calls a one-argument runtime function on `reg` unless it is NULL. Works at
+ * any stack alignment, and keeps rax when `keep_rax` is set. */
+static void emit_runtime_on_ref(AssemblyGenerator* gen, const char* fn, const char* reg,
+                                bool keep_rax) {
+    int label = gen->label_count++;
+    emit_asm(gen, "    test %s, %s\n", reg, reg);
+    emit_asm(gen, "    jz .legacy_ref_skip_%d\n", label);
+    if (keep_rax) emit_asm(gen, "    push rax\n");
+    emit_asm(gen, "    push r12\n    mov r12, rsp\n    and rsp, -16\n");
+    if (ABI_SHADOW_SPACE > 0) emit_asm(gen, "    sub rsp, %d\n", ABI_SHADOW_SPACE);
+    emit_mov(gen, ABI_I_REGS[0], reg);
+    emit_asm(gen, "    call %s\n", fn);
+    emit_asm(gen, "    mov rsp, r12\n    pop r12\n");
+    if (keep_rax) emit_asm(gen, "    pop rax\n");
+    emit_asm(gen, ".legacy_ref_skip_%d:\n", label);
+}
+
 static void emit_legacy_retain_rax(AssemblyGenerator* gen) {
-    int adj = ABI_SHADOW_SPACE > 0 ? ABI_SHADOW_SPACE + 8 : 8;
-    emit_asm(gen, "    push rax\n");
-    emit_asm(gen, "    test rax, rax\n");
-    emit_asm(gen, "    jz .legacy_retain_skip_%d\n", gen->label_count);
-    emit_asm(gen, "    mov %s, rax\n", ABI_I_REGS[0]);
-    emit_asm(gen, "    sub rsp, %d\n", adj);
-    emit_asm(gen, "    call arc_retain\n");
-    emit_asm(gen, "    add rsp, %d\n", adj);
-    emit_asm(gen, ".legacy_retain_skip_%d:\n", gen->label_count);
-    gen->label_count++;
-    emit_asm(gen, "    pop rax\n");
+    emit_runtime_on_ref(gen, "arc_retain", "rax", true);
 }
 
 static void emit_legacy_release_rdi(AssemblyGenerator* gen) {
-    int adj = ABI_SHADOW_SPACE > 0 ? ABI_SHADOW_SPACE : 16;
-    emit_asm(gen, "    test %s, %s\n", ABI_I_REGS[0], ABI_I_REGS[0]);
-    emit_asm(gen, "    jz .legacy_release_skip_%d\n", gen->label_count);
-    emit_asm(gen, "    sub rsp, %d\n", adj);
-    emit_asm(gen, "    call casprix_managed_arc_release\n");
-    emit_asm(gen, "    add rsp, %d\n", adj);
-    emit_asm(gen, ".legacy_release_skip_%d:\n", gen->label_count);
-    gen->label_count++;
+    emit_runtime_on_ref(gen, "casprix_managed_arc_release", ABI_I_REGS[0], false);
 }
 
 static void generate_asm_assignment(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* symbols) {
@@ -2302,7 +2201,7 @@ static void generate_asm_assignment(AssemblyGenerator* gen, Stmt* stmt, SymbolTa
     if (assign->target->type == EXPR_VARIABLE) {
         // Simple variable assignment
         VariableExpr* var = &assign->target->as.variable;
-        if (legacy_type_is_managed(assign->target->data_type)) {
+        if (legacy_is_managed(symbols, assign->target->data_type, assign->target->class_name)) {
             if (!legacy_expr_is_fresh_arc(assign->value))
                 emit_legacy_retain_rax(gen);
             emit_asm(gen, "    push rax\n");
@@ -2314,6 +2213,11 @@ static void generate_asm_assignment(AssemblyGenerator* gen, Stmt* stmt, SymbolTa
     } else if (assign->target->type == EXPR_MEMBER_ACCESS) {
         // Member access assignment: obj.field = value
         MemberAccessExpr* member = &assign->target->as.member;
+
+        /* Own the value before evaluating the object, which may release it. */
+        if (legacy_is_managed(symbols, assign->target->data_type, assign->target->class_name) &&
+            !legacy_expr_is_fresh_arc(assign->value))
+            emit_legacy_retain_rax(gen);
 
         // Save the value we're assigning (in rax) to a temporary location
         emit_asm(gen, "    push rax  ; Save value to assign\n");
@@ -2335,9 +2239,7 @@ static void generate_asm_assignment(AssemblyGenerator* gen, Stmt* stmt, SymbolTa
         if (class_sym) {
             FieldSymbol* field = find_field(class_sym, member->member_name);
             if (field) {
-                if (legacy_type_is_managed(field->type)) {
-                    if (!legacy_expr_is_fresh_arc(assign->value))
-                        emit_legacy_retain_rax(gen);
+                if (legacy_is_managed(symbols, field->type, field->class_name)) {
                     emit_asm(gen, "    mov r10, [rbx + %d]  ; Previous managed field\n",
                              field->offset);
                     emit_asm(gen, "    mov [rbx + %d], rax  ; Assign to field %s\n",
@@ -2362,6 +2264,12 @@ static void generate_asm_assignment(AssemblyGenerator* gen, Stmt* stmt, SymbolTa
             reject_static_array(gen);
             return;
         }
+
+        /* Elements are strong references. The replaced one is not released:
+         * the backend does not track array contents (they leak, never dangle). */
+        if (legacy_is_managed(symbols, assign->target->data_type, assign->target->class_name) &&
+            !legacy_expr_is_fresh_arc(assign->value))
+            emit_legacy_retain_rax(gen);
 
         // Save the value to assign
         emit_asm(gen, "    push rax  ; Save value to assign\n");
@@ -2410,6 +2318,7 @@ static void generate_asm_print(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* 
     generate_asm_expr(gen, print->expression, "rax", symbols);
     
     switch (type) {
+        case TYPE_CLASS: /* an enum value; semantic analysis rejects objects */
         case TYPE_I8:
         case TYPE_I16:
         case TYPE_I32:
@@ -2517,6 +2426,8 @@ static void generate_asm_while(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* 
         strcpy(gen->loop_start_labels[gen->loop_depth], loop_label);
         strcpy(gen->loop_end_labels[gen->loop_depth], end_label);
     }
+    if (gen->loop_depth < 32)
+        gen->loop_drop_scope[gen->loop_depth] = gen->drop_ctx.current_scope + 1;
     gen->loop_depth++;
     
     emit_asm(gen, "%s:\n", loop_label);
@@ -2540,7 +2451,11 @@ static void generate_asm_for(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* sy
     
     // Initialization
     generate_asm_expr(gen, for_stmt->initializer, "rax", symbols);
-    emit_store_var(gen, for_stmt->variable, "rax");
+    int bindings = gen->bind_sequence;
+    if (for_stmt->variable) {
+        bind_declared(gen, for_stmt->variable, stmt);
+        emit_store_var(gen, for_stmt->variable, "rax");
+    }
     
     char loop_label[32], end_label[32], continue_label[32];
     snprintf(loop_label, sizeof(loop_label), "L%d", gen->label_count++);
@@ -2552,6 +2467,8 @@ static void generate_asm_for(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* sy
         strcpy(gen->loop_start_labels[gen->loop_depth], continue_label);
         strcpy(gen->loop_end_labels[gen->loop_depth], end_label);
     }
+    if (gen->loop_depth < 32)
+        gen->loop_drop_scope[gen->loop_depth] = gen->drop_ctx.current_scope + 1;
     gen->loop_depth++;
     
     emit_asm(gen, "%s:\n", loop_label);
@@ -2578,6 +2495,7 @@ static void generate_asm_for(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* sy
         emit_scope_drops(gen, drops, drop_count);
     }
     drop_planner_exit_scope(&gen->drop_ctx);
+    unbind_since(gen, bindings);
 }
 
 static void generate_asm_function(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* symbols) {
@@ -2651,7 +2569,6 @@ static void generate_asm_function(AssemblyGenerator* gen, Stmt* stmt, SymbolTabl
         emit_asm(gen, "    mov rax, 0\n");
     }
 
-    emit_stack_adj(gen, "add", 0); // Placeholder cleanup if needed
     emit_asm(gen, "    leave\n");
     emit_asm(gen, "    ret\n");
 }
@@ -2661,15 +2578,18 @@ static void generate_asm_return(AssemblyGenerator* gen, Stmt* stmt, SymbolTable*
 
     if (ret->value) {
         generate_asm_expr(gen, ret->value, "rax", symbols);
-        /* Returning a managed local transfers ownership to the caller.
-         * Mark it moved so scope drops do not release the returned object. */
-        if (ret->value->type == EXPR_VARIABLE &&
-            legacy_type_is_managed(ret->value->data_type)) {
-            const char* name = ret->value->as.variable.name;
-            int off = find_local(gen, name);
-            drop_planner_mark_moved(&gen->drop_ctx, name);
-            if (off)
+        /* The caller receives one strong reference. An owned local hands over
+         * its own and is cleared, so the scope drop below skips it; anything
+         * else still belongs to its owner and is retained. */
+        if (legacy_is_managed(symbols, ret->value->data_type, ret->value->class_name) &&
+            !legacy_expr_is_fresh_arc(ret->value)) {
+            const char* name = ret->value->type == EXPR_VARIABLE
+                ? ret->value->as.variable.name : NULL;
+            int off = name ? find_local(gen, name) : 0;
+            if (off && drop_planner_owns_slot(&gen->drop_ctx, off))
                 emit_asm(gen, "    mov qword [rbp - %d], 0  ; return: transfer ownership\n", off);
+            else
+                emit_legacy_retain_rax(gen);
         }
         /* Save return value while we emit drops */
         emit_asm(gen, "    push rax  ; save return value across drops\n");
@@ -2690,6 +2610,23 @@ static void generate_asm_return(AssemblyGenerator* gen, Stmt* stmt, SymbolTable*
     }
     emit_asm(gen, "    leave\n");
     emit_asm(gen, "    ret\n");
+}
+
+/* The managed instance fields of a class, inherited ones first. Returns the
+ * count; `out` may be NULL. */
+static int class_managed_fields(SymbolTable* symbols, ClassSymbol* cls, FieldSymbol** out) {
+    int n = cls->parent ? class_managed_fields(symbols, cls->parent, out) : 0;
+    for (int i = 0; i < cls->field_count; i++) {
+        FieldSymbol* f = &cls->fields[i];
+        if (f->is_static || !legacy_is_managed(symbols, f->type, f->class_name)) continue;
+        if (out) out[n] = f;
+        n++;
+    }
+    return n;
+}
+
+static bool class_has_managed_field(SymbolTable* symbols, ClassSymbol* cls) {
+    return class_managed_fields(symbols, cls, NULL) > 0;
 }
 
 static void generate_asm_class(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* symbols) {
@@ -2841,16 +2778,18 @@ static void generate_asm_class(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* 
     emit_asm(gen, "    push rbp\n");
     emit_asm(gen, "    mov rbp, rsp\n");
     emit_asm(gen, "    ; rcx = pointer to object user data\n");
-    // Release any CLASS-typed fields (they hold ARC references)
-    for (int i = 0; i < class_sym->field_count; i++) {
-        if (class_sym->fields[i].type == TYPE_CLASS ||
-            class_sym->fields[i].type == TYPE_STRING ||
-            class_sym->fields[i].type == TYPE_STRBUF) {
+    // Release every managed field, inherited ones included
+    int managed_count = class_managed_fields(symbols, class_sym, NULL);
+    FieldSymbol** managed = managed_count > 0
+        ? malloc(sizeof(FieldSymbol*) * (size_t)managed_count) : NULL;
+    if (managed) class_managed_fields(symbols, class_sym, managed);
+    for (int i = 0; i < managed_count; i++) {
+        {
             emit_asm(gen, "    ; Release field '%s' at offset %d\n",
-                    class_sym->fields[i].name, class_sym->fields[i].offset);
+                    managed[i]->name, managed[i]->offset);
             emit_asm(gen, "    push %s  ; Save object ptr\n", ABI_I_REGS[0]);
             emit_asm(gen, "    mov %s, [%s + %d]  ; Load field ref\n",
-                    ABI_I_REGS[0], ABI_I_REGS[0], class_sym->fields[i].offset);
+                    ABI_I_REGS[0], ABI_I_REGS[0], managed[i]->offset);
             emit_asm(gen, "    test %s, %s  ; Check for NULL\n", ABI_I_REGS[0], ABI_I_REGS[0]);
             emit_asm(gen, "    jz .dtor_%s_skip_%d\n", class_stmt->name, i);
             int dtor_stack_adj = ABI_SHADOW_SPACE > 0 ? ABI_SHADOW_SPACE : 16;
@@ -2870,13 +2809,11 @@ static void generate_asm_class(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* 
     emit_asm(gen, "    mov rbp, rsp\n");
     emit_asm(gen, "    push %s\n", ABI_I_REGS[0]);
     emit_asm(gen, "    push %s\n", ABI_I_REGS[1]);
-    for (int i = 0; i < class_sym->field_count; i++) {
-        if (class_sym->fields[i].type == TYPE_CLASS ||
-            class_sym->fields[i].type == TYPE_STRING ||
-            class_sym->fields[i].type == TYPE_STRBUF) {
+    for (int i = 0; i < managed_count; i++) {
+        {
             emit_asm(gen, "    mov %s, [rbp - 8]\n", ABI_I_REGS[0]);
             emit_asm(gen, "    mov %s, [%s + %d]\n", ABI_I_REGS[0], ABI_I_REGS[0],
-                     class_sym->fields[i].offset);
+                     managed[i]->offset);
             emit_asm(gen, "    test %s, %s\n", ABI_I_REGS[0], ABI_I_REGS[0]);
             emit_asm(gen, "    jz .scan_%s_skip_%d\n", class_stmt->name, i);
             emit_asm(gen, "    mov r10, [rbp - 16]\n");
@@ -2897,14 +2834,12 @@ static void generate_asm_class(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* 
     emit_asm(gen, "    mov rbp, rsp\n");
     emit_asm(gen, "    push %s\n", ABI_I_REGS[0]);
     emit_asm(gen, "    push %s\n", ABI_I_REGS[1]);
-    for (int i = 0; i < class_sym->field_count; i++) {
-        if (class_sym->fields[i].type == TYPE_CLASS ||
-            class_sym->fields[i].type == TYPE_STRING ||
-            class_sym->fields[i].type == TYPE_STRBUF) {
+    for (int i = 0; i < managed_count; i++) {
+        {
             emit_asm(gen, "    mov r11, [rbp - 8]\n");
             emit_asm(gen, "    mov %s, [r11 + %d]\n", ABI_I_REGS[0],
-                     class_sym->fields[i].offset);
-            emit_asm(gen, "    mov qword [r11 + %d], 0\n", class_sym->fields[i].offset);
+                     managed[i]->offset);
+            emit_asm(gen, "    mov qword [r11 + %d], 0\n", managed[i]->offset);
             emit_asm(gen, "    test %s, %s\n", ABI_I_REGS[0], ABI_I_REGS[0]);
             emit_asm(gen, "    jz .clear_%s_skip_%d\n", class_stmt->name, i);
             emit_asm(gen, "    mov %s, [rbp - 16]\n", ABI_I_REGS[1]);
@@ -2919,6 +2854,7 @@ static void generate_asm_class(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* 
     emit_asm(gen, "    pop rbp\n");
     emit_asm(gen, "    ret\n");
 
+    free(managed);
     // Restore previous class context
     gen->current_class = prev_class;
 }
@@ -2932,7 +2868,7 @@ static void emit_lambda_function(AssemblyGenerator* gen, LambdaExpr* lambda, Sym
 
     for (int j = 0; j < lambda->capture_count; j++) {
         if (lambda->captured_vars && lambda->captured_vars[j]) {
-            alloc_local(gen, lambda->captured_vars[j]);
+            alloc_local(gen, capture_slot_name(lambda, j));
         }
     }
     for (int j = 0; j < lambda->param_count; j++) {
@@ -2957,7 +2893,7 @@ static void emit_lambda_function(AssemblyGenerator* gen, LambdaExpr* lambda, Sym
             DataType pt = lambda_call_arg_type(lambda, j);
             int off;
             if (j < lambda->capture_count) {
-                param_name = lambda->captured_vars[j];
+                param_name = capture_slot_name(lambda, j);
             } else {
                 param_name = lambda->parameters[j - lambda->capture_count].name;
             }
@@ -2985,7 +2921,7 @@ static void emit_lambda_function(AssemblyGenerator* gen, LambdaExpr* lambda, Sym
     for (int j = ABI_I_REG_COUNT; j < lambda->capture_count + lambda->param_count; j++) {
         int stack_offset = 16 + ABI_SHADOW_SPACE + (j - ABI_I_REG_COUNT) * 8;
         const char* param_name = (j < lambda->capture_count)
-            ? lambda->captured_vars[j]
+            ? capture_slot_name(lambda, j)
             : lambda->parameters[j - lambda->capture_count].name;
         int off = find_local(gen, param_name);
         emit_asm(gen, "    mov rax, [rbp + %d]\n", stack_offset);
@@ -3003,6 +2939,10 @@ static void emit_lambda_function(AssemblyGenerator* gen, LambdaExpr* lambda, Sym
 
     if (lambda->is_expression && lambda->expr_body) {
         generate_asm_expr(gen, lambda->expr_body, "rax", symbols);
+        if (legacy_is_managed(symbols, lambda->expr_body->data_type,
+                              lambda->expr_body->class_name) &&
+            !legacy_expr_is_fresh_arc(lambda->expr_body))
+            emit_legacy_retain_rax(gen);
     } else if (lambda->block_body) {
         generate_asm_stmt(gen, lambda->block_body, symbols);
         emit_asm(gen, "    mov rax, 0\n");
@@ -3115,11 +3055,15 @@ static void emit_lambda_functions_from_stmt(AssemblyGenerator* gen, Stmt* stmt, 
         case STMT_FUNCTION:
             emit_lambda_functions_from_stmt(gen, stmt->as.function.body, symbols);
             break;
-        case STMT_CLASS:
+        case STMT_CLASS: {
+            ClassSymbol* outer = gen->current_class;
+            gen->current_class = lookup_class(symbols, stmt->as.class_stmt.name);
             for (int i = 0; i < stmt->as.class_stmt.method_count; i++) {
                 emit_lambda_functions_from_stmt(gen, stmt->as.class_stmt.methods[i].body, symbols);
             }
+            gen->current_class = outer;
             break;
+        }
         case STMT_TRY:
             emit_lambda_functions_from_stmt(gen, stmt->as.try_stmt.try_body, symbols);
             for (int i = 0; i < stmt->as.try_stmt.catch_count; i++) {
@@ -3140,6 +3084,7 @@ static void emit_lambda_functions_from_stmt(AssemblyGenerator* gen, Stmt* stmt, 
 
 static void generate_asm_block(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* symbols) {
     BlockStmt* block = &stmt->as.block;
+    int bindings = gen->bind_sequence;
     drop_planner_enter_scope(&gen->drop_ctx);
     
     for (int i = 0; i < block->stmt_count; i++) {
@@ -3151,6 +3096,7 @@ static void generate_asm_block(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* 
     emit_scope_drops(gen, drops, drop_count);
     
     drop_planner_exit_scope(&gen->drop_ctx);
+    unbind_since(gen, bindings);
 }
 
 static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* symbols) {
@@ -3185,17 +3131,28 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
             generate_asm_block(gen, stmt, symbols);
             break;
         case STMT_EXPR:
-            generate_asm_expr(gen, stmt->as.expr_stmt.expression, "rax", symbols);
+        {
+            Expr* value = stmt->as.expr_stmt.expression;
+            generate_asm_expr(gen, value, "rax", symbols);
+            /* Nobody else will release a discarded call result. */
+            if (value && legacy_expr_is_fresh_arc(value) &&
+                legacy_is_managed(symbols, value->data_type, value->class_name)) {
+                emit_asm(gen, "    mov %s, rax\n", ABI_I_REGS[0]);
+                emit_legacy_release_rdi(gen);
+            }
             break;
+        }
         case STMT_INCLUDE:
             // Include statements are processed during module resolution
             break;
         case STMT_BREAK:
-            /* ── ARC: flush current scope's drops before jumping out ── */
+            /* ── ARC: flush every scope of the loop body, not only the innermost ── */
             {
                 int drop_count = 0;
-                const DropEntry* drops = drop_planner_get_scope_drops(
-                    &gen->drop_ctx, &drop_count);
+                const DropEntry* drops = drop_planner_get_drops_to_scope(
+                    &gen->drop_ctx,
+                    gen->loop_depth > 0 ? gen->loop_drop_scope[gen->loop_depth - 1] : 0,
+                    &drop_count);
                 emit_scope_drops(gen, drops, drop_count);
             }
             if (gen->loop_depth > 0) {
@@ -3205,11 +3162,13 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
             }
             break;
         case STMT_CONTINUE:
-            /* ── ARC: flush current scope's drops before continuing ── */
+            /* ── ARC: flush every scope of the loop body, not only the innermost ── */
             {
                 int drop_count = 0;
-                const DropEntry* drops = drop_planner_get_scope_drops(
-                    &gen->drop_ctx, &drop_count);
+                const DropEntry* drops = drop_planner_get_drops_to_scope(
+                    &gen->drop_ctx,
+                    gen->loop_depth > 0 ? gen->loop_drop_scope[gen->loop_depth - 1] : 0,
+                    &drop_count);
                 emit_scope_drops(gen, drops, drop_count);
             }
             if (gen->loop_depth > 0) {
@@ -3248,19 +3207,23 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
 
                 char end_name[64];
                 snprintf(end_name, sizeof(end_name), "__cpx_range_end_%p", (void*)stmt);
-                int var_off = alloc_local(gen, fi->var_name);
+                int bindings = gen->bind_sequence;
+                int var_off = alloc_slot(gen, fi->var_name, stmt);
                 int end_off = alloc_local(gen, end_name);
 
                 generate_asm_expr(gen, range->left, "rax", symbols);
                 emit_asm(gen, "    mov [rbp - %d], rax  ; range start\n", var_off);
                 generate_asm_expr(gen, range->right, "rax", symbols);
                 emit_asm(gen, "    mov [rbp - %d], rax  ; range end\n", end_off);
+                bind_declared(gen, fi->var_name, stmt);
 
                 if (gen->loop_depth < 32) {
                     snprintf(gen->loop_start_labels[gen->loop_depth], 32, "%s", continue_lbl);
                     snprintf(gen->loop_end_labels[gen->loop_depth], 32, "%s", end_lbl);
                 }
-                gen->loop_depth++;
+                if (gen->loop_depth < 32)
+        gen->loop_drop_scope[gen->loop_depth] = gen->drop_ctx.current_scope + 1;
+    gen->loop_depth++;
 
                 emit_asm(gen, "%s:\n", cond_lbl);
                 emit_asm(gen, "    mov rax, [rbp - %d]\n", var_off);
@@ -3274,6 +3237,7 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
                 emit_asm(gen, "    jmp %s\n", cond_lbl);
                 emit_asm(gen, "%s:\n", end_lbl);
                 gen->loop_depth--;
+                unbind_since(gen, bindings);
                 break;
             }
 
@@ -3304,7 +3268,8 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
             int fi_iter_off = alloc_local(gen, iter_name);
             int fi_len_off  = alloc_local(gen, len_name);
             int idx_off     = alloc_local(gen, idx_name);
-            int var_off     = alloc_local(gen, fi->var_name);
+            int var_off     = alloc_slot(gen, fi->var_name, stmt);
+            int bindings    = gen->bind_sequence;
 
             emit_asm(gen, "    ; for-in loop over '%s'\n", fi->var_name);
             generate_asm_expr(gen, fi->iterable, "rax", symbols);
@@ -3318,7 +3283,9 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
                 snprintf(gen->loop_start_labels[gen->loop_depth], 32, "%s", continue_lbl);
                 snprintf(gen->loop_end_labels[gen->loop_depth], 32, "%s", end_lbl);
             }
-            gen->loop_depth++;
+            if (gen->loop_depth < 32)
+        gen->loop_drop_scope[gen->loop_depth] = gen->drop_ctx.current_scope + 1;
+    gen->loop_depth++;
 
             emit_asm(gen, "%s:\n", loop_lbl);
             emit_asm(gen, "    mov rax, [rbp - %d]  ; load idx\n", idx_off);
@@ -3329,6 +3296,7 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
             emit_asm(gen, "    mov rbx, [rcx + 8]   ; load data pointer\n");
             emit_asm(gen, "    mov rcx, [rbx + rax*8]  ; load element\n");
             emit_asm(gen, "    mov [rbp - %d], rcx  ; store into loop var\n", var_off);
+            bind_declared(gen, fi->var_name, stmt);
 
             generate_asm_stmt(gen, fi->body, symbols);
 
@@ -3337,6 +3305,7 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
             emit_asm(gen, "    jmp %s\n", loop_lbl);
             emit_asm(gen, "%s:\n", end_lbl);
             gen->loop_depth--;
+            unbind_since(gen, bindings);
             break;
         }
 
@@ -3471,12 +3440,14 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
             emit_asm(gen, "    mov rax, [rel cpx_current_exception]\n");
             for (int ci = 0; ci < tr->catch_count; ci++) {
                 CatchClause* clause = &tr->catches[ci];
+                int bindings = gen->bind_sequence;
                 if (clause->exception_var) {
-                    int evar_off = alloc_local(gen, clause->exception_var);
+                    int evar_off = bind_declared(gen, clause->exception_var, clause);
                     emit_asm(gen, "    mov [rbp - %d], rax  ; bind '%s'\n",
                              evar_off, clause->exception_var);
                 }
                 generate_asm_stmt(gen, clause->body, symbols);
+                unbind_since(gen, bindings);
             }
 
             /* Finally block */
@@ -3520,7 +3491,8 @@ void generate_assembly(AssemblyGenerator* gen, Stmt** statements, int count, Sym
     // First pass: collect all string literals and variables
     for (int i = 0; i < count; i++) {
         collect_strings_from_stmt(gen, statements[i]);
-        collect_variables_from_stmt(statements[i]);
+        if (is_module_variable(statements[i]))
+            add_variable_name(statements[i]->as.declaration.name);
     }
     
     // Assembly header
@@ -3579,8 +3551,8 @@ void generate_assembly(AssemblyGenerator* gen, Stmt** statements, int count, Sym
     emit_asm(gen, "    fmt_uint db \"%%llu\", 10, 0\n");
     emit_asm(gen, "    fmt_float db \"%%.6f\", 10, 0\n");
     emit_asm(gen, "    fmt_str db \"%%s\", 10, 0\n");
-    emit_asm(gen, "    fmt_true db \"True\", 10, 0\n");
-    emit_asm(gen, "    fmt_false db \"False\", 10, 0\n");
+    emit_asm(gen, "    fmt_true db \"true\", 10, 0\n");
+    emit_asm(gen, "    fmt_false db \"false\", 10, 0\n");
     emit_asm(gen, "    __casprix_err_divzero db \"Casprix arithmetic failure: division by zero\", 0\n");
     emit_asm(gen, "    __casprix_err_modzero db \"Casprix arithmetic failure: remainder by zero\", 0\n");
     emit_asm(gen, "    __casprix_err_divoverflow db \"Casprix arithmetic failure: signed division overflow\", 0\n");
@@ -3592,13 +3564,7 @@ void generate_assembly(AssemblyGenerator* gen, Stmt** statements, int count, Sym
     }
     emit_asm(gen, "\n");
 
-    /* VTable data for classes.
-     * Rules:
-     *  1. Abstract methods have no label — skip them (leave slot as NULL for safety).
-     *  2. For a method that this class does NOT define (inherited), walk up the
-     *     parent chain in the symbol table to find the ancestor that owns the
-     *     concrete body and emit that class's label.
-     */
+    /* One vtable per class, indexed by MethodSymbol.vtable_index. */
     for (int i = 0; i < count; i++) {
         if (statements[i]->type == STMT_CLASS) {
             ClassStmt* class_stmt = &statements[i]->as.class_stmt;
@@ -3608,59 +3574,15 @@ void generate_assembly(AssemblyGenerator* gen, Stmt** statements, int count, Sym
             emit_asm(gen, "; VTable for %s\n", class_stmt->name);
             emit_asm(gen, "__vtable_%s:\n", class_stmt->name);
 
-            /* Emit one entry per virtual method in the class's method table */
-            int virtual_count = 0;
-            for (int j = 0; j < class_sym->method_count; j++) {
-                MethodSymbol* method = &class_sym->methods[j];
-                if (method->vtable_index < 0 || method->is_static || method->is_constructor) {
-                    continue;
-                }
-
-                /* Skip if this method is abstract — there is no code label */
-                if (method->is_abstract) {
-                    emit_asm(gen, "    dq 0  ; abstract %s::%s — no implementation\n",
-                             class_stmt->name, method->name);
-                    virtual_count++;
-                    continue;
-                }
-
-                /* Find which class in the hierarchy actually owns a concrete body.
-                 * Walk up the parent chain: if class_sym itself declares this method
-                 * in the AST body list, use class_stmt->name; otherwise check parents. */
-                bool found_in_self = false;
-                for (int k = 0; k < class_stmt->method_count; k++) {
-                    if (strcmp(class_stmt->methods[k].name, method->name) == 0 &&
-                        !class_stmt->methods[k].is_abstract) {
-                        found_in_self = true;
-                        break;
-                    }
-                }
-
-                if (found_in_self) {
-                    /* Overridden (or originally defined) in this class */
-                    emit_asm(gen, "    dq %s_%s  ; vtable[%d]\n",
-                             class_stmt->name, method->name, method->vtable_index);
-                } else {
-                    /* Inherited — find the nearest ancestor that has a concrete body */
-                    const char* owner_name = NULL;
-                    ClassSymbol* ancestor = class_sym->parent;
-                    while (ancestor) {
-                        MethodSymbol* am = find_method(ancestor, method->name);
-                        if (am && !am->is_abstract) {
-                            owner_name = ancestor->name;
-                            break;
-                        }
-                        ancestor = ancestor->parent;
-                    }
-                    if (owner_name) {
-                        emit_asm(gen, "    dq %s_%s  ; vtable[%d] inherited from %s\n",
-                                 owner_name, method->name, method->vtable_index, owner_name);
-                    } else {
-                        emit_asm(gen, "    dq 0  ; vtable[%d] %s — no concrete impl found\n",
-                                 method->vtable_index, method->name);
-                    }
-                }
-                virtual_count++;
+            /* Slot i holds the most derived implementation of method i. */
+            int virtual_count = class_vtable_size(class_sym);
+            for (int slot = 0; slot < virtual_count; slot++) {
+                ClassSymbol* owner = NULL;
+                MethodSymbol* method = class_vtable_method(class_sym, slot, &owner);
+                if (method && !method->is_abstract)
+                    emit_asm(gen, "    dq %s_%s  ; vtable[%d]\n", owner->name, method->name, slot);
+                else
+                    emit_asm(gen, "    dq 0  ; vtable[%d] abstract\n", slot);
             }
             /* Placeholder if no virtual methods */
             if (virtual_count == 0) {
@@ -3739,7 +3661,10 @@ void generate_assembly(AssemblyGenerator* gen, Stmt** statements, int count, Sym
         if (statements[i]->type != STMT_FUNCTION &&
             statements[i]->type != STMT_CLASS &&
             statements[i]->type != STMT_IMPL) {
-            prescan_locals(gen, statements[i]);
+            if (is_module_variable(statements[i]))
+                prescan_expr_locals(gen, statements[i]->as.declaration.initializer);
+            else
+                prescan_locals(gen, statements[i]);
         }
     }
     emit_prologue_stack(gen);
@@ -3779,6 +3704,15 @@ void generate_assembly(AssemblyGenerator* gen, Stmt** statements, int count, Sym
         emit_asm(gen, "    add rsp, %d\n", main_stack_adj);
     } else {
         emit_asm(gen, "    mov rax, 0\n");
+    }
+
+    /* Module variables are released once, in reverse order, after main. */
+    {
+        int drop_count = 0;
+        const DropEntry* drops = drop_planner_get_scope_drops(&gen->drop_ctx, &drop_count);
+        emit_asm(gen, "    push rax  ; save exit status across drops\n");
+        emit_scope_drops(gen, drops, drop_count);
+        emit_asm(gen, "    pop rax\n");
     }
 
     // Return the user's main result when one exists.

@@ -41,6 +41,7 @@ static bool value_used_in_inst(MirInst* inst, MirValueId val) {
             return inst->as.mem.ptr == val;
         case MIR_STORE:
             return inst->as.mem.ptr == val || inst->as.mem.value == val;
+        case MIR_METHOD_ADDR:
         case MIR_GET_FIELD_PTR:
         case MIR_GET_ELEM_PTR:
             return inst->as.gep.base == val || inst->as.gep.index == val;
@@ -57,12 +58,6 @@ static bool value_used_in_inst(MirInst* inst, MirValueId val) {
             if (inst->as.call.callee == val) return true;
             for (int i = 0; i < inst->as.call.n_args; i++)
                 if (inst->as.call.args[i] == val) return true;
-            return false;
-
-        case MIR_CALL_VIRTUAL:
-            if (inst->as.vcall.self_obj == val) return true;
-            for (int i = 0; i < inst->as.vcall.n_args; i++)
-                if (inst->as.vcall.args[i] == val) return true;
             return false;
 
         case MIR_PHI:
@@ -400,13 +395,7 @@ static bool is_promotable(MirFunction* func, MirInst* alloca_inst,
                 if (inst->as.call.callee == ptr) return false;
                 break;
 
-            case MIR_CALL_VIRTUAL:
-                for (int a = 0; a < inst->as.vcall.n_args; a++) {
-                    if (inst->as.vcall.args[a] == ptr) return false;
-                }
-                if (inst->as.vcall.self_obj == ptr) return false;
-                break;
-
+            case MIR_METHOD_ADDR:
             case MIR_GET_FIELD_PTR:
             case MIR_GET_ELEM_PTR:
                 if (inst->as.gep.base == ptr) return false;  /* address arithmetic */
@@ -729,14 +718,6 @@ static void rename_block(MirFunction* func,
                                         ri->as.call.args[ca] = replacement;
                                 }
                                 break;
-                            case MIR_CALL_VIRTUAL:
-                                if (ri->as.vcall.self_obj == load_result)
-                                    ri->as.vcall.self_obj = replacement;
-                                for (int ca = 0; ca < ri->as.vcall.n_args; ca++) {
-                                    if (ri->as.vcall.args[ca] == load_result)
-                                        ri->as.vcall.args[ca] = replacement;
-                                }
-                                break;
                             case MIR_COPY: case MIR_MOVE:
                             case MIR_BORROW: case MIR_BORROW_MUT:
                                 if (ri->as.transfer.source == load_result)
@@ -773,6 +754,7 @@ static void rename_block(MirFunction* func,
                                 if (ri->as.field_op.insert_val == load_result)
                                     ri->as.field_op.insert_val = replacement;
                                 break;
+                            case MIR_METHOD_ADDR:
                             case MIR_GET_FIELD_PTR:
                             case MIR_GET_ELEM_PTR:
                                 if (ri->as.gep.base == load_result)

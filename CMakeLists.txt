@@ -187,6 +187,16 @@ set(FRONTEND_SOURCES
 
 set(SEMA_SOURCES
     src/compiler/sema/semantic.c
+    src/compiler/sema/sema_classes.c
+    src/compiler/sema/sema_calls.c
+    src/compiler/sema/sema_decls.c
+    src/compiler/sema/sema_exprs.c
+    src/compiler/sema/sema_flow.c
+    src/compiler/sema/sema_lambda.c
+    src/compiler/sema/sema_members.c
+    src/compiler/sema/sema_stmts.c
+    src/compiler/sema/sema_types.c
+    src/compiler/sema/sema_closures.c
     src/compiler/sema/sema_strbuf.c
     src/compiler/sema/symtable.c
     src/compiler/sema/ownership_check.c
@@ -364,7 +374,7 @@ endif()
 # ============================================================================
 
 if(BUILD_RUNTIME)
-    set(RUNTIME_SOURCES runtime/runtime.c ${SUPPORT_SOURCES})
+    set(RUNTIME_SOURCES runtime/runtime.c runtime/print.c ${SUPPORT_SOURCES})
 
     # CVM interpreter + JIT bridge (register-based MIR VM)
     foreach(_f cvm_engine jit_bridge)
@@ -569,6 +579,9 @@ if(BUILD_RUNTIME)
         runtime/memory/native_string.c
         runtime/memory/native_strbuf.c
         runtime/memory/native_array.c
+        runtime/print.c
+        runtime/io/direct_io.c
+        runtime/io/fast_format.c
         runtime/object.c
         src/support/arena.c
         runtime/stdlib/string_ops.c

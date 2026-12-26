@@ -980,7 +980,8 @@ static Expr* lambda_expression(Parser* parser) {
         expr->as.lambda.block_body = block_statement(parser);
     } else {
         error_at_current(parser, "Expected '=>' or '->' after lambda parameters");
-        return NULL;
+        free_expr(expr);
+        return error_expression(line, col);
     }
 
     return expr;
@@ -1099,6 +1100,7 @@ static Expr* primary(Parser* parser) {
         expr->class_name = NULL;
         expr->type_info = NULL;
         
+        expr->as.super_expr.owner_class = NULL;
         // Copy member name
         expr->as.super_expr.member_name = ALLOCATE(char, member.length + 1);
         memcpy(expr->as.super_expr.member_name, member.start, member.length);
@@ -1831,6 +1833,7 @@ static Stmt* for_statement(Parser* parser) {
         stmt->column = col;
         stmt->as.for_in_stmt.var_name  = var_name;
         stmt->as.for_in_stmt.var_type  = TYPE_ERROR; // inferred by semantic
+        stmt->as.for_in_stmt.var_class_name = NULL;
         stmt->as.for_in_stmt.iterable  = iterable;
         stmt->as.for_in_stmt.body      = body;
         return stmt;
@@ -1953,6 +1956,10 @@ static Stmt* match_statement(Parser* parser) {
         }
 
         match(parser, TOKEN_COMMA);  // optional trailing comma
+
+        if (parser->panic_mode) {
+            synchronize_block(parser);
+        }
     }
 
     consume(parser, TOKEN_RBRACE, "Expected '}' after match arms");
@@ -2020,9 +2027,50 @@ static Stmt* try_statement(Parser* parser) {
     return stmt;
 }
 
-static Stmt* expression_statement(Parser* parser) {
-    Expr* expr = expression(parser);
+/* True if evaluating the expression twice differs from evaluating it once. */
+static bool evaluation_has_effects(const Expr* expr) {
+    if (!expr) return false;
+    switch (expr->type) {
+        case EXPR_LITERAL:
+        case EXPR_VARIABLE:
+        case EXPR_THIS:
+            return false;
+        case EXPR_UNARY:
+            return evaluation_has_effects(expr->as.unary.operand);
+        case EXPR_BINARY:
+            return evaluation_has_effects(expr->as.binary.left) ||
+                   evaluation_has_effects(expr->as.binary.right);
+        case EXPR_INDEX:
+            return evaluation_has_effects(expr->as.index.array) ||
+                   evaluation_has_effects(expr->as.index.index);
+        case EXPR_MEMBER_ACCESS:
+            return expr->as.member.is_method_call ||
+                   evaluation_has_effects(expr->as.member.object);
+        case EXPR_STATIC_ACCESS:
+            return expr->as.static_access.is_method_call;
+        case EXPR_SUPER:
+            return expr->as.super_expr.is_method_call;
+        default:
+            return true;
+    }
+}
 
+/* Move `*part` into a new temporary if it has effects, and refer to the
+ * temporary instead. Returns the declaration, or NULL. */
+static Stmt* evaluate_once(Expr** part, int index, int line, int col) {
+    char name[64];
+    Stmt* decl;
+    if (!*part || !evaluation_has_effects(*part)) return NULL;
+    snprintf(name, sizeof(name), "__cpx_once_%d_%d_%d", line, col, index);
+    decl = create_declaration_stmt(strdup(name), TYPE_ERROR, *part, line, col);
+    decl->as.declaration.is_mutable = true;
+    *part = create_variable_expr(strdup(name), line, col);
+    return decl;
+}
+
+/* The rest of a statement that starts with `expr`: an assignment, a compound
+ * assignment, or nothing. */
+static Stmt* finish_expression_statement(Parser* parser, Expr* expr) {
     // Check for simple or compound assignment
     CpxTokenType assign_op = parser->current.type;
     if (assign_op == TOKEN_ASSIGN ||
@@ -2040,6 +2088,7 @@ static Stmt* expression_statement(Parser* parser) {
         }
 
         Expr* value = expression(parser);
+        Stmt* once[2] = { NULL, NULL };
 
         // Desugar compound assignment: x += y  =>  x = x + y
         if (assign_op != TOKEN_ASSIGN) {
@@ -2052,18 +2101,37 @@ static Stmt* expression_statement(Parser* parser) {
                 case TOKEN_PERCENT_ASSIGN: bin_op = TOKEN_PERCENT; break;
                 default: bin_op = TOKEN_PLUS; break;
             }
+            /* The target is used twice, so calls in it move to temporaries:
+             * f().x += y  =>  { let t = f(); t.x = t.x + y } */
+            if (expr->type == EXPR_INDEX) {
+                once[0] = evaluate_once(&expr->as.index.array, 0, line, col);
+                once[1] = evaluate_once(&expr->as.index.index, 1, line, col);
+            } else if (expr->type == EXPR_MEMBER_ACCESS) {
+                once[0] = evaluate_once(&expr->as.member.object, 0, line, col);
+            }
             // Clone the target expression for the right-hand side
             Expr* lhs_copy = clone_expr(expr);
             value = create_binary_expr(lhs_copy, bin_op, value, line, col);
         }
 
         match(parser, TOKEN_SEMICOLON);
-        return create_assignment_stmt(expr, value, line, col);
+        Stmt* assignment = create_assignment_stmt(expr, value, line, col);
+        if (!once[0] && !once[1]) return assignment;
+        Stmt** body = ALLOCATE(Stmt*, 3);
+        int count = 0;
+        for (int i = 0; i < 2; i++)
+            if (once[i]) body[count++] = once[i];
+        body[count++] = assignment;
+        return create_block_stmt(body, count, line, col);
     }
 
     // Semicolons are optional
     match(parser, TOKEN_SEMICOLON);
     return create_expr_stmt(expr, expr->line, expr->column);
+}
+
+static Stmt* expression_statement(Parser* parser) {
+    return finish_expression_statement(parser, expression(parser));
 }
 
 static Stmt* statement(Parser* parser) {
@@ -2782,52 +2850,7 @@ static Stmt* declaration(Parser* parser) {
         // Now continue parsing the rest as postfix operations (., [])
         expr = postfix_with_expr(parser, expr);
 
-        // Check if this is an assignment (simple or compound)
-        CpxTokenType assign_op = parser->current.type;
-        if (assign_op == TOKEN_ASSIGN ||
-            assign_op == TOKEN_PLUS_ASSIGN  || assign_op == TOKEN_MINUS_ASSIGN ||
-            assign_op == TOKEN_STAR_ASSIGN  || assign_op == TOKEN_SLASH_ASSIGN ||
-            assign_op == TOKEN_PERCENT_ASSIGN) {
-
-            advance(parser);  // consume the assignment token
-            int line = parser->previous.line;
-            int col = parser->previous.column;
-
-            if (expr->type != EXPR_VARIABLE && expr->type != EXPR_MEMBER_ACCESS &&
-                expr->type != EXPR_INDEX) {
-                error_at_current(parser, "Invalid assignment target");
-            }
-
-            Expr* value = expression(parser);
-
-            // Desugar compound assignment: x += y  =>  x = x + y
-            if (assign_op != TOKEN_ASSIGN) {
-                CpxTokenType bin_op;
-                switch (assign_op) {
-                    case TOKEN_PLUS_ASSIGN:    bin_op = TOKEN_PLUS;    break;
-                    case TOKEN_MINUS_ASSIGN:   bin_op = TOKEN_MINUS;   break;
-                    case TOKEN_STAR_ASSIGN:    bin_op = TOKEN_STAR;    break;
-                    case TOKEN_SLASH_ASSIGN:   bin_op = TOKEN_SLASH;   break;
-                    case TOKEN_PERCENT_ASSIGN: bin_op = TOKEN_PERCENT; break;
-                    default: bin_op = TOKEN_PLUS; break;
-                }
-                // Clone the target expression for the right-hand side
-                /* Both sides are owned recursively by the AST. A shallow
-                 * copy aliases strings, TypeInfo, and child expressions and
-                 * makes ordinary AST destruction double-free them. */
-                Expr* lhs_copy = clone_expr(expr);
-                value = create_binary_expr(lhs_copy, bin_op, value, line, col);
-            }
-
-            // Semicolons are optional
-            match(parser, TOKEN_SEMICOLON);
-            return create_assignment_stmt(expr, value, line, col);
-        }
-
-        // Just an expression statement
-        // Semicolons are optional
-        match(parser, TOKEN_SEMICOLON);
-        return create_expr_stmt(expr, expr->line, expr->column);
+        return finish_expression_statement(parser, expr);
     }
 
     return statement(parser);

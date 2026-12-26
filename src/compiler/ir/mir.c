@@ -477,6 +477,27 @@ int mir_module_add_global(MirModule* module, const char* name,
     return existing;
 }
 
+MirClass* mir_module_class(MirModule* module, const char* name, bool* is_new) {
+    MirClass** grown;
+    MirClass* added;
+    *is_new = false;
+    for (int i = 0; i < module->class_count; i++)
+        if (strcmp(module->classes[i]->name, name) == 0) return module->classes[i];
+    added = (MirClass*)mir_arena_alloc(module->arena, sizeof(MirClass));
+    grown = (MirClass**)mir_arena_alloc(module->arena,
+        (size_t)(module->class_count + 1) * sizeof(MirClass*));
+    if (!added || !grown) return NULL;
+    if (module->class_count > 0)
+        memcpy(grown, module->classes, (size_t)module->class_count * sizeof(MirClass*));
+    memset(added, 0, sizeof(*added));
+    added->id = module->class_count;
+    added->name = mir_arena_strdup(module->arena, name);
+    grown[module->class_count++] = added;
+    module->classes = grown;
+    *is_new = true;
+    return added;
+}
+
 int mir_module_add_string(MirModule* module, const char* str) {
     /* Deduplicate */
     for (int i = 0; i < module->string_count; i++) {
@@ -682,6 +703,7 @@ static int mir_verify_inst_value_ids(MirFunction* func, MirInst* inst, FILE* dia
             e += mir_verify_value_ids_operand(diag, func, inst->as.mem.ptr, "store ptr");
             e += mir_verify_value_ids_operand(diag, func, inst->as.mem.value, "store val");
             break;
+        case MIR_METHOD_ADDR:
         case MIR_GET_FIELD_PTR:
         case MIR_GET_ELEM_PTR:
             e += mir_verify_value_ids_operand(diag, func, inst->as.gep.base, "gep base");
@@ -701,12 +723,6 @@ static int mir_verify_inst_value_ids(MirFunction* func, MirInst* inst, FILE* dia
             e += mir_verify_value_ids_operand(diag, func, inst->as.call.callee, "call callee");
             for (int i = 0; i < inst->as.call.n_args; i++) {
                 e += mir_verify_value_ids_operand(diag, func, inst->as.call.args[i], "call arg");
-            }
-            break;
-        case MIR_CALL_VIRTUAL:
-            e += mir_verify_value_ids_operand(diag, func, inst->as.vcall.self_obj, "vcall self");
-            for (int i = 0; i < inst->as.vcall.n_args; i++) {
-                e += mir_verify_value_ids_operand(diag, func, inst->as.vcall.args[i], "vcall arg");
             }
             break;
         case MIR_PHI:

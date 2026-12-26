@@ -12,20 +12,21 @@
 #include "mir_lower_internal.h"
 #include <stdlib.h>
 
+bool mir_lower_is_enum(MirLowerCtx* ctx, const char* type_name) {
+    ClassSymbol* type = type_name && ctx->symtable
+        ? lookup_class(ctx->symtable, type_name) : NULL;
+    return type && type->is_enum;
+}
+
 bool mir_lower_type_is_arc_class(MirLowerCtx* ctx, DataType dt,
                                  const char* class_name) {
-    ClassSymbol* cs;
     /* Heap arrays and classes/strings are ARC-managed slots.
      * Static arrays are stack-allocated; slices are non-owning interior
      * pointers (must never be retained or released directly). */
     if (dt != TYPE_CLASS && dt != TYPE_STRING && dt != TYPE_STRBUF &&
         dt != TYPE_ARRAY && dt != TYPE_FUNC)
         return false;
-    if (dt != TYPE_CLASS) return true;
-    if (!ctx->symtable || !class_name) return true;
-    cs = lookup_class(ctx->symtable, class_name);
-    if (cs && cs->is_enum) return false;
-    return true;
+    return dt != TYPE_CLASS || !mir_lower_is_enum(ctx, class_name);
 }
 
 void mir_lower_own_slot(MirLowerCtx* ctx, MirValueId alloca_id) {
@@ -89,6 +90,9 @@ bool mir_lower_expr_transfers_fresh_arc(MirLowerCtx* ctx, Expr* expr) {
             return mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name) &&
                    (expr->as.member.is_method_call ||
                     mir_lower_expr_transfers_fresh_arc(ctx, expr->as.member.object));
+        case EXPR_SUPER:
+            return expr->as.super_expr.is_method_call &&
+                   mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name);
         case EXPR_STATIC_ACCESS:
             return expr->as.static_access.is_method_call &&
                    mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name);
@@ -97,7 +101,8 @@ bool mir_lower_expr_transfers_fresh_arc(MirLowerCtx* ctx, Expr* expr) {
              * array itself is released (see lower_index). */
             return !mir_lower_expr_is_slice_range(expr) &&
                    mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name) &&
-                   mir_lower_expr_transfers_fresh_arc(ctx, expr->as.index.array);
+                   mir_lower_expr_transfers_fresh_arc(ctx,
+                       mir_lower_slice_base(expr->as.index.array));
         default:
             return false;
     }

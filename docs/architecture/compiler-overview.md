@@ -12,7 +12,7 @@ Source (.cpx)
   ├─► Lexer            src/compiler/frontend/lexer.c
   ├─► Parser           src/compiler/frontend/parser.c
   ├─► AST              src/compiler/frontend/ast.c
-  ├─► Semantic & Types src/compiler/sema/semantic.c, symtable.c
+  ├─► Semantic & Types src/compiler/sema/ (entry: semantic.c)
   ├─► Ownership/Borrow src/compiler/sema/ownership_check.c, escape_analysis.c,
   │                    drop_planner.c, linear_view.c
   ├─► Data Layout      src/compiler/layout/data_layout.c
@@ -56,8 +56,18 @@ src/
     tools.c / module.c / process.c
   compiler/
     frontend/                 lexer.c, parser.c, ast.c
-    sema/                     semantic.c, sema_strbuf.c, symtable.c, ownership_check.c,
-                              escape_analysis.c, drop_planner.c, linear_view.c
+    sema/
+      semantic.c              Analyzer state and the pass over a whole program
+      sema_internal.h         Functions shared by the sema_*.c files, nobody else
+      sema_decls.c            Functions, structs, enums, unions, traits, class bodies
+      sema_classes.c          Class registration, parents and overrides
+      sema_stmts.c / sema_exprs.c
+      sema_calls.c            Calls, object creation, argument ownership
+      sema_members.c          Member access, access control, this and super
+      sema_lambda.c / sema_closures.c / sema_strbuf.c
+      sema_types.c            Types of expressions, function values, elements
+      sema_flow.c             Definite initialization, divergence and moves
+      symtable.c, ownership_check.c, escape_analysis.c, drop_planner.c, linear_view.c
     layout/                   data_layout.c
     middle/                   closure.c, monomorphize.c, trait.c, async.c
     ir/
@@ -119,10 +129,10 @@ Capability validation lives in `src/compiler/ir/mir_backend_caps.c`.
 
 | Backend | Flag | Capability profile | Ordinary classes | Cycles | Unsupported / Rejected |
 | --- | --- | --- | --- | --- | --- |
-| CVM | `--execute` | `MIR_CAP_CVM` | Yes | Yes (`mem_arc_release`) | Virtual dispatch; certain unsupported opcodes trap cleanly; closures, `strbuf`, heap arrays & managed strings supported |
-| Direct x86-64 | `--mir-native-direct` | `MIR_CAP_MIR_X86_64_DIRECT` | Yes (`casprix_native_*`) | Yes | Floats, virtual dispatch, `$`/`_`-prefixed class names, frames > 4080 bytes; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays (`MIR_ALLOC_ARRAY`) & managed strings (`MIR_CONST_STRING`) supported |
+| CVM | `--execute` | `MIR_CAP_CVM` | Yes | Yes (`mem_arc_release`) | Unsupported opcodes, unresolved functions and extern calls trap (exit 70); closures, `strbuf`, heap arrays & managed strings supported |
+| Direct x86-64 | `--mir-native-direct` | `MIR_CAP_MIR_X86_64_DIRECT` | Yes (`casprix_native_*`) | Yes | Floats, `$`/`_`-prefixed class names, frames > 4080 bytes; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays (`MIR_ALLOC_ARRAY`) & managed strings (`MIR_CONST_STRING`) supported |
 | Generated C | `--emit-c` | `MIR_CAP_EMIT_C` | Yes (`casprix_native_*`) | Yes when linked to runtime | `$`/`_`-prefixed class names, non-pointer refops; heap arrays & managed strings supported |
-| MIR→C→native | `--native` | `MIR_CAP_MIR_C_NATIVE` | Yes (`casprix_native_*`) | Yes | `MIR_CALL_VIRTUAL`, `MIR_SUSPEND`, `$`/`_`-prefixed class names; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays & managed strings supported |
+| MIR→C→native | `--native` | `MIR_CAP_MIR_C_NATIVE` | Yes (`casprix_native_*`) | Yes | `MIR_SUSPEND`, `$`/`_`-prefixed class names; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays & managed strings supported |
 | Legacy native | `--legacy-backend` | N/A (AST codegen) | Yes (scanner + cycle-clear attached) | Yes for ordinary class cycles | Static arrays rejected; string concat emits `nuwan_string_concat` (unresolved on minimal link) |
 
 ## 4. Platform ABI Differences

@@ -133,7 +133,7 @@ static bool resolve_capture(MirLowerCtx* ctx, const char* name, DataType type,
     out->name = name;
     out->home = mir_lower_var_get(ctx, name, &out->type);
     if (out->home == MIR_VALUE_NONE) return false;
-    if (!out->type) out->type = mir_lower_type(ctx, type);
+    if (!out->type) out->type = mir_lower_named_type(ctx, type, class_name);
     if (out->type->kind == MIR_TYPE_ARRAY || out->type->kind == MIR_TYPE_STRUCT ||
         type == TYPE_SLICE)
         mir_lower_error(ctx, "capturing '%s' (%s) in a closure is not supported", name,
@@ -212,7 +212,8 @@ MirValueId mir_lower_lambda(MirLowerCtx* ctx, Expr* expr) {
     code = mir_module_find_function(ctx->module, name);
     if (!code) {
         FunctionScope scope;
-        MirType* result = mir_lower_type(ctx, lambda->return_type);
+        MirType* result = mir_lower_named_type(ctx, lambda->return_type,
+                                               lambda->return_class_name);
         int slots = mir_lower_param_slots(lambda->parameters, lambda->param_count);
         MirParam* params = code_params(ctx, slots);
         mir_lower_fill_params(ctx, lambda->parameters, lambda->param_count, params + 1);
@@ -242,6 +243,12 @@ bool mir_lower_is_function_reference(MirLowerCtx* ctx, const Expr* expr) {
     return symbol && symbol->kind == SYMBOL_FUNCTION;
 }
 
+static const char* function_param_class(const Symbol* symbol, int index) {
+    const TypeInfo* type = symbol->fn_type;
+    return type && index < type->param_count && type->param_types[index]
+        ? type->param_types[index]->type_name : NULL;
+}
+
 /* Wraps a named function in code that accepts and ignores the closure object.
  * Owned arguments pass straight through; an extern callee does not consume
  * them, so the wrapper releases them afterwards. */
@@ -265,7 +272,8 @@ MirValueId mir_lower_function_reference(MirLowerCtx* ctx, const Expr* expr) {
     code = mir_module_find_function(ctx->module, name);
     if (!code) {
         FunctionScope scope;
-        MirType* result = mir_lower_type(ctx, symbol->return_type);
+        MirType* result = mir_lower_named_type(ctx, symbol->return_type,
+            symbol->return_type_info ? symbol->return_type_info->type_name : NULL);
         int count = symbol->param_count;
         MirParam* params = code_params(ctx, count);
         MirValueId* args = (MirValueId*)mir_arena_alloc(ctx->module->arena,
@@ -273,7 +281,8 @@ MirValueId mir_lower_function_reference(MirLowerCtx* ctx, const Expr* expr) {
         MirValueId value;
         for (int i = 0; i < count; i++) {
             params[i + 1].name = "arg";
-            params[i + 1].type = mir_lower_type(ctx, symbol->param_types[i]);
+            params[i + 1].type = mir_lower_named_type(ctx, symbol->param_types[i],
+                                                      function_param_class(symbol, i));
             params[i + 1].value_id = MIR_VALUE_NONE;
         }
         code = mir_module_add_function(ctx->module, name, result, params, count + 1);
@@ -282,7 +291,8 @@ MirValueId mir_lower_function_reference(MirLowerCtx* ctx, const Expr* expr) {
         for (int i = 0; i < count; i++) args[i] = code->params[i + 1].value_id;
         value = mir_build_call(&ctx->builder, symbol->name, args, count, result);
         for (int i = 0; symbol->is_extern && i < count; i++)
-            if (mir_lower_type_is_arc_class(ctx, symbol->param_types[i], NULL))
+            if (mir_lower_type_is_arc_class(ctx, symbol->param_types[i],
+                                            function_param_class(symbol, i)))
                 mir_build_arc_release(&ctx->builder, args[i]);
         if (result->kind == MIR_TYPE_VOID) mir_build_ret_void(&ctx->builder);
         else mir_build_ret(&ctx->builder, value);
@@ -302,7 +312,7 @@ MirValueId mir_lower_closure_call(MirLowerCtx* ctx, Expr* expr) {
     MirCallSig sig = { types, NULL, count, false };
     MirCallArgs args;
     MirType** params;
-    MirType* result = mir_lower_type(ctx, expr->data_type);
+    MirType* result = mir_lower_named_type(ctx, expr->data_type, expr->class_name);
     MirType* code_type;
     MirValueId object;
     MirValueId code;
@@ -325,7 +335,8 @@ MirValueId mir_lower_closure_call(MirLowerCtx* ctx, Expr* expr) {
     params = (MirType**)mir_arena_alloc(ctx->module->arena,
                                         (size_t)(count + 1) * sizeof(MirType*));
     params[0] = object_type(ctx);
-    for (int i = 0; i < count; i++) params[i + 1] = mir_lower_type(ctx, types[i]);
+    for (int i = 0; i < count; i++)
+        params[i + 1] = mir_lower_named_type(ctx, types[i], type->param_types[i]->type_name);
     code_type = mir_type_func(ctx->module, result, params, count + 1);
     code = mir_build_load(&ctx->builder,
         mir_build_get_field_ptr_typed(&ctx->builder, object, CODE_FIELD,

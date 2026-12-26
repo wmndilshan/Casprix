@@ -133,6 +133,16 @@ FRONTEND_SOURCES = \
 # Semantic analysis
 SEMA_SOURCES = \
     $(SRC_DIR)/compiler/sema/semantic.c \
+    $(SRC_DIR)/compiler/sema/sema_classes.c \
+    $(SRC_DIR)/compiler/sema/sema_calls.c \
+    $(SRC_DIR)/compiler/sema/sema_decls.c \
+    $(SRC_DIR)/compiler/sema/sema_exprs.c \
+    $(SRC_DIR)/compiler/sema/sema_flow.c \
+    $(SRC_DIR)/compiler/sema/sema_lambda.c \
+    $(SRC_DIR)/compiler/sema/sema_members.c \
+    $(SRC_DIR)/compiler/sema/sema_stmts.c \
+    $(SRC_DIR)/compiler/sema/sema_types.c \
+    $(SRC_DIR)/compiler/sema/sema_closures.c \
     $(SRC_DIR)/compiler/sema/sema_strbuf.c \
     $(SRC_DIR)/compiler/sema/symtable.c \
     $(SRC_DIR)/compiler/sema/ownership_check.c \
@@ -239,6 +249,7 @@ CVM_EXEC_OBJECTS = $(patsubst $(RUNTIME_DIR)/%.c,$(OBJ_DIR)/runtime/%.o,$(CVM_EX
 
 RUNTIME_CORE = \
     $(RUNTIME_DIR)/runtime.c \
+    $(RUNTIME_DIR)/print.c \
     $(RUNTIME_DIR)/object.c \
     $(RUNTIME_DIR)/vtable_opt.c
 
@@ -266,6 +277,9 @@ MANAGED_RT_RUNTIME_SOURCES = \
     $(RUNTIME_DIR)/memory/native_string.c \
     $(RUNTIME_DIR)/memory/native_strbuf.c \
     $(RUNTIME_DIR)/memory/native_array.c \
+    $(RUNTIME_DIR)/print.c \
+    $(RUNTIME_DIR)/io/direct_io.c \
+    $(RUNTIME_DIR)/io/fast_format.c \
     $(RUNTIME_DIR)/object.c \
     $(RUNTIME_DIR)/stdlib/string_ops.c
 MANAGED_RT_OBJECTS = \

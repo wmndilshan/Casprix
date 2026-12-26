@@ -304,8 +304,9 @@ def run_seeded_random_checks(seed: int, trials: int = 25) -> list[str]:
     return failures
 
 
-KINDS = {"n": "class", "a": "array", "f": "closure", "s": "string", "b": "strbuf"}
+KINDS = {"n": "class", "d": "subclass", "a": "array", "f": "closure", "s": "string", "b": "strbuf"}
 LEAVES = "sb"
+GLOBALS = 4  # REPLAY_GLOBALS in test_managed_graph.c
 
 
 def generate_trial(rng) -> tuple[list[str], list[list[int]]]:
@@ -333,6 +334,14 @@ def generate_trial(rng) -> tuple[list[str], list[list[int]]]:
         ops.append("c")
         expected.append(sorted(int(o) for o in g.objects))
 
+    def set_global(slot: int, obj: int) -> None:
+        name = f"g{slot}"
+        if name in g.roots:
+            g.remove_root(name)
+        if obj >= 0:
+            g.add_root(name, str(obj))
+        ops.append(f"g {slot} {obj}")
+
     # Few roots and many edges make garbage cycles likely.
     limit = rng.choice((6, 14, 40))
     for _ in range(rng.randint(15, 30 + 4 * limit)):
@@ -340,11 +349,30 @@ def generate_trial(rng) -> tuple[list[str], list[list[int]]]:
         live = sorted(int(o) for o in g.reachable())
         if choice < 0.30 and len(slots) < limit:
             obj = len(slots)
-            kind = rng.choice("nnnaaffsb")
+            kind = rng.choice("nnddaaffsb")
             slots[obj] = 0 if kind in LEAVES else rng.randint(1, 5)
             g.allocate(str(obj))
             ops.append(f"n {obj} {kind} {slots[obj]}")
-            add_root(obj)
+            if live and rng.random() < 0.2:
+                # A temporary: something may refer to it, but no variable does.
+                if slots[obj]:
+                    dst = rng.choice(live)
+                    g.add_root("temporary", str(obj))
+                    g.set_edge(str(obj), "0", str(dst))
+                    g.remove_root("temporary")
+                    ops.append(f"e {obj} 0 {dst}")
+                owners = [o for o in live if slots[o]]
+                if owners and rng.random() < 0.7:
+                    src = rng.choice(owners)
+                    slot = rng.randrange(slots[src])
+                    g.set_edge(str(src), str(slot), str(obj))
+                    ops.append(f"e {src} {slot} {obj}")
+                ops.append(f"- {obj}")
+            else:
+                add_root(obj)
+        elif choice < 0.38 and live:
+            # Replacing a root, or clearing it as move and drop do.
+            set_global(rng.randrange(GLOBALS), -1 if rng.random() < 0.25 else rng.choice(live))
         elif choice < 0.72 and live:
             owners = [o for o in live if slots[o]]
             if not owners:
@@ -365,6 +393,8 @@ def generate_trial(rng) -> tuple[list[str], list[list[int]]]:
         else:
             collect()
     collect()
+    for slot in range(GLOBALS):
+        set_global(slot, -1)
     rng.shuffle(roots)
     for name, obj in roots:
         g.remove_root(name)

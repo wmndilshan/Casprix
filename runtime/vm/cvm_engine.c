@@ -327,7 +327,8 @@ static CvmReg cvm_dispatch_call(CvmState* vm, CvmFrame* caller_frame,
 static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
                                      const char* class_name,
                                      const int* managed_offsets,
-                                     int n_managed);
+                                     int n_managed, const MirClass* type);
+static const char* cvm_method_code(CvmState* vm, void* object, int slot);
 static void* cvm_heap_object_alloc_array(CvmState* vm, int64_t length,
                                          int32_t elem_size,
                                          bool managed_elements);
@@ -804,7 +805,7 @@ static CvmReg cvm_exec_function(CvmState* vm, MirFunction* func,
         /* [MIR_UNREACHABLE]  */ &&op_unreachable,
         /* [MIR_CALL]         */ &&op_call,
         /* [MIR_CALL_INDIRECT]*/ &&op_call_indirect,
-        /* [MIR_CALL_VIRTUAL] */ &&op_unsupported,
+        /* [MIR_METHOD_ADDR]  */ &&op_method_addr,
         /* [MIR_PHI]          */ &&op_phi,
         /* [MIR_COPY]         */ &&op_copy,
         /* [MIR_ARC_RETAIN]   */ &&op_arc_retain,
@@ -904,6 +905,14 @@ op_const_string: {
 op_const_func:
     SET(inst->result, (CvmReg)(uintptr_t)inst->as.imm_string);
     NEXT_INST();
+
+op_method_addr: {
+    const char* code = cvm_method_code(vm, (void*)(uintptr_t)REG(inst->as.gep.base),
+                                       inst->as.gep.field_index);
+    if (CVM_UNLIKELY(!code)) goto done;
+    SET(inst->result, (CvmReg)(uintptr_t)code);
+    NEXT_INST();
+}
 
 op_const_null:
     SET(inst->result, 0);
@@ -1122,7 +1131,8 @@ op_obj_alloc: {
         mem = cvm_heap_object_alloc_ex(vm, (size_t)sz,
                                        inst->as.obj_alloc.class_name,
                                        inst->as.obj_alloc.managed_offsets,
-                                       inst->as.obj_alloc.managed_field_count);
+                                       inst->as.obj_alloc.managed_field_count,
+                                       inst->as.obj_alloc.type);
     }
     if (CVM_UNLIKELY(!mem)) {
         vm->trap_code = 1;
@@ -1314,6 +1324,13 @@ done:
                     SET(inst->result, (CvmReg)(uintptr_t)s);
                     break;
                 }
+                case MIR_METHOD_ADDR: {
+                    const char* code = cvm_method_code(vm,
+                        (void*)(uintptr_t)REG(inst->as.gep.base), inst->as.gep.field_index);
+                    if (CVM_UNLIKELY(!code)) goto done_sw;
+                    SET(inst->result, (CvmReg)(uintptr_t)code);
+                    break;
+                }
                 case MIR_CONST_FUNC:
                     SET(inst->result, (CvmReg)(uintptr_t)inst->as.imm_string);
                     break;
@@ -1395,7 +1412,8 @@ done:
                         mem = cvm_heap_object_alloc_ex(vm, (size_t)sz,
                                                        inst->as.obj_alloc.class_name,
                                                        inst->as.obj_alloc.managed_offsets,
-                                                       inst->as.obj_alloc.managed_field_count);
+                                                       inst->as.obj_alloc.managed_field_count,
+                                                       inst->as.obj_alloc.type);
                     }
                     if (!mem) { vm->trap_code = 1; goto done_sw; }
                     SET(inst->result, (CvmReg)(uintptr_t)mem);
@@ -1824,6 +1842,7 @@ static CvmReg cvm_dispatch_call(CvmState* vm, CvmFrame* caller_frame,
     MirFunction* callee = mir_module_find_function(vm->module, func_name);
     if (!callee) {
         cvm_diag(vm, "[CVM] unresolved function '%s'\n", func_name ? func_name : "(null)");
+        vm->trap_code = CVM_TRAP_UNSUPPORTED_MIR;
         return 0;
     }
 
@@ -2001,6 +2020,7 @@ typedef struct CvmClassInfo {
 typedef struct CvmObjHeader {
     CvmClassInfo* info;
     CvmState*     owner_vm;
+    const MirClass* type;   /* method table, NULL if the object has none */
 } CvmObjHeader;
 
 static CvmClassInfo* g_cvm_class_infos = NULL;
@@ -2034,6 +2054,24 @@ static void cvm_class_info_release(CvmClassInfo* info) {
             return;
         }
     }
+}
+
+/* Functions are called by name, so a method's "address" is its name. */
+static const char* cvm_method_code(CvmState* vm, void* object, int slot) {
+    const MirClass* type;
+    if (!object) {
+        cvm_diag(vm, "[CVM] method call on a null object\n");
+        vm->trap_code = 6;
+        return NULL;
+    }
+    type = (*(CvmObjHeader**)object)->type;
+    if (!type || slot < 0 || slot >= type->method_count || !type->methods[slot]) {
+        cvm_diag(vm, "[CVM] class '%s' has no method in slot %d\n",
+                 type ? type->name : "?", slot);
+        vm->trap_code = 6;
+        return NULL;
+    }
+    return type->methods[slot];
 }
 
 static CvmClassInfo* cvm_obj_info(void* obj) {
@@ -2337,7 +2375,7 @@ static void* cvm_heap_object_alloc_array(CvmState* vm, int64_t length,
 static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
                                      const char* class_name,
                                      const int* managed_offsets,
-                                     int n_managed) {
+                                     int n_managed, const MirClass* type) {
     void* mem;
     CvmClassInfo* info;
     if (size < 16) size = 16;
@@ -2374,6 +2412,7 @@ static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
         }
         hdr->info = info;
         hdr->owner_vm = vm;
+        hdr->type = type;
         *(CvmObjHeader**)mem = hdr;
     }
 

@@ -673,7 +673,7 @@ CVM_ARC_STATS live_objects=0 live_bytes=0 allocations=5 releases=5 collections=2
 are non-owning interior pointers into backing storage; emitting ARC retain
 or release directly on a slice pointer is invalid.
 
-Compile-time lifetime enforcement (`src/compiler/sema/semantic.c`,
+Compile-time lifetime enforcement (`src/compiler/sema/sema_{stmts,lambda}.c`,
 `src/compiler/sema/ownership_check.c`):
 
 - Binding `let s = a[lo..hi]` records a shared borrow (`add_borrow` +
@@ -685,7 +685,8 @@ Compile-time lifetime enforcement (`src/compiler/sema/semantic.c`,
 - Returning a slice borrowing a local array is rejected
   (`"Cannot return slice borrowing local variable '...'"`).
 - Storing a borrowed slice into a class field is rejected
-  (`"Cannot store borrowed slice into class field"`).
+  (`"Cannot store borrowed slice into class field"`), and so is storing one in a
+  module variable from inside a function.
 - At the MIR verification level, `mir_backend_caps.c:direct_ptr_class`
   classifies `MIR_GET_ELEM_PTR` derived from `MIR_ALLOC_ARRAY` as `3`
   (non-escaping interior pointer).
@@ -892,15 +893,81 @@ defines `main`, they go into `__casprix_toplevel`, the user's function becomes
 module-level variables are released after the last statement, or after the
 user's `main` returns.
 
-### 5.4 How This Is Tested
+On direct x86-64 a variable is an 8-byte `.bss` slot named
+`__casprix_global_<n>`, and `MIR_GLOBAL_ADDR` is `lea rax, [rel ...]`.
+Floating-point variables are rejected there.
 
-- `tests/compiler/check_{explicit_ownership,managed_strbuf,managed_closures,managed_lifetimes}.cmake`:
+### 5.4 Classes and Virtual Calls
+
+`MirModule.classes` has one `MirClass` for each class the program creates:
+size, offsets of all managed fields including inherited ones, and the method
+table. It is the only description of a class in MIR; allocation, the cycle
+collector's scanner and dispatch all read it.
+
+A method keeps the slot of the method it overrides. A call becomes a virtual
+call only if some subclass overrides the method. Other calls stay direct, and so
+do `super.m()` and `new X().m()`, where the implementation is known.
+
+```text
+class Square extends Shape { func area() -> int { return this.n * this.n + super.area() } }
+func measure(s: Shape) -> int { return s.area() }
+
+define i32 @measure(ptr<i8> %v1 /* s */) {
+    %v4 = method.addr %v1, slot 0      ; object's class -> methods[0]
+    %v5 = call.indirect %v4(%v1)       ; the receiver is lent
+    arc.release %v1                    ; the parameter is owned by the callee
+    ret %v5
+}
+define i32 @Square_area(...) { ... %v11 = call i32 @Shape_area(%v1) ... }   ; super
+```
+
+Direct x86-64 (Windows) turns `method.addr` into three loads:
+
+```nasm
+    mov rax, rbx               ; object
+    mov rax, qword [rax]       ; payload word 0: CasprixNativeClassInfo
+    mov rax, qword [rax]       ; .methods
+    mov rax, qword [rax + 0]   ; slot 0
+    ...
+    call rax
+
+__casprix_methods_0:
+    dq Square_area
+__casprix_class_0:
+    dq __casprix_methods_0     ; methods
+    dq __casprix_name_0        ; name
+    dd 16, 0                   ; size, managed fields
+    dq 0                       ; managed offsets
+    dq 0, 0                    ; refs (0: part of the program image), next
+```
+
+| Backend | Class description | Allocation | Lookup |
+| --- | --- | --- | --- |
+| CVM | `MirClass*` in `CvmObjHeader.type` | `MIR_OBJ_ALLOC` | `cvm_method_code`; a null receiver traps (6) |
+| Direct x86-64 | `__casprix_class_<id>` | `casprix_native_class_new` | three loads |
+| Generated C | `cpx_class_<id>` | `casprix_native_class_new` | three loads |
+| Legacy | `__vtable_<Class>` | its own allocator | vtable load |
+
+Objects have no table of their own: the class pointer takes the payload word
+that held the metadata pointer before, so object size is unchanged.
+
+`sema_classes.c` registers a parent before its subclasses whatever the source
+order, and rejects inheritance cycles, unknown parents, methods declared twice
+and overrides whose parameters, ownership, result or `static` differ. A method
+that runs during construction is dispatched on the final class.
+
+### 5.5 How This Is Tested
+
+- `tests/compiler/check_{explicit_ownership,managed_strbuf,managed_closures,managed_lifetimes,temporaries,module_variables,enums,inheritance}.cmake`:
   fixed programs on CVM, direct, direct spill-all and `--native` at `-O0` and
   `-O2`. Each checks the result and that nothing is left unreclaimed.
 - `tests/compiler/managed_graph_oracle.py --fuzz-runtime`: random graphs of all
-  managed kinds, replayed on the runtime and compared with a reachability model.
+  managed kinds, with subclass objects, module variables and temporaries,
+  replayed on the runtime and compared with a reachability model.
 - `tests/compiler/managed_program_fuzz.py`: random whole programs compared with a
-  Python model of their result.
+  Python model of their result: closures, inheritance, dispatch, `super`, module
+  variables and temporaries. With `--invalid`, a copy of each program with one
+  mistake must be rejected with the right message.
 
 ---
 
@@ -911,22 +978,24 @@ The compiler rejects these unless the entry says otherwise:
 - Mutable captures, capturing a variable that is reassigned after the capture,
   and capturing a borrow, slice, struct or static array.
 - Closures that take slice or borrowed parameters.
-- Virtual dispatch and `super` on the MIR backends. A call to a method that a
-  subclass overrides is an error there; the default legacy backend runs it.
+- Static fields (`Class.field`) on the MIR backends; the default legacy backend
+  has them. Static methods work everywhere, inherited ones included.
+- Assigning to `super.field`, and methods of `impl Trait for Class` blocks that
+  use `this`.
+- Returning a slice, from any function. A slice does not own its array, and the
+  language has no way to say which argument a returned slice borrows from. A
+  caller could not know what to keep alive.
 - Direct x86-64 frames larger than 4080 bytes, and floating point there.
-- Module-level variables on direct x86-64.
-- `print` with `--native`: linking fails, because the native runtime has no
-  print functions.
 - Class names beginning with `$` or `_` on direct x86-64.
 - Owning slice views and dynamic array resizing.
 - Resurrection inside destructors. **Not detected.**
 - Use of the runtime from several threads. **Not detected.** The collector,
   statistics and metadata interning are unsynchronized.
-- Assigning through a temporary (`make()[0] = x`) **leaks the temporary**.
-- A program with both module-level variables and `main` reads **zeros** from
-  those variables with the legacy backend, which is the default.
+- The legacy backend, which is the default, **leaks** replaced array elements
+  and some fresh temporaries. The MIR backends do not.
 - A program that traps in the CVM may leave objects unreclaimed.
-- Returning capturing closures with the legacy backend is **not checked**.
+- Capturing closures that leave the function that creates them, with the legacy
+  backend. The MIR backends run them.
 
 *(Resolved in Phase R: legacy AST backend string concatenation crash
 `0xC0000005` fixed in `728c365`; cycle collector Phase 3 suspect UAF,

@@ -157,6 +157,7 @@ static bool inst_uses_value(MirInst* inst, MirValueId val) {
             return inst->as.mem.ptr == val;
         case MIR_STORE:
             return inst->as.mem.ptr == val || inst->as.mem.value == val;
+        case MIR_METHOD_ADDR:
         case MIR_GET_FIELD_PTR:
         case MIR_GET_ELEM_PTR:
             return inst->as.gep.base == val || inst->as.gep.index == val;
@@ -174,12 +175,6 @@ static bool inst_uses_value(MirInst* inst, MirValueId val) {
                 return true;
             for (int i = 0; i < inst->as.call.n_args; i++)
                 if (inst->as.call.args[i] == val) return true;
-            return false;
-
-        case MIR_CALL_VIRTUAL:
-            if (inst->as.vcall.self_obj == val) return true;
-            for (int i = 0; i < inst->as.vcall.n_args; i++)
-                if (inst->as.vcall.args[i] == val) return true;
             return false;
 
         case MIR_PHI:
@@ -261,6 +256,7 @@ static void mark_uses(MirInst* inst, bool* def_bb, bool* use_bb, int num_vals) {
             RECORD_USE(inst->as.mem.ptr);
             RECORD_USE(inst->as.mem.value);
             break;
+        case MIR_METHOD_ADDR:
         case MIR_GET_FIELD_PTR:
         case MIR_GET_ELEM_PTR:
             RECORD_USE(inst->as.gep.base);
@@ -283,12 +279,6 @@ static void mark_uses(MirInst* inst, bool* def_bb, bool* use_bb, int num_vals) {
                 RECORD_USE(inst->as.call.callee);
             for (int i = 0; i < inst->as.call.n_args; i++)
                 RECORD_USE(inst->as.call.args[i]);
-            break;
-
-        case MIR_CALL_VIRTUAL:
-            RECORD_USE(inst->as.vcall.self_obj);
-            for (int i = 0; i < inst->as.vcall.n_args; i++)
-                RECORD_USE(inst->as.vcall.args[i]);
             break;
 
         case MIR_PHI:
@@ -442,6 +432,7 @@ static void borrow_check_inst_operands(MirBorrowChecker* bc, MirInst* inst) {
             borrow_operand_moved(bc, inst, inst->as.mem.ptr, "value used after move (store ptr)");
             borrow_operand_moved(bc, inst, inst->as.mem.value, "value used after move (store val)");
             break;
+        case MIR_METHOD_ADDR:
         case MIR_GET_FIELD_PTR:
         case MIR_GET_ELEM_PTR:
             borrow_operand_moved(bc, inst, inst->as.gep.base, "value used after move (gep base)");
@@ -464,12 +455,6 @@ static void borrow_check_inst_operands(MirBorrowChecker* bc, MirInst* inst) {
                 borrow_operand_moved(bc, inst, inst->as.call.callee, "call target used after move");
             for (int i = 0; i < inst->as.call.n_args; i++)
                 borrow_operand_moved(bc, inst, inst->as.call.args[i], "call argument used after move");
-            break;
-
-        case MIR_CALL_VIRTUAL:
-            borrow_operand_moved(bc, inst, inst->as.vcall.self_obj, "vcall self used after move");
-            for (int i = 0; i < inst->as.vcall.n_args; i++)
-                borrow_operand_moved(bc, inst, inst->as.vcall.args[i], "vcall arg used after move");
             break;
 
         case MIR_PHI:

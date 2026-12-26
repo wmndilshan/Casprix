@@ -265,15 +265,10 @@ void mir_print_inst(MirInst* inst, FILE* out) {
             }
             fprintf(out, ")");
             break;
-        case MIR_CALL_VIRTUAL:
-            fprintf(out, "call.virtual ");
-            print_value(inst->as.vcall.self_obj, out);
-            fprintf(out, "[%d](", inst->as.vcall.vtable_index);
-            for (int i = 0; i < inst->as.vcall.n_args; i++) {
-                if (i > 0) fprintf(out, ", ");
-                print_value(inst->as.vcall.args[i], out);
-            }
-            fprintf(out, ")");
+        case MIR_METHOD_ADDR:
+            fprintf(out, "method.addr ");
+            print_value(inst->as.gep.base, out);
+            fprintf(out, ", slot %d", inst->as.gep.field_index);
             break;
 
         /* Phi */
@@ -792,6 +787,7 @@ bool mir_validate_function(MirFunction* func) {
                     operands[operand_count++] = inst->as.mem.ptr;
                     operands[operand_count++] = inst->as.mem.value;
                     break;
+                case MIR_METHOD_ADDR:
                 case MIR_GET_FIELD_PTR:
                 case MIR_GET_ELEM_PTR:
                     operands[operand_count++] = inst->as.gep.base;
@@ -815,12 +811,6 @@ bool mir_validate_function(MirFunction* func) {
                     }
                     for (int i = 0; i < inst->as.call.n_args && operand_count < 16; i++) {
                         operands[operand_count++] = inst->as.call.args[i];
-                    }
-                    break;
-                case MIR_CALL_VIRTUAL:
-                    operands[operand_count++] = inst->as.vcall.self_obj;
-                    for (int i = 0; i < inst->as.vcall.n_args && operand_count < 16; i++) {
-                        operands[operand_count++] = inst->as.vcall.args[i];
                     }
                     break;
                 case MIR_COPY: case MIR_BORROW: case MIR_BORROW_MUT: case MIR_MOVE:

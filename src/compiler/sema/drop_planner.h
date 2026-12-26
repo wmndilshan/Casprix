@@ -98,6 +98,9 @@ void drop_planner_register_linear_view(DropPlanner* dp,
                                        const char* parent_string_name,
                                        int decl_line);
 
+/* True if a live entry will drop the frame slot at `stack_offset`. */
+bool drop_planner_owns_slot(const DropPlanner* dp, int stack_offset);
+
 /* Mark a variable as moved (skip its drop) */
 void drop_planner_mark_moved(DropPlanner* dp, const char* var_name);
 

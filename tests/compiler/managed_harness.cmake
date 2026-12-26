@@ -2,6 +2,7 @@
 #
 #   managed_case(name source exit_code)   positive program, every MIR backend
 #   managed_case(... NO_DIRECT)           same, but direct native must refuse it
+#   managed_case(... LEGACY)              same, and the legacy AST backend agrees
 #   managed_legacy(name source exit_code) positive program, legacy AST backend
 #   managed_reject(name source regex)     must fail semantic analysis
 #   managed_reject_lowering(name source regex)  must fail in every MIR backend
@@ -18,6 +19,11 @@ if(NOT DEFINED CASPRIX_EXE OR NOT DEFINED SOURCE_ROOT OR
    NOT DEFINED OUTPUT_DIR OR NOT DEFINED HOST_WINDOWS)
     message(FATAL_ERROR "missing managed regression arguments")
 endif()
+cmake_policy(SET CMP0057 NEW) # if(IN_LIST)
+# The legacy backend does not release every temporary and replaced array element
+# (docs/development/current-state.md). A sanitizer build still has to report its
+# memory errors, so only leak detection is turned off for these programs.
+set(LEGACY_RUN_ENV "ASAN_OPTIONS=detect_leaks=0")
 if(NOT DEFINED SHARD_COUNT)
     set(SHARD_COUNT 1)
 endif()
@@ -72,7 +78,11 @@ function(managed_native_cell cell base input expect spill)
     if(NOT rc EQUAL 0)
         message(FATAL_ERROR "${cell} failed to compile (${rc}):\n${errv}\n${outv}")
     endif()
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_NATIVE_ARC_STATS=1"
+    set(run_env "CASPRIX_NATIVE_ARC_STATS=1")
+    if("--legacy-backend" IN_LIST ARGN)
+        list(APPEND run_env "${LEGACY_RUN_ENV}")
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${run_env}
             "${base}${EXE_SUFFIX}"
         WORKING_DIRECTORY "${SOURCE_ROOT}"
         RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
@@ -83,7 +93,6 @@ function(managed_case name source expect)
     managed_shard_gate()
     set(input "${OUTPUT_DIR}/${name}.cpx")
     file(WRITE "${input}" "${source}\n")
-    cmake_policy(SET CMP0057 NEW) # if(IN_LIST)
     foreach(level IN ITEMS 0 2)
         set(opt "--opt-level=${level}")
         execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_CVM_ARC_STATS=1"
@@ -95,6 +104,10 @@ function(managed_case name source expect)
         set(base "${OUTPUT_DIR}/${name}_o${level}")
         managed_native_cell("${name} --native O${level}" "${base}_native" "${input}"
             "${expect}" 0 --native ${opt})
+        if("LEGACY" IN_LIST ARGN)
+            managed_native_cell("${name} legacy O${level}" "${base}_legacy" "${input}"
+                "${expect}" 0 --legacy-backend ${opt})
+        endif()
         if("NO_DIRECT" IN_LIST ARGN)
             execute_process(COMMAND "${CASPRIX_EXE}" --mir-native-direct ${opt}
                     -o "${base}_direct" "${input}"
@@ -112,7 +125,7 @@ function(managed_case name source expect)
     endforeach()
 endfunction()
 
-# The legacy backend reports no statistics, so only the result is checked.
+# For programs that only the legacy backend supports or that test its own rules.
 function(managed_legacy name source expect)
     managed_shard_gate()
     set(input "${OUTPUT_DIR}/${name}.cpx")
@@ -130,12 +143,71 @@ function(managed_reject name source expect_regex)
     execute_process(COMMAND "${CASPRIX_EXE}" --check-only "${input}"
         WORKING_DIRECTORY "${SOURCE_ROOT}"
         RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
-    if(rc EQUAL 0)
-        message(FATAL_ERROR "${name} unexpectedly passed semantic analysis")
+    # 65 is a reported error. A crash or a hang after the message is not one.
+    if(NOT "${rc}" STREQUAL "65")
+        message(FATAL_ERROR "${name}: expected exit code 65, got ${rc}:\n${errv}\n${outv}")
     endif()
     if(NOT "${outv}${errv}" MATCHES "${expect_regex}")
         message(FATAL_ERROR "${name} missing diagnostic '${expect_regex}':\n${errv}\n${outv}")
     endif()
+endfunction()
+
+# For forms only the legacy backend refuses; the MIR backends support them.
+function(managed_reject_legacy name source expect_regex)
+    managed_shard_gate()
+    set(input "${OUTPUT_DIR}/${name}.cpx")
+    set(output "${OUTPUT_DIR}/${name}_legacy")
+    file(WRITE "${input}" "${source}\n")
+    file(REMOVE "${output}${EXE_SUFFIX}")
+    execute_process(COMMAND "${CASPRIX_EXE}" --legacy-backend -o "${output}" "${input}"
+        WORKING_DIRECTORY "${SOURCE_ROOT}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+    if(rc EQUAL 0 OR EXISTS "${output}${EXE_SUFFIX}")
+        message(FATAL_ERROR "${name} was accepted by the legacy backend")
+    endif()
+    if(NOT "${outv}${errv}" MATCHES "${expect_regex}")
+        message(FATAL_ERROR "${name} legacy missing '${expect_regex}':\n${errv}\n${outv}")
+    endif()
+endfunction()
+
+# Compares what a program prints on every backend at both levels. NO_DIRECT as
+# in managed_case.
+function(managed_print name source expect)
+    managed_shard_gate()
+    set(input "${OUTPUT_DIR}/${name}.cpx")
+    file(WRITE "${input}" "${source}\n")
+    foreach(level IN ITEMS 0 2)
+        foreach(mode IN ITEMS --execute --native --mir-native-direct --legacy-backend)
+            set(cell "${name} ${mode} O${level}")
+            if(mode STREQUAL "--mir-native-direct" AND "NO_DIRECT" IN_LIST ARGN)
+                continue()
+            endif()
+            if(mode STREQUAL "--execute")
+                set(command "${CASPRIX_EXE}" --execute --opt-level=${level} "${input}")
+            else()
+                set(base "${OUTPUT_DIR}/${name}_o${level}${mode}")
+                execute_process(COMMAND "${CASPRIX_EXE}" ${mode} --opt-level=${level}
+                        -o "${base}" "${input}"
+                    WORKING_DIRECTORY "${SOURCE_ROOT}"
+                    RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 120)
+                if(NOT rc EQUAL 0)
+                    message(FATAL_ERROR "${cell} failed to compile (${rc}):\n${errv}\n${outv}")
+                endif()
+                set(command "${base}${EXE_SUFFIX}")
+                if(mode STREQUAL "--legacy-backend")
+                    set(command "${CMAKE_COMMAND}" -E env "${LEGACY_RUN_ENV}" ${command})
+                endif()
+            endif()
+            execute_process(COMMAND ${command}
+                WORKING_DIRECTORY "${SOURCE_ROOT}"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
+            string(REPLACE "\r" "" outv "${outv}")
+            string(REGEX REPLACE "  Prepared MIR:[^\n]*\n" "" outv "${outv}")
+            if(NOT rc EQUAL 0 OR NOT outv STREQUAL "${expect}")
+                message(FATAL_ERROR "${cell} (rc=${rc}) printed:\n${outv}\nexpected:\n${expect}\n${errv}")
+            endif()
+        endforeach()
+    endforeach()
 endfunction()
 
 # For forms the front end accepts but MIR lowering refuses. The default native

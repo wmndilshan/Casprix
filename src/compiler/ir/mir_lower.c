@@ -47,6 +47,7 @@ void mir_lower_var_set(MirLowerCtx* ctx, const char* name,
     ctx->var_map[ctx->var_map_count].name = name;
     ctx->var_map[ctx->var_map_count].alloca_id = alloca_id;
     ctx->var_map[ctx->var_map_count].slice_len_id = MIR_VALUE_NONE;
+    ctx->var_map[ctx->var_map_count].slice_owner_id = MIR_VALUE_NONE;
     ctx->var_map[ctx->var_map_count].type = type;
     ctx->var_map[ctx->var_map_count].has_array_elem_dt = false;
     ctx->var_map[ctx->var_map_count].array_elem_dt = TYPE_VOID;
@@ -160,6 +161,13 @@ MirType* mir_lower_type(MirLowerCtx* ctx, DataType dt) {
     }
 }
 
+/* Enum values share TYPE_CLASS with objects but are plain 64-bit tags. */
+MirType* mir_lower_named_type(MirLowerCtx* ctx, DataType dt, const char* class_name) {
+    if (dt == TYPE_CLASS && mir_lower_is_enum(ctx, class_name))
+        return mir_type_i64(ctx->module);
+    return mir_lower_type(ctx, dt);
+}
+
 static MirType* lower_type_info(MirLowerCtx* ctx, TypeInfo* info) {
     if (!info) {
         return NULL;
@@ -179,7 +187,7 @@ static MirType* lower_type_info(MirLowerCtx* ctx, TypeInfo* info) {
         return mir_type_array(ctx->module, elem, info->static_size);
     }
 
-    return mir_lower_type(ctx, info->base);
+    return mir_lower_named_type(ctx, info->base, info->type_name);
 }
 
 static MirType* lower_expr_type(MirLowerCtx* ctx, Expr* expr) {
@@ -194,7 +202,7 @@ static MirType* lower_expr_type(MirLowerCtx* ctx, Expr* expr) {
         return info_type;
     }
 
-    return mir_lower_type(ctx, expr->data_type);
+    return mir_lower_named_type(ctx, expr->data_type, expr->class_name);
 }
 
 static bool symbol_is_global_variable(Symbol* symbol) {
@@ -215,7 +223,8 @@ static MirType* lower_symbol_storage_type(MirLowerCtx* ctx, Symbol* symbol) {
         return ctx->module->globals[global_idx].type;
     }
 
-    return mir_lower_type(ctx, symbol->type);
+    return mir_lower_named_type(ctx, symbol->type,
+                                symbol->class_info ? symbol->class_info->name : NULL);
 }
 
 static MirType* lower_declaration_storage_type(MirLowerCtx* ctx,
@@ -239,7 +248,9 @@ static MirType* lower_declaration_storage_type(MirLowerCtx* ctx,
     }
 
     if (!var_type) {
-        var_type = mir_lower_type(ctx, decl->type);
+        const char* class_name = decl->class_name ? decl->class_name
+            : decl->initializer ? decl->initializer->class_name : NULL;
+        var_type = mir_lower_named_type(ctx, decl->type, class_name);
     }
 
     return var_type;
@@ -721,24 +732,92 @@ static bool declares_method(const ClassSymbol* cls, const char* name) {
     return false;
 }
 
-/* Calls are bound statically to the class that declares the method. When a
- * subclass overrides it the object decides, which these backends cannot do. */
-static const char* method_owner(MirLowerCtx* ctx, ClassSymbol* cls, const Expr* object,
-                                const char* name) {
-    ClassSymbol* owner = cls;
-    for (int i = 0; object->type != EXPR_NEW && i < ctx->symtable->count; i++) {
+/* True if an object seen as a `cls` can have its own version of the method. */
+static bool is_overridden_below(MirLowerCtx* ctx, ClassSymbol* cls, const char* name) {
+    for (int i = 0; i < ctx->symtable->count; i++) {
         const Symbol* symbol = ctx->symtable->symbols[i];
         if (symbol->kind == SYMBOL_CLASS && symbol->class_info &&
             is_subclass_of(symbol->class_info, cls) &&
-            declares_method(symbol->class_info, name)) {
-            mir_lower_error(ctx, "'%s.%s' is overridden in '%s'; virtual dispatch is not "
-                            "supported by the MIR backends", cls->name, name,
-                            symbol->class_info->name);
-            break;
-        }
+            declares_method(symbol->class_info, name))
+            return true;
     }
-    while (owner && !declares_method(owner, name)) owner = owner->parent;
-    return owner ? owner->name : cls->name;
+    return false;
+}
+
+static const char* method_symbol(MirLowerCtx* ctx, const char* class_name, const char* name) {
+    size_t length = strlen(class_name) + strlen(name) + 2;
+    char* symbol = (char*)mir_arena_alloc(ctx->module->arena, length);
+    snprintf(symbol, length, "%s_%s", class_name, name);
+    return symbol;
+}
+
+/* Calls a method on an object that is already evaluated. The receiver is lent
+ * to the method, never transferred. With `dispatch` the object's own class
+ * picks the implementation; otherwise it is the one `cls` has. */
+static MirValueId lower_method_call(MirLowerCtx* ctx, Expr* expr, MirValueId self,
+                                    ClassSymbol* cls, const char* class_name, const char* name,
+                                    Expr** arguments, int arg_count, bool dispatch) {
+    ClassSymbol* owner = NULL;
+    MethodSymbol* method = cls ? find_method_owner(cls, name, &owner) : NULL;
+    MirCallSig sig = method_signature(method);
+    MirType* result = mir_lower_named_type(ctx, expr->data_type, expr->class_name);
+    MirCallArgs args;
+    MirValueId value;
+
+    mir_lower_call_args(ctx, arguments, arg_count, &sig, 1, &args);
+    args.args[0] = self;
+    if (dispatch && method && method->vtable_index >= 0) {
+        MirType** params = (MirType**)mir_arena_alloc(ctx->module->arena,
+                                                      (size_t)args.count * sizeof(MirType*));
+        /* The parameter slots of the declared method; overrides have the same. */
+        for (int i = 0; i < args.count; i++)
+            params[i] = mir_function_value_type(ctx->builder.func, args.args[i]);
+        value = mir_build_call_indirect(&ctx->builder,
+            mir_build_method_addr(&ctx->builder, self, method->vtable_index,
+                                  mir_type_func(ctx->module, result, params, args.count)),
+            args.args, args.count, result);
+    } else {
+        value = mir_build_call(&ctx->builder,
+            method_symbol(ctx, owner ? owner->name : class_name, name),
+            args.args, args.count, result);
+    }
+    mir_lower_release_temps(ctx, &args);
+    return value;
+}
+
+static MirValueId lower_this(MirLowerCtx* ctx) {
+    MirType* type = NULL;
+    MirValueId slot = mir_lower_var_get(ctx, "this", &type);
+    if (slot == MIR_VALUE_NONE) return MIR_VALUE_NONE;
+    return mir_build_load(&ctx->builder, slot,
+        type ? type : mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+}
+
+/* `super` is `this` with members looked up from the parent class. The method is
+ * fixed: calling back through the object would reach the override again. */
+static MirValueId lower_super(MirLowerCtx* ctx, Expr* expr) {
+    SuperExpr* super_expr = &expr->as.super_expr;
+    ClassSymbol* owner = super_expr->owner_class && ctx->symtable
+        ? lookup_class(ctx->symtable, super_expr->owner_class) : NULL;
+    MirValueId self = lower_this(ctx);
+    FieldSymbol* field;
+    if (!owner || self == MIR_VALUE_NONE) {
+        mir_lower_error(ctx, "'super.%s' is not reachable from this function",
+                        super_expr->member_name);
+        return mir_build_const_int(&ctx->builder, 0, mir_type_i64(ctx->module));
+    }
+    if (super_expr->is_method_call)
+        return lower_method_call(ctx, expr, self, owner, owner->name, super_expr->member_name,
+                                 super_expr->arguments, super_expr->arg_count, false);
+    field = find_field(owner, super_expr->member_name);
+    if (!field || field->offset < 0) {
+        mir_lower_error(ctx, "cannot locate field '%s' of '%s'", super_expr->member_name,
+                        owner->name);
+        return self;
+    }
+    return mir_build_load(&ctx->builder,
+        mir_build_get_field_ptr(&ctx->builder, self, field->offset / 8),
+        mir_lower_named_type(ctx, expr->data_type, expr->class_name));
 }
 
 static MirValueId lower_member_access(MirLowerCtx* ctx, Expr* expr) {
@@ -747,32 +826,27 @@ static MirValueId lower_member_access(MirLowerCtx* ctx, Expr* expr) {
     if (ma->object->data_type == TYPE_STRBUF) return mir_lower_strbuf_method(ctx, expr);
 
     if (ma->is_method_call) {
-        const char* resolved_class = lower_object_class_name(ma->object);
-        const char* class_name = resolved_class ? resolved_class : "Object";
-        ClassSymbol* cls = (ctx->symtable && resolved_class)
-            ? lookup_class(ctx->symtable, resolved_class) : NULL;
-        if (cls) class_name = method_owner(ctx, cls, ma->object, ma->member_name);
-        MirCallSig sig = method_signature(cls ? find_method(cls, ma->member_name) : NULL);
-        MirCallArgs args;
+        const char* class_name = lower_object_class_name(ma->object);
+        ClassSymbol* cls = ctx->symtable && class_name
+            ? lookup_class(ctx->symtable, class_name) : NULL;
+        /* The class of a new object is known; nothing else has to be looked up. */
+        bool dispatch = cls && ma->object->type != EXPR_NEW &&
+                        is_overridden_below(ctx, cls, ma->member_name);
+        MirValueId self;
         MirValueId result;
-        char mangled[256];
-
-        /* The receiver is lent to the method, never transferred. */
-        MirValueId self = mir_lower_expr(ctx, ma->object);
-        bool held = mir_lower_hold(ctx, ma->object, self);
-        mir_lower_call_args(ctx, ma->arguments, ma->arg_count, &sig, 1, &args);
-        args.args[0] = self;
-        snprintf(mangled, sizeof(mangled), "%s_%s", class_name, ma->member_name);
-        result = mir_build_call(&ctx->builder, mangled, args.args, args.count,
-                                mir_lower_type(ctx, expr->data_type));
-        mir_lower_release_temps(ctx, &args);
+        bool held;
+        if (!class_name) class_name = "Object";
+        self = mir_lower_expr(ctx, ma->object);
+        held = mir_lower_hold(ctx, ma->object, self);
+        result = lower_method_call(ctx, expr, self, cls, class_name, ma->member_name,
+                                   ma->arguments, ma->arg_count, dispatch);
         if (held) mir_build_arc_release(&ctx->builder, self);
         return result;
     } else {
         /* Field access in expression position yields the field value. */
         MirValueId object = mir_lower_expr(ctx, ma->object);
         MirValueId field_ptr = lower_field_ptr(ctx, ma->object, object, ma->member_name);
-        MirType* field_type = mir_lower_type(ctx, expr->data_type);
+        MirType* field_type = mir_lower_named_type(ctx, expr->data_type, expr->class_name);
         MirValueId value = mir_build_load(&ctx->builder, field_ptr, field_type);
         if (mir_lower_expr_transfers_fresh_arc(ctx, ma->object)) {
             if (mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name))
@@ -860,12 +934,14 @@ static bool expr_heap_array_elem_type(MirLowerCtx* ctx, Expr* expr, DataType* ou
 }
 
 static MirType* heap_array_data_ptr_type(MirLowerCtx* ctx, Expr* arr_expr,
-                                         DataType fallback_dt) {
+                                         DataType fallback_dt, const char* class_name) {
     DataType elem_dt = fallback_dt;
     if (expr_heap_array_elem_type(ctx, arr_expr, &elem_dt) &&
         mir_lower_scalar_elem_type(elem_dt)) {
         return mir_type_ptr(ctx->module, mir_lower_type(ctx, elem_dt));
     }
+    if (elem_dt == TYPE_CLASS && mir_lower_is_enum(ctx, class_name))
+        return mir_type_ptr(ctx->module, mir_type_i64(ctx->module));
     /* Say that managed elements are pointers. The array may come from anywhere,
      * so a backend cannot find the stride by looking for its allocation. */
     if (mir_lower_type_is_arc_class(ctx, elem_dt, NULL))
@@ -1003,76 +1079,126 @@ static MirValueId static_array_length(MirLowerCtx* ctx, const Expr* array) {
                                mir_type_i64(ctx->module));
 }
 
-MirValueId mir_lower_slice_expr(MirLowerCtx* ctx, Expr* expr,
-                                   MirValueId* out_len) {
+/* The address of one element, bounds checked, and the heap array object it is
+ * in, if any (see MirSlice). */
+typedef struct {
+    MirValueId ptr;
+    MirValueId object;
+    Expr* array;
+} MirElement;
+
+static MirElement lower_element_place(MirLowerCtx* ctx, Expr* array, MirValueId index,
+                                      DataType elem_dt, const char* class_name) {
+    MirElement place = { MIR_VALUE_NONE, MIR_VALUE_NONE, NULL };
+    MirValueId base;
+    if (array->data_type == TYPE_SLICE) {
+        MirSlice slice = mir_lower_slice_value(ctx, array);
+        base = slice.data;
+        place.object = slice.object;
+        place.array = slice.array;
+        if (slice.length != MIR_VALUE_NONE)
+            emit_slice_bounds_check(ctx, index, slice.length);
+        else
+            mir_lower_error(ctx, "index into a slice with unknown length");
+    } else {
+        base = mir_lower_expr(ctx, array);
+        if (index_uses_length_slot(array->data_type)) {
+            place.object = base;
+            place.array = array;
+            emit_array_bounds_check(ctx, base, index);
+            base = mir_build_get_field_ptr_typed(&ctx->builder, base, 2,
+                heap_array_data_ptr_type(ctx, array, elem_dt, class_name));
+        }
+    }
+    place.ptr = mir_build_get_elem_ptr(&ctx->builder, base, index);
+    return place;
+}
+
+Expr* mir_lower_slice_base(Expr* expr) {
+    while (mir_lower_expr_is_slice_range(expr)) expr = expr->as.index.array;
+    return expr;
+}
+
+static MirValueId slice_owner_slot(MirLowerCtx* ctx, const char* name) {
+    for (int i = ctx->var_map_count - 1; i >= 0; i--)
+        if (strcmp(ctx->var_map[i].name, name) == 0) return ctx->var_map[i].slice_owner_id;
+    return MIR_VALUE_NONE;
+}
+
+MirSlice mir_lower_slice_value(MirLowerCtx* ctx, Expr* expr) {
+    MirSlice slice = { MIR_VALUE_NONE, MIR_VALUE_NONE, MIR_VALUE_NONE, NULL };
+    if (mir_lower_expr_is_slice_range(expr)) return mir_lower_slice_expr(ctx, expr);
+    slice.data = mir_lower_expr(ctx, expr);
+    if (expr->type == EXPR_VARIABLE && expr->as.variable.name) {
+        MirValueId len = mir_lower_var_get_slice_len(ctx, expr->as.variable.name);
+        MirValueId owner = slice_owner_slot(ctx, expr->as.variable.name);
+        if (len != MIR_VALUE_NONE)
+            slice.length = mir_build_load(&ctx->builder, len, mir_type_i64(ctx->module));
+        if (owner != MIR_VALUE_NONE) {
+            slice.object = mir_build_load(&ctx->builder, owner,
+                mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+            slice.array = expr;
+        }
+    }
+    return slice;
+}
+
+MirSlice mir_lower_slice_expr(MirLowerCtx* ctx, Expr* expr) {
     IndexExpr* idx = &expr->as.index;
-    MirValueId base = mir_lower_expr(ctx, idx->array);
-    MirValueId start = mir_lower_expr(ctx, idx->index->as.binary.left);
-    MirValueId end = mir_lower_expr(ctx, idx->index->as.binary.right);
-    int32_t inclusive = (idx->index->as.binary.operator == TOKEN_RANGE_INCLUSIVE) ? 1 : 0;
-    MirValueId slen = MIR_VALUE_NONE;
+    MirSlice slice = { MIR_VALUE_NONE, MIR_VALUE_NONE, MIR_VALUE_NONE, NULL };
     MirType* ptr_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
     MirType* i64_ty = mir_type_i64(ctx->module);
+    int32_t inclusive = (idx->index->as.binary.operator == TOKEN_RANGE_INCLUSIVE) ? 1 : 0;
+    /* The bounds first: a call in them may replace the array being sliced. */
+    MirValueId start = mir_lower_expr(ctx, idx->index->as.binary.left);
+    MirValueId end = mir_lower_expr(ctx, idx->index->as.binary.right);
+    MirValueId parent_len = MIR_VALUE_NONE;
 
-    if (idx->array->data_type == TYPE_STATIC_ARRAY) {
-        MirValueId plen = static_array_length(ctx, idx->array);
-        if (plen == MIR_VALUE_NONE) {
-            mir_lower_error(ctx, "slice of a stack array with unknown length");
-            return base;
+    if (idx->array->data_type == TYPE_SLICE) {
+        slice = mir_lower_slice_value(ctx, idx->array);
+        parent_len = slice.length;
+    } else {
+        slice.data = mir_lower_expr(ctx, idx->array);
+        if (idx->array->data_type == TYPE_STATIC_ARRAY) {
+            parent_len = static_array_length(ctx, idx->array);
+        } else if (index_uses_length_slot(idx->array->data_type)) {
+            slice.object = slice.data;
+            slice.array = idx->array;
         }
-        slen = emit_slice_range_check_fn(ctx, "casprix_native_slice_subrange_check",
-                                         i64_ty, plen, start, end, inclusive);
-    } else if (idx->array->data_type == TYPE_SLICE &&
-               idx->array->type == EXPR_VARIABLE &&
-               idx->array->as.variable.name) {
-        MirValueId plen_slot = mir_lower_var_get_slice_len(ctx, idx->array->as.variable.name);
-        if (plen_slot != MIR_VALUE_NONE) {
-            MirValueId plen = mir_build_load(&ctx->builder, plen_slot, i64_ty);
-            slen = emit_slice_range_check_fn(ctx, "casprix_native_slice_subrange_check",
-                                             i64_ty, plen, start, end, inclusive);
-        }
-    } else if (index_uses_length_slot(idx->array->data_type)) {
-        slen = emit_slice_range_check_fn(ctx, "casprix_native_slice_range_check",
-                                         ptr_ty, base, start, end, inclusive);
-        MirType* data_ptr_ty = heap_array_data_ptr_type(ctx, idx->array, TYPE_INT);
-        base = mir_build_get_field_ptr_typed(&ctx->builder, base, 2, data_ptr_ty);
     }
-    if (out_len) *out_len = slen;
-    return mir_build_get_elem_ptr(&ctx->builder, base, start);
+
+    if (slice.object != MIR_VALUE_NONE && parent_len == MIR_VALUE_NONE) {
+        slice.length = emit_slice_range_check_fn(ctx, "casprix_native_slice_range_check",
+                                                 ptr_ty, slice.object, start, end, inclusive);
+        slice.data = mir_build_get_field_ptr_typed(&ctx->builder, slice.object, 2,
+            heap_array_data_ptr_type(ctx, idx->array, TYPE_INT, expr->class_name));
+    } else if (parent_len != MIR_VALUE_NONE) {
+        slice.length = emit_slice_range_check_fn(ctx, "casprix_native_slice_subrange_check",
+                                                 i64_ty, parent_len, start, end, inclusive);
+    } else {
+        mir_lower_error(ctx, "slice of a sequence with unknown length");
+    }
+    slice.data = mir_build_get_elem_ptr(&ctx->builder, slice.data, start);
+    return slice;
 }
 
 static MirValueId lower_index(MirLowerCtx* ctx, Expr* expr) {
     IndexExpr* idx = &expr->as.index;
     if (mir_lower_expr_is_slice_range(expr)) {
-        /* MIR represents slices as a pointer to their first element. The
-         * source array owns the backing storage for the expression lifetime. */
-        return mir_lower_slice_expr(ctx, expr, NULL);
+        /* Without its length a slice is only a pointer to its first element. */
+        return mir_lower_slice_expr(ctx, expr).data;
     }
     /* The index first: a call in it may replace the array being read. */
     MirValueId index = mir_lower_expr(ctx, idx->index);
-    MirValueId array_obj = mir_lower_expr(ctx, idx->array);
-    MirValueId base = array_obj;
-    MirType* elem_type = mir_lower_type(ctx, expr->data_type);
-    if (idx->array->data_type == TYPE_SLICE &&
-        idx->array->type == EXPR_VARIABLE &&
-        idx->array->as.variable.name) {
-        MirValueId slen_slot = mir_lower_var_get_slice_len(ctx, idx->array->as.variable.name);
-        if (slen_slot != MIR_VALUE_NONE) {
-            MirValueId slen = mir_build_load(&ctx->builder, slen_slot, mir_type_i64(ctx->module));
-            emit_slice_bounds_check(ctx, index, slen);
-        }
-    } else if (index_uses_length_slot(idx->array->data_type)) {
-        emit_array_bounds_check(ctx, base, index);
-        MirType* data_ptr_ty = heap_array_data_ptr_type(ctx, idx->array, expr->data_type);
-        base = mir_build_get_field_ptr_typed(&ctx->builder, base, 2, data_ptr_ty);
-    }
-    MirValueId elem_ptr = mir_build_get_elem_ptr(&ctx->builder, base, index);
-    MirValueId elem = mir_build_load(&ctx->builder, elem_ptr, elem_type);
-    if (mir_lower_expr_transfers_fresh_arc(ctx, idx->array)) {
+    MirElement place = lower_element_place(ctx, idx->array, index, expr->data_type,
+                                           expr->class_name);
+    MirValueId elem = mir_build_load(&ctx->builder, place.ptr,
+                                     mir_lower_named_type(ctx, expr->data_type, expr->class_name));
+    if (place.array && mir_lower_expr_transfers_fresh_arc(ctx, place.array)) {
         /* The array is a temporary. Keep a managed element alive past it. */
         if (mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name))
             mir_build_arc_retain(&ctx->builder, elem);
-        mir_lower_release_if_fresh(ctx, idx->array, array_obj);
+        mir_lower_release_if_fresh(ctx, place.array, place.object);
     }
     return elem;
 }
@@ -1103,7 +1229,9 @@ static MirValueId lower_array_literal(MirLowerCtx* ctx, Expr* expr) {
     int32_t elem_size = is_managed ? 8 : heap_array_elem_size(elem_dt);
     MirType* elem_mir_ty = (!is_managed && mir_lower_scalar_elem_type(elem_dt))
         ? mir_lower_type(ctx, elem_dt)
-        : mir_type_i8(ctx->module);
+        : (!is_managed && elem_dt == TYPE_CLASS && count > 0)
+            ? mir_type_i64(ctx->module) /* enum values */
+            : mir_type_i8(ctx->module);
     MirType* data_ptr_ty = mir_type_ptr(ctx->module, elem_mir_ty);
     /* Offset 0: runtime metadata pointer.
      * Offset 8 (field 1): int64 element count.
@@ -1196,26 +1324,52 @@ static int* class_managed_offsets(MirLowerCtx* ctx, const char* class_name, int*
     return offsets;
 }
 
+static bool has_subclass(MirLowerCtx* ctx, ClassSymbol* cls) {
+    for (int i = 0; i < ctx->symtable->count; i++) {
+        const Symbol* symbol = ctx->symtable->symbols[i];
+        if (symbol->kind == SYMBOL_CLASS && symbol->class_info &&
+            symbol->class_info->parent == cls)
+            return true;
+    }
+    return false;
+}
+
+/* The module's description of a class: object layout and method table. A class
+ * outside any hierarchy is only ever called directly and needs no table. */
+static const MirClass* class_type(MirLowerCtx* ctx, const char* name) {
+    ClassSymbol* cls = ctx->symtable && name ? lookup_class(ctx->symtable, name) : NULL;
+    MirClass* type;
+    bool is_new;
+    if (!cls || cls->instance_size <= 0) return NULL;
+    type = mir_module_class(ctx->module, name, &is_new);
+    if (!type || !is_new) return type;
+
+    type->size = cls->instance_size < 16 ? 16 : cls->instance_size;
+    type->managed_offsets = class_managed_offsets(ctx, name, &type->managed_count);
+    if (!cls->parent && !has_subclass(ctx, cls)) return type;
+    type->method_count = class_vtable_size(cls);
+    type->methods = (const char**)mir_arena_alloc(ctx->module->arena,
+        (size_t)(type->method_count + 1) * sizeof(const char*));
+    for (int slot = 0; slot < type->method_count; slot++) {
+        ClassSymbol* owner = NULL;
+        MethodSymbol* method = class_vtable_method(cls, slot, &owner);
+        type->methods[slot] = method && !method->is_abstract
+            ? method_symbol(ctx, owner->name, method->name) : NULL;
+    }
+    return type;
+}
+
 static MirValueId lower_new(MirLowerCtx* ctx, Expr* expr) {
     NewExpr* ne = &expr->as.new_expr;
 
-    /* Use the real instance size from the class layout (8-byte object header
-     * + 8 bytes per field, per add_class/add_field_to_class). Falling back to
-     * a fixed 64 bytes silently corrupted memory for classes with 8+ fields;
-     * keep 64 only as a floor when the class symbol is unavailable. */
-    int obj_size = 64;
-    if (ctx->symtable) {
-        ClassSymbol* cs = lookup_class(ctx->symtable, ne->class_name);
-        if (cs && cs->instance_size > 0) {
-            obj_size = cs->instance_size < 16 ? 16 : cs->instance_size;
-        }
+    const MirClass* type = class_type(ctx, ne->class_name);
+    MirValueId obj;
+    if (!type) {
+        mir_lower_error(ctx, "class '%s' has no known layout", ne->class_name);
+        return mir_build_const_null(&ctx->builder,
+                                    mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
     }
-
-    int managed_count = 0;
-    int* managed_offsets = class_managed_offsets(ctx, ne->class_name, &managed_count);
-
-    MirValueId obj = mir_build_obj_alloc_ex(&ctx->builder, ne->class_name, obj_size,
-                                            managed_offsets, managed_count);
+    obj = mir_build_new(&ctx->builder, type);
     const char* ctor_method_name = find_constructor_method_name(ctx, ne->class_name);
 
     /* Call constructor if args present */
@@ -1254,28 +1408,27 @@ MirValueId mir_lower_expr(MirLowerCtx* ctx, Expr* expr) {
         case EXPR_NEW:           return lower_new(ctx, expr);
         case EXPR_LAMBDA:        return mir_lower_lambda(ctx, expr);
         case EXPR_ARRAY_LITERAL: return lower_array_literal(ctx, expr);
-        case EXPR_THIS: {
-            MirType* this_type = NULL;
-            MirValueId this_alloca = mir_lower_var_get(ctx, "this", &this_type);
-            if (this_alloca == MIR_VALUE_NONE) {
-                return MIR_VALUE_NONE;
-            }
-            return mir_build_load(&ctx->builder, this_alloca,
-                                  this_type ? this_type : mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
-        }
+        case EXPR_THIS:  return lower_this(ctx);
+        case EXPR_SUPER: return lower_super(ctx, expr);
         case EXPR_STATIC_ACCESS: {
             StaticAccessExpr* sa = &expr->as.static_access;
             if (sa->is_method_call) {
                 ClassSymbol* cls = ctx->symtable
                     ? lookup_class(ctx->symtable, sa->class_name) : NULL;
-                MirCallSig sig = method_signature(cls ? find_method(cls, sa->member_name) : NULL);
+                ClassSymbol* owner = NULL;
+                MethodSymbol* method = cls
+                    ? find_method_owner(cls, sa->member_name, &owner) : NULL;
+                MirCallSig sig = method_signature(method);
                 MirCallArgs args;
-                char mangled[256];
                 mir_lower_call_args(ctx, sa->arguments, sa->arg_count, &sig, 0, &args);
-                snprintf(mangled, sizeof(mangled), "%s_%s", sa->class_name, sa->member_name);
-                return mir_build_call(&ctx->builder, mangled, args.args, args.count,
-                                     mir_lower_type(ctx, expr->data_type));
+                MirValueId value = mir_build_call(&ctx->builder,
+                    method_symbol(ctx, owner ? owner->name : sa->class_name, sa->member_name),
+                    args.args, args.count,
+                    mir_lower_named_type(ctx, expr->data_type, expr->class_name));
+                mir_lower_release_temps(ctx, &args);
+                return value;
             }
+            mir_lower_error(ctx, "static fields are not supported by the MIR backends");
             return mir_build_const_int(&ctx->builder, 0, mir_type_i64(ctx->module));
         }
         case EXPR_AWAIT: {
@@ -1286,8 +1439,7 @@ MirValueId mir_lower_expr(MirLowerCtx* ctx, Expr* expr) {
             return result;
         }
         default:
-            mir_lower_error(ctx, "%s is not supported by the MIR backends",
-                            expr->type == EXPR_SUPER ? "'super'" : "this expression");
+            mir_lower_error(ctx, "this expression is not supported by the MIR backends");
             return mir_build_const_int(&ctx->builder, 0, mir_type_i64(ctx->module));
     }
 }
@@ -1335,6 +1487,68 @@ static void lower_static_array_store(MirLowerCtx* ctx, MirValueId slot,
     mir_lower_error(ctx, "unsupported stack array initializer");
 }
 
+/* True if the array a slice points into belongs to a local array variable.
+ * Semantic analysis then keeps the variable unchanged while the slice lives. */
+static bool local_variable_owns(MirLowerCtx* ctx, const Expr* array) {
+    return array->type == EXPR_VARIABLE && array->data_type != TYPE_SLICE &&
+           !array->as.variable.is_move &&
+           mir_lower_var_get(ctx, array->as.variable.name, NULL) != MIR_VALUE_NONE;
+}
+
+/* Bind a slice variable. Unless a local variable is known to keep the array
+ * alive (a temporary or a field does not), the slice variable owns it too. */
+static void lower_slice_declaration(MirLowerCtx* ctx, DeclarationStmt* decl,
+                                    MirValueId data_slot) {
+    MirType* ptr_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
+    MirValueId len_slot = mir_build_alloca(&ctx->builder, mir_type_i64(ctx->module));
+    MirSlice slice = { MIR_VALUE_NONE, MIR_VALUE_NONE, MIR_VALUE_NONE, NULL };
+    MirValueId owner_slot;
+    if (decl->initializer) {
+        slice = mir_lower_slice_value(ctx, decl->initializer);
+        mir_build_store(&ctx->builder, data_slot, slice.data);
+        if (slice.length != MIR_VALUE_NONE)
+            mir_build_store(&ctx->builder, len_slot, slice.length);
+    }
+    mir_lower_var_set_slice_len(ctx, data_slot, len_slot);
+    if (!decl->is_mutable && decl->initializer &&
+        (slice.object == MIR_VALUE_NONE || local_variable_owns(ctx, slice.array)))
+        return;
+
+    owner_slot = mir_build_alloca(&ctx->builder, ptr_ty);
+    if (slice.object == MIR_VALUE_NONE)
+        slice.object = mir_build_const_null(&ctx->builder, ptr_ty);
+    else if (!mir_lower_expr_transfers_fresh_arc(ctx, slice.array))
+        mir_build_arc_retain(&ctx->builder, slice.object);
+    mir_build_store(&ctx->builder, owner_slot, slice.object);
+    mir_lower_own_slot(ctx, owner_slot);
+    for (int i = ctx->var_map_count - 1; i >= 0; i--) {
+        if (ctx->var_map[i].alloca_id == data_slot) {
+            ctx->var_map[i].slice_owner_id = owner_slot;
+            break;
+        }
+    }
+}
+
+static void lower_slice_assignment(MirLowerCtx* ctx, const char* name, MirValueId data_slot,
+                                   Expr* value) {
+    MirSlice slice = mir_lower_slice_value(ctx, value);
+    MirValueId len_slot = mir_lower_var_get_slice_len(ctx, name);
+    MirValueId owner_slot = slice_owner_slot(ctx, name);
+    mir_build_store(&ctx->builder, data_slot, slice.data);
+    if (slice.length != MIR_VALUE_NONE && len_slot != MIR_VALUE_NONE)
+        mir_build_store(&ctx->builder, len_slot, slice.length);
+    if (owner_slot != MIR_VALUE_NONE) {
+        bool owned = slice.array && mir_lower_expr_transfers_fresh_arc(ctx, slice.array);
+        if (slice.object == MIR_VALUE_NONE)
+            slice.object = mir_build_const_null(&ctx->builder,
+                mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+        mir_lower_store_arc_owned(ctx, owner_slot, slice.object, owned);
+    } else if (slice.object != MIR_VALUE_NONE && !local_variable_owns(ctx, slice.array)) {
+        mir_lower_error(ctx, "slice parameter '%s' cannot keep this array alive; "
+                        "use a new variable", name);
+    }
+}
+
 static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
     DeclarationStmt* decl = &stmt->as.declaration;
     Symbol* symbol = NULL;
@@ -1356,6 +1570,10 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
 
     if (ctx->lowering_toplevel && ctx->arc_scope_depth == 0) {
         MirValueId global_ptr = lower_global_addr(ctx, decl->name, var_type, decl->is_const);
+        if (decl->type == TYPE_SLICE) {
+            mir_lower_error(ctx, "module-level slice variable '%s' is not supported", decl->name);
+            return;
+        }
         if (decl->initializer) {
             MirValueId init_val = mir_lower_expr(ctx, decl->initializer);
             if (mir_lower_type_is_arc_class(ctx, decl->type, decl->class_name)) {
@@ -1383,10 +1601,9 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
         return;
     }
 
-    MirValueId slice_len_slot = MIR_VALUE_NONE;
     if (decl->type == TYPE_SLICE) {
-        slice_len_slot = mir_build_alloca(&ctx->builder, mir_type_i64(ctx->module));
-        mir_lower_var_set_slice_len(ctx, alloca_id, slice_len_slot);
+        lower_slice_declaration(ctx, decl, alloca_id);
+        return;
     }
 
     {
@@ -1396,10 +1613,7 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
         }
 
         if (decl->initializer) {
-            MirValueId slen_val = MIR_VALUE_NONE;
-            MirValueId init_val = (decl->type == TYPE_SLICE && mir_lower_expr_is_slice_range(decl->initializer))
-                ? mir_lower_slice_expr(ctx, decl->initializer, &slen_val)
-                : mir_lower_expr(ctx, decl->initializer);
+            MirValueId init_val = mir_lower_expr(ctx, decl->initializer);
             if (arc) {
                 bool fresh = mir_lower_expr_transfers_fresh_arc(ctx, decl->initializer);
                 if (!fresh) mir_build_arc_retain(&ctx->builder, init_val);
@@ -1408,21 +1622,6 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
                 mir_build_store(&ctx->builder, alloca_id,
                                 coerce_int_width(ctx, init_val, var_type));
             }
-            if (slice_len_slot != MIR_VALUE_NONE) {
-                if (slen_val == MIR_VALUE_NONE &&
-                    decl->initializer->type == EXPR_VARIABLE &&
-                    decl->initializer->as.variable.name) {
-                    MirValueId src_len = mir_lower_var_get_slice_len(ctx,
-                                                               decl->initializer->as.variable.name);
-                    if (src_len != MIR_VALUE_NONE) {
-                        slen_val = mir_build_load(&ctx->builder, src_len,
-                                                  mir_type_i64(ctx->module));
-                    }
-                }
-                if (slen_val != MIR_VALUE_NONE) {
-                    mir_build_store(&ctx->builder, slice_len_slot, slen_val);
-                }
-            }
         } else if (arc) {
             /* Conditional init: start as null so path-agnostic releases are safe. */
             MirValueId cleared = mir_build_const_null(&ctx->builder,
@@ -1430,6 +1629,21 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
             mir_build_store(&ctx->builder, alloca_id, cleared);
         }
     }
+}
+
+/* Lower the value of a field or element store. It is evaluated before the
+ * place it goes to; when evaluating that place may run code, a borrowed value
+ * is retained first, because that code could release it. */
+static MirValueId lower_stored_value(MirLowerCtx* ctx, Expr* value_expr, bool place_may_call,
+                                     bool* owned) {
+    MirValueId value = mir_lower_expr(ctx, value_expr);
+    *owned = mir_lower_expr_transfers_fresh_arc(ctx, value_expr);
+    if (!*owned && place_may_call &&
+        mir_lower_type_is_arc_class(ctx, value_expr->data_type, value_expr->class_name)) {
+        mir_build_arc_retain(&ctx->builder, value);
+        *owned = true;
+    }
+    return value;
 }
 
 static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
@@ -1442,11 +1656,12 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
             lower_static_array_store(ctx, alloca_id, var_type, assign->value);
             return;
         }
-        MirValueId slen_slot = mir_lower_var_get_slice_len(ctx, assign->target->as.variable.name);
-        MirValueId slen_val = MIR_VALUE_NONE;
-        MirValueId value = (slen_slot != MIR_VALUE_NONE && mir_lower_expr_is_slice_range(assign->value))
-            ? mir_lower_slice_expr(ctx, assign->value, &slen_val)
-            : mir_lower_expr(ctx, assign->value);
+        if (alloca_id != MIR_VALUE_NONE && assign->target->data_type == TYPE_SLICE) {
+            lower_slice_assignment(ctx, assign->target->as.variable.name, alloca_id,
+                                   assign->value);
+            return;
+        }
+        MirValueId value = mir_lower_expr(ctx, assign->value);
         if (alloca_id != MIR_VALUE_NONE) {
             if (mir_lower_slot_is_owned(ctx, alloca_id)) {
                 mir_lower_store_arc_owned(ctx, alloca_id, value,
@@ -1454,21 +1669,6 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
             } else {
                 mir_build_store(&ctx->builder, alloca_id,
                                 coerce_int_width(ctx, value, var_type));
-            }
-            if (slen_slot != MIR_VALUE_NONE) {
-                if (slen_val == MIR_VALUE_NONE &&
-                    assign->value && assign->value->type == EXPR_VARIABLE &&
-                    assign->value->as.variable.name) {
-                    MirValueId src_len = mir_lower_var_get_slice_len(ctx,
-                                                               assign->value->as.variable.name);
-                    if (src_len != MIR_VALUE_NONE) {
-                        slen_val = mir_build_load(&ctx->builder, src_len,
-                                                  mir_type_i64(ctx->module));
-                    }
-                }
-                if (slen_val != MIR_VALUE_NONE) {
-                    mir_build_store(&ctx->builder, slen_slot, slen_val);
-                }
             }
             DataType rhs_elem_dt = TYPE_VOID;
             if (assign->value &&
@@ -1499,47 +1699,36 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
          * a managed class; otherwise this is a plain store. */
         /* The value first: nothing may run between locating the field and
          * writing it. */
-        MirValueId value = mir_lower_expr(ctx, assign->value);
         Expr* owner = assign->target->as.member.object;
+        bool value_owned;
+        MirValueId value = lower_stored_value(ctx, assign->value,
+                                              mir_lower_expr_may_call(owner), &value_owned);
         MirValueId object = mir_lower_expr(ctx, owner);
         MirValueId field_ptr = lower_field_ptr(ctx, owner, object,
                                                assign->target->as.member.member_name);
         DataType field_dt = assign->target->data_type;
         const char* field_class = assign->target->class_name;
         if (mir_lower_type_is_arc_class(ctx, field_dt, field_class)) {
-            mir_lower_store_arc_owned(ctx, field_ptr, value,
-                                      mir_lower_expr_transfers_fresh_arc(ctx, assign->value));
+            mir_lower_store_arc_owned(ctx, field_ptr, value, value_owned);
         } else {
             mir_build_store(&ctx->builder, field_ptr,
-                            coerce_int_width(ctx, value, mir_lower_type(ctx, field_dt)));
+                            coerce_int_width(ctx, value, mir_lower_named_type(ctx, field_dt, field_class)));
         }
+        /* An owner that is a temporary dies with the statement. */
+        mir_lower_release_if_fresh(ctx, owner, object);
     } else if (assign->target->type == EXPR_INDEX) {
         /* Array element assignment: arr[i] = value */
         Expr* arr_expr = assign->target->as.index.array;
-        MirValueId value = mir_lower_expr(ctx, assign->value);
+        bool value_owned;
+        MirValueId value = lower_stored_value(ctx, assign->value,
+                                              mir_lower_expr_may_call(assign->target), &value_owned);
         MirValueId idx = mir_lower_expr(ctx, assign->target->as.index.index);
-        MirValueId base = mir_lower_expr(ctx, arr_expr);
         DataType elem_dt = assign->target->data_type;
         const char* elem_class = assign->target->class_name;
-        if (assign->target->as.index.array->data_type == TYPE_SLICE &&
-            assign->target->as.index.array->type == EXPR_VARIABLE &&
-            assign->target->as.index.array->as.variable.name) {
-            MirValueId slen_slot = mir_lower_var_get_slice_len(ctx,
-                assign->target->as.index.array->as.variable.name);
-            if (slen_slot != MIR_VALUE_NONE) {
-                MirValueId slen = mir_build_load(&ctx->builder, slen_slot,
-                                                 mir_type_i64(ctx->module));
-                emit_slice_bounds_check(ctx, idx, slen);
-            }
-        } else if (index_uses_length_slot(arr_expr->data_type)) {
-            emit_array_bounds_check(ctx, base, idx);
-            MirType* data_ptr_ty = heap_array_data_ptr_type(ctx, arr_expr, elem_dt);
-            base = mir_build_get_field_ptr_typed(&ctx->builder, base, 2, data_ptr_ty);
-        }
-        MirValueId elem_ptr = mir_build_get_elem_ptr(&ctx->builder, base, idx);
+        MirElement place = lower_element_place(ctx, arr_expr, idx, elem_dt, elem_class);
+        MirValueId elem_ptr = place.ptr;
         if (mir_lower_type_is_arc_class(ctx, elem_dt, elem_class)) {
-            mir_lower_store_arc_owned(ctx, elem_ptr, value,
-                                      mir_lower_expr_transfers_fresh_arc(ctx, assign->value));
+            mir_lower_store_arc_owned(ctx, elem_ptr, value, value_owned);
         } else {
             DataType resolved_dt = elem_dt;
             if (index_uses_length_slot(arr_expr->data_type) &&
@@ -1547,10 +1736,15 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
                 mir_lower_scalar_elem_type(resolved_dt)) {
                 value = coerce_int_width(ctx, value, mir_lower_type(ctx, resolved_dt));
             } else {
-                value = coerce_int_width(ctx, value, mir_lower_type(ctx, elem_dt));
+                value = coerce_int_width(ctx, value,
+                                         mir_lower_named_type(ctx, elem_dt, elem_class));
             }
             mir_build_store(&ctx->builder, elem_ptr, value);
         }
+        /* An array that is a temporary dies with the statement. */
+        mir_lower_release_if_fresh(ctx, place.array, place.object);
+    } else {
+        mir_lower_error(ctx, "assignment to this expression is not supported by the MIR backends");
     }
 }
 
@@ -1678,50 +1872,52 @@ typedef struct {
     MirValueId length;
 } IterSource;
 
-static IterSource lower_iter_source(MirLowerCtx* ctx, Expr* iterable, DataType elem_dt) {
+/* Own the array for the whole loop: the body may reassign or drop the binding
+ * it came from. */
+static void own_iterated_array(MirLowerCtx* ctx, Expr* expr, MirValueId array) {
+    MirValueId home = mir_build_alloca(&ctx->builder,
+        mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+    if (!mir_lower_expr_transfers_fresh_arc(ctx, expr))
+        mir_build_arc_retain(&ctx->builder, array);
+    mir_build_store(&ctx->builder, home, array);
+    mir_lower_own_slot(ctx, home);
+}
+
+static IterSource lower_iter_source(MirLowerCtx* ctx, Expr* iterable, DataType elem_dt,
+                                    const char* class_name) {
     MirType* i64_ty = mir_type_i64(ctx->module);
     IterSource src = { MIR_VALUE_NONE, MIR_VALUE_NONE };
 
     if (iterable->data_type == TYPE_SLICE) {
-        if (mir_lower_expr_is_slice_range(iterable)) {
-            src.data = mir_lower_slice_expr(ctx, iterable, &src.length);
-        } else if (iterable->type == EXPR_VARIABLE) {
-            MirValueId slot = mir_lower_var_get_slice_len(ctx, iterable->as.variable.name);
-            src.data = mir_lower_expr(ctx, iterable);
-            if (slot != MIR_VALUE_NONE)
-                src.length = mir_build_load(&ctx->builder, slot, i64_ty);
-        }
+        MirSlice slice = mir_lower_slice_value(ctx, iterable);
+        src.data = slice.data;
+        src.length = slice.length;
+        if (slice.object != MIR_VALUE_NONE)
+            own_iterated_array(ctx, slice.array, slice.object);
     } else if (iterable->data_type == TYPE_STATIC_ARRAY) {
         src.length = static_array_length(ctx, iterable);
         src.data = mir_lower_expr(ctx, iterable);
     } else {
-        /* Own the array for the whole loop: the body may reassign or drop the
-         * binding it came from. */
-        MirType* obj_ty = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
         MirValueId array = mir_lower_expr(ctx, iterable);
-        MirValueId home = mir_build_alloca(&ctx->builder, obj_ty);
-        if (!mir_lower_expr_transfers_fresh_arc(ctx, iterable))
-            mir_build_arc_retain(&ctx->builder, array);
-        mir_build_store(&ctx->builder, home, array);
-        mir_lower_own_slot(ctx, home);
+        own_iterated_array(ctx, iterable, array);
         src.length = mir_build_load(&ctx->builder,
             mir_build_get_field_ptr_typed(&ctx->builder, array, 1,
                                           mir_type_ptr(ctx->module, i64_ty)), i64_ty);
         src.data = mir_build_get_field_ptr_typed(&ctx->builder, array, 2,
-            heap_array_data_ptr_type(ctx, iterable, elem_dt));
+            heap_array_data_ptr_type(ctx, iterable, elem_dt, class_name));
     }
     return src;
 }
 
 static void lower_for_in_array(MirLowerCtx* ctx, ForInStmt* f) {
     MirType* i64_ty = mir_type_i64(ctx->module);
-    MirType* elem_ty = mir_lower_type(ctx, f->var_type);
+    MirType* elem_ty = mir_lower_named_type(ctx, f->var_type, f->var_class_name);
     int outer_depth = ctx->arc_scope_depth;
     int outer_vars = ctx->var_map_count;
     MirValueId one = mir_build_const_int(&ctx->builder, 1, i64_ty);
 
     ctx->arc_scope_depth++; /* scope of the iterated array */
-    IterSource src = lower_iter_source(ctx, f->iterable, f->var_type);
+    IterSource src = lower_iter_source(ctx, f->iterable, f->var_type, f->var_class_name);
     if (src.data == MIR_VALUE_NONE || src.length == MIR_VALUE_NONE) {
         mir_lower_error(ctx, "for-in: unsupported iterable expression");
         ctx->arc_scope_depth = outer_depth;
@@ -1730,7 +1926,7 @@ static void lower_for_in_array(MirLowerCtx* ctx, ForInStmt* f) {
 
     MirValueId idx_ptr = mir_build_alloca(&ctx->builder, i64_ty);
     MirValueId var_ptr = mir_build_alloca(&ctx->builder, elem_ty);
-    bool managed = mir_lower_type_is_arc_class(ctx, f->var_type, NULL);
+    bool managed = mir_lower_type_is_arc_class(ctx, f->var_type, f->var_class_name);
     mir_build_store(&ctx->builder, idx_ptr, mir_build_const_int(&ctx->builder, 0, i64_ty));
 
     MirBlock* cond_bb = mir_function_add_block(ctx->builder.func, "foreach.cond");
@@ -1944,26 +2140,35 @@ void mir_lower_finish_function(MirLowerCtx* ctx) {
 }
 
 static void lower_print(MirLowerCtx* ctx, Stmt* stmt) {
-    PrintStmt* p = &stmt->as.print;
-    MirValueId val = mir_lower_expr(ctx, p->expression);
-    MirValueId args[1] = { val };
-    const char* print_fn = "nuwan_print_str";
-    if (p->expression->data_type == TYPE_INT || p->expression->data_type == TYPE_I8 ||
-        p->expression->data_type == TYPE_I16 || p->expression->data_type == TYPE_I32 ||
-        p->expression->data_type == TYPE_I64) {
-        print_fn = "nuwan_print_int";
-    } else if (p->expression->data_type == TYPE_U8 ||
-               p->expression->data_type == TYPE_U16 ||
-               p->expression->data_type == TYPE_U32 ||
-               p->expression->data_type == TYPE_U64) {
-        print_fn = "nuwan_print_uint";
-    } else if (p->expression->data_type == TYPE_FLOAT || p->expression->data_type == TYPE_F32 || p->expression->data_type == TYPE_F64) {
+    Expr* expr = stmt->as.print.expression;
+    DataType dt = expr->data_type;
+    MirValueId val = mir_lower_expr(ctx, expr);
+    MirType* param;
+    const char* print_fn;
+    if (type_is_float(dt)) {
         print_fn = "nuwan_print_float";
-    } else if (p->expression->data_type == TYPE_BOOL) {
+        param = mir_type_f64(ctx->module);
+        if (dt == TYPE_F32) val = mir_build_cast(&ctx->builder, val, param);
+    } else if (dt == TYPE_BOOL) {
         print_fn = "nuwan_print_bool";
+        param = mir_type_bool(ctx->module);
+    } else if (dt == TYPE_STRING) {
+        print_fn = "nuwan_print_str";
+        param = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
+    } else if (type_is_unsigned(dt)) {
+        print_fn = "nuwan_print_uint";
+        val = mir_lower_widen_integer(ctx, val, dt, TYPE_U64);
+        param = mir_lower_type(ctx, TYPE_U64);
+    } else if (type_is_integer(dt) || dt == TYPE_CLASS) { /* TYPE_CLASS: an enum value */
+        print_fn = "nuwan_print_int";
+        val = cast_to_i64(ctx, val);
+        param = mir_type_i64(ctx->module);
+    } else {
+        mir_lower_error(ctx, "print: unsupported value type");
+        return;
     }
-    mir_build_call(&ctx->builder, print_fn, args, 1, mir_type_void(ctx->module));
-    mir_lower_release_if_fresh(ctx, p->expression, val);
+    (void)mir_lower_runtime_call(ctx, print_fn, mir_type_void(ctx->module), &param, 1, &val);
+    mir_lower_release_if_fresh(ctx, expr, val);
 }
 
 static void lower_block(MirLowerCtx* ctx, Stmt* stmt) {
@@ -2065,7 +2270,8 @@ void mir_lower_stmt(MirLowerCtx* ctx, Stmt* stmt) {
 MirFunction* mir_lower_function(MirLowerCtx* ctx, Stmt* func_stmt) {
     FunctionStmt* f = &func_stmt->as.function;
 
-    MirType* ret_type = mir_lower_type(ctx, f->return_type);
+    MirType* ret_type = mir_lower_named_type(ctx, f->return_type,
+        f->return_type_info ? f->return_type_info->type_name : NULL);
 
     int mir_param_count = mir_lower_param_slots(f->parameters, f->param_count);
     MirParam* params = NULL;
@@ -2151,7 +2357,7 @@ static void lower_class(MirLowerCtx* ctx, Stmt* stmt) {
         }
         mir_lower_fill_params(ctx, m->parameters, m->param_count, params + hidden);
 
-        MirType* ret_type = mir_lower_type(ctx, m->return_type);
+        MirType* ret_type = mir_lower_named_type(ctx, m->return_type, m->return_class_name);
         MirFunction* mir_func = mir_module_add_function(ctx->module, mangled,
                                                          ret_type, params, total_params);
 
@@ -2204,7 +2410,7 @@ static void lower_impl(MirLowerCtx* ctx, Stmt* stmt) {
 
 static void lower_extern(MirLowerCtx* ctx, Stmt* stmt) {
     ExternStmt* ext = &stmt->as.extern_stmt;
-    MirType* ret_type = mir_lower_type(ctx, ext->return_type);
+    MirType* ret_type = mir_lower_named_type(ctx, ext->return_type, ext->class_name);
 
     MirParam* params = NULL;
     if (ext->param_count > 0) {
@@ -2212,7 +2418,8 @@ static void lower_extern(MirLowerCtx* ctx, Stmt* stmt) {
                   ext->param_count * sizeof(MirParam));
         for (int i = 0; i < ext->param_count; i++) {
             params[i].name = ext->parameters[i].name;
-            params[i].type = mir_lower_type(ctx, ext->parameters[i].type);
+            params[i].type = mir_lower_named_type(ctx, ext->parameters[i].type,
+                                                  ext->parameters[i].class_name);
             params[i].value_id = MIR_VALUE_NONE;
         }
     }

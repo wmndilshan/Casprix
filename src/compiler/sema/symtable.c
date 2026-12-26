@@ -4,6 +4,7 @@
 
 /* Defined in ownership_check.c — avoid header cycle with OwnershipInfo. */
 void ownership_info_free(void* ownership_data);
+void ownership_forget_loan_of_scope(void* ownership_data, int scope_depth);
 
 void init_symbol_table(SymbolTable* table) {
     table->count = 0;
@@ -189,6 +190,12 @@ void enter_scope(SymbolTable* table, int* scope_depth) {
 }
 
 void exit_scope(SymbolTable* table, int* scope_depth) {
+    /* An outer slice can point into an array of this scope. */
+    for (int i = 0; i < table->count; i++) {
+        if (table->symbols[i]->scope_depth != *scope_depth)
+            ownership_forget_loan_of_scope(table->symbols[i]->ownership_data, *scope_depth);
+    }
+
     // Remove all symbols from the exiting scope
     while (table->count > 0 && 
            table->symbols[table->count - 1]->scope_depth == *scope_depth) {
@@ -248,6 +255,8 @@ bool add_class(SymbolTable* table, const char* name, const char* parent_name, in
     ClassSymbol* cls = ALLOCATE(ClassSymbol, 1);
     cls->name = strdup(name);
     cls->parent = NULL;
+    cls->decl = NULL;
+    cls->return_class_name = NULL;
     cls->is_abstract = false;  //Will be set to true if class has abstract methods
     cls->fields = NULL;
     cls->field_count = 0;
@@ -362,16 +371,6 @@ bool add_method_to_class(ClassSymbol* class_sym, const char* name, DataType retu
     if (!is_constructor && !is_static && class_sym->parent) {
         MethodSymbol* parent_method = find_method(class_sym->parent, name);
         if (parent_method) {
-            // Override: verify signature matches
-            if (parent_method->return_type != return_type ||
-                parent_method->param_count != param_count) {
-                return false; // Signature mismatch
-            }
-            for (int i = 0; i < param_count; i++) {
-                if (parent_method->param_types[i] != param_types[i]) {
-                    return false; // Parameter type mismatch
-                }
-            }
             vtable_index = parent_method->vtable_index; // Use same VTable slot
         }
     }
@@ -446,19 +445,40 @@ FieldSymbol* find_field(ClassSymbol* class_sym, const char* name) {
     return NULL;
 }
 
-MethodSymbol* find_method(ClassSymbol* class_sym, const char* name) {
-    // Search this class
-    for (int i = 0; i < class_sym->method_count; i++) {
-        if (strcmp(class_sym->methods[i].name, name) == 0) {
-            return &class_sym->methods[i];
+MethodSymbol* find_method_owner(ClassSymbol* class_sym, const char* name, ClassSymbol** owner) {
+    for (ClassSymbol* cls = class_sym; cls; cls = cls->parent) {
+        for (int i = 0; i < cls->method_count; i++) {
+            if (strcmp(cls->methods[i].name, name) == 0) {
+                if (owner) *owner = cls;
+                return &cls->methods[i];
+            }
         }
     }
+    return NULL;
+}
 
-    // Search parent
-    if (class_sym->parent) {
-        return find_method(class_sym->parent, name);
+MethodSymbol* find_method(ClassSymbol* class_sym, const char* name) {
+    return find_method_owner(class_sym, name, NULL);
+}
+
+int class_vtable_size(const ClassSymbol* class_sym) {
+    int size = 0;
+    for (const ClassSymbol* cls = class_sym; cls; cls = cls->parent)
+        for (int i = 0; i < cls->method_count; i++)
+            if (cls->methods[i].vtable_index >= size)
+                size = cls->methods[i].vtable_index + 1;
+    return size;
+}
+
+MethodSymbol* class_vtable_method(ClassSymbol* class_sym, int slot, ClassSymbol** owner) {
+    for (ClassSymbol* cls = class_sym; cls; cls = cls->parent) {
+        for (int i = 0; i < cls->method_count; i++) {
+            if (cls->methods[i].vtable_index == slot) {
+                if (owner) *owner = cls;
+                return &cls->methods[i];
+            }
+        }
     }
-
     return NULL;
 }
 

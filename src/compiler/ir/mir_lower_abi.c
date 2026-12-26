@@ -43,7 +43,7 @@ void mir_lower_fill_params(MirLowerCtx* ctx, const Parameter* params, int count,
         out[slot].name = p->name;
         out[slot].value_id = MIR_VALUE_NONE;
         if (p->type != TYPE_SLICE) {
-            out[slot++].type = mir_lower_type(ctx, p->type);
+            out[slot++].type = mir_lower_named_type(ctx, p->type, p->class_name);
             continue;
         }
         {
@@ -111,23 +111,19 @@ MirValueId mir_lower_widen_integer(MirLowerCtx* ctx, MirValueId value,
     return value;
 }
 
-static MirValueId lower_slice_arg(MirLowerCtx* ctx, Expr* arg, MirValueId* len) {
-    MirValueId data;
-    *len = MIR_VALUE_NONE;
-    if (mir_lower_expr_is_slice_range(arg)) {
-        data = mir_lower_slice_expr(ctx, arg, len);
-    } else {
-        data = mir_lower_expr(ctx, arg);
-        if (arg->type == EXPR_VARIABLE && arg->as.variable.name) {
-            MirValueId slot = mir_lower_var_get_slice_len(ctx, arg->as.variable.name);
-            if (slot != MIR_VALUE_NONE)
-                *len = mir_build_load(&ctx->builder, slot, mir_type_i64(ctx->module));
-        }
-    }
+/* Lends a slice for the call. `*held` is the array object to release after it,
+ * or MIR_VALUE_NONE if nothing the callee does can free the elements. */
+static MirValueId lower_slice_arg(MirLowerCtx* ctx, Expr* arg, MirValueId* len,
+                                  MirValueId* held) {
+    MirSlice slice = mir_lower_slice_value(ctx, arg);
+    *len = slice.length;
+    *held = MIR_VALUE_NONE;
+    if (slice.object != MIR_VALUE_NONE && mir_lower_hold(ctx, slice.array, slice.object))
+        *held = slice.object;
     /* Unknown length: an empty view makes every callee access trap. */
     if (*len == MIR_VALUE_NONE)
         *len = mir_build_const_int(&ctx->builder, 0, mir_type_i64(ctx->module));
-    return data;
+    return slice.data;
 }
 
 static bool is_managed_borrow(MirLowerCtx* ctx, const Expr* arg) {
@@ -162,8 +158,10 @@ void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
         }
         if (expected == TYPE_SLICE) {
             MirValueId len;
-            out->args[n++] = lower_slice_arg(ctx, arg, &len);
+            MirValueId held;
+            out->args[n++] = lower_slice_arg(ctx, arg, &len, &held);
             out->args[n++] = len;
+            if (held != MIR_VALUE_NONE) out->temps[out->temp_count++] = held;
             continue;
         }
         if (own != OWNERSHIP_OWNED && is_managed_borrow(ctx, arg)) {

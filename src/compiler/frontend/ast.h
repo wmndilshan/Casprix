@@ -272,6 +272,7 @@ typedef struct {
 
 typedef struct {
     char* member_name;         // Parent class member name
+    char* owner_class;         // Parent class to look in, set by semantic analysis
     bool is_method_call;       // True if followed by ()
     Expr** arguments;          // For method calls
     int arg_count;
@@ -598,6 +599,7 @@ typedef struct {
 typedef struct {
     char* var_name;        // loop variable name
     DataType var_type;     // variable type (often inferred)
+    char* var_class_name;  // named element type, set by semantic analysis (else NULL)
     Expr* iterable;        // the collection expression
     Stmt* body;
 } ForInStmt;

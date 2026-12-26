@@ -156,7 +156,8 @@ static bool label_fits(int wrote, size_t n) {
 
 static bool block_label(char* buf, size_t n, MirFunction* func, MirBlock* block) {
     if (block == func->entry_block)
-        return label_fits(snprintf(buf, n, "%s", func->name), n);
+        return label_fits(snprintf(buf, n, "%s",
+            mir_x86_64_direct_is_entry(func->name) ? "main" : func->name), n);
     return label_fits(snprintf(buf, n, "L%s_bb_%u", func->name, block->id), n);
 }
 
@@ -485,6 +486,10 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             if (fprintf(em->out, "    %s rax\n", inst->opcode == MIR_NEG ? "neg" : "not") < 0)
                 return false;
             return emit_store_normalized(em, inst->result, inst->type);
+        case MIR_LOGIC_NOT:
+            return emit_load(em->out, "rax", inst->as.unary.operand) &&
+                   fprintf(em->out, "    xor eax, 1\n    and eax, 1\n") >= 0 &&
+                   emit_store_id(em->out, inst->result);
         case MIR_DIV: case MIR_MOD:
             return emit_divmod(em, inst);
         case MIR_SHL: case MIR_SHR: case MIR_USHR:
@@ -525,6 +530,22 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             disp = em->alloca_disp[inst->result];
             if (disp == 0 || disp > 2147483647u) return false;
             if (fprintf(em->out, "    lea rax, [rbp - %" PRIu64 "]\n", (uint64_t)disp) < 0)
+                return false;
+            return emit_store_id(em->out, inst->result);
+        }
+        case MIR_METHOD_ADDR:
+            /* object -> class descriptor -> method table -> slot */
+            return emit_load(em->out, "rax", inst->as.gep.base) &&
+                   fprintf(em->out,
+                           "    mov rax, qword [rax]\n"
+                           "    mov rax, qword [rax]\n"
+                           "    mov rax, qword [rax + %d]\n",
+                           inst->as.gep.field_index * 8) >= 0 &&
+                   emit_store_id(em->out, inst->result);
+        case MIR_GLOBAL_ADDR: {
+            int index = mir_module_find_global(em->module, inst->as.global_name);
+            if (index < 0 ||
+                fprintf(em->out, "    lea rax, [rel __casprix_global_%d]\n", index) < 0)
                 return false;
             return emit_store_id(em->out, inst->result);
         }
@@ -687,6 +708,13 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             char name_label[40];
             char off_label[40];
             char line[96];
+            if (inst->as.obj_alloc.type) {
+                em->saw_alloc = true;
+                snprintf(line, sizeof(line), "    lea rax, [rel __casprix_class_%d]\n",
+                         inst->as.obj_alloc.type->id);
+                return stage_reg_arg(em, 0, line) &&
+                       emit_runtime_call(em, "casprix_native_class_new", 1, inst->result);
+            }
             int count = inst->as.obj_alloc.managed_field_count;
             em->saw_alloc = true;
             if (!class_rodata(em, inst, name_label, sizeof(name_label),
@@ -886,6 +914,58 @@ static bool emit_failure_runtime(FILE* out, const DirectEmit* em) {
                    DIRECT_ARG0_ZERO) >= 0;
 }
 
+/* Module variables start as zero, which is also the empty managed value: the
+ * first assignment and the release at exit need no separate "initialized"
+ * state. Labels are numbered so a variable can share a name with a function. */
+static bool emit_module_variables(FILE* out, const MirModule* module) {
+    if (module->global_count == 0) return true;
+    if (fprintf(out, "\nsection .bss\n") < 0) return false;
+    for (int i = 0; i < module->global_count; i++) {
+        size_t size = 0;
+        size_t align = 0;
+        if (!mir_direct_object_measure(module->globals[i].type, 1, &size, &align) ||
+            fprintf(out, "alignb %u\n__casprix_global_%d: resb %u ; %s\n",
+                    (unsigned)align, i, (unsigned)size, module->globals[i].name) < 0)
+            return false;
+    }
+    return true;
+}
+
+/* One CasprixNativeClassInfo per class (see native_class.h). It holds addresses,
+ * so a position-independent image has to relocate it once at load time. */
+static bool emit_classes(FILE* out, const MirModule* module) {
+    if (module->class_count == 0) return true;
+#if defined(_WIN32)
+    if (fprintf(out, "\nsection .data align=8\n") < 0) return false;
+#else
+    if (fprintf(out, "\nsection .data.rel.ro progbits alloc noexec write align=8\n") < 0)
+        return false;
+#endif
+    for (int c = 0; c < module->class_count; c++) {
+        const MirClass* type = module->classes[c];
+        if (type->method_count > 0) {
+            fprintf(out, "align 8\n__casprix_methods_%d:\n", c);
+            for (int m = 0; m < type->method_count; m++)
+                fprintf(out, "    dq %s\n", type->methods[m] ? type->methods[m] : "0");
+        }
+        if (type->managed_count > 0) {
+            fprintf(out, "align 4\n__casprix_fields_%d:\n", c);
+            for (int i = 0; i < type->managed_count; i++)
+                fprintf(out, "    dd %d\n", type->managed_offsets[i]);
+        }
+        fprintf(out, "__casprix_name_%d: db \"%s\", 0\nalign 8\n__casprix_class_%d:\n",
+                c, type->name, c);
+        if (type->method_count > 0) fprintf(out, "    dq __casprix_methods_%d\n", c);
+        else fprintf(out, "    dq 0\n");
+        fprintf(out, "    dq __casprix_name_%d\n    dd %d, %d\n", c, type->size,
+                type->managed_count);
+        if (type->managed_count > 0) fprintf(out, "    dq __casprix_fields_%d\n", c);
+        else fprintf(out, "    dq 0\n");
+        fprintf(out, "    dq 0, 0\n");
+    }
+    return !ferror(out);
+}
+
 static bool emit_one_function(DirectEmit* em, MirFunction* func) {
     FILE* out = em->out;
     size_t raw_frame;
@@ -933,7 +1013,7 @@ static bool emit_one_function(DirectEmit* em, MirFunction* func) {
     outgoing = mir_x86_64_direct_outgoing_bytes(func);
     if (!mir_x86_64_direct_compute_frame_with_outgoing(raw_frame, outgoing, &frame_size))
         ok = false;
-    if (ok && strcmp(func->name, "main") != 0) {
+    if (ok && !mir_x86_64_direct_is_entry(func->name)) {
         if (fprintf(out, "global %s\n", func->name) < 0) ok = false;
     }
     for (MirBlock* bb = func->block_list; ok && bb; bb = bb->next_block) {
@@ -1023,6 +1103,8 @@ bool mir_x86_64_direct_emit(MirModule* module, const char* output_path,
     for (int i = 0; ok && i < em.n_externs; i++)
         ok = fprintf(out, "extern %s\n", em.externs[i]) >= 0;
     if (ok) ok = emit_failure_runtime(out, &em);
+    if (ok) ok = emit_module_variables(out, module);
+    if (ok) ok = emit_classes(out, module);
     if (ok && em.class_blob_len > 0) {
         ok = fprintf(out, "\nsection .rodata\n%s", em.class_blob) >= 0;
     }

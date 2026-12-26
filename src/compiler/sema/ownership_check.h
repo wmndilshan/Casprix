@@ -177,6 +177,10 @@ void ownership_bind_loan_sym(OwnershipChecker* checker, const char* holder_name,
 /* Free an OwnershipInfo blob stored in Symbol::ownership_data. */
 void ownership_info_free(void* ownership_data);
 
+/* Forget the loan in `ownership_data` if its place belongs to a scope that is
+ * about to be freed. */
+void ownership_forget_loan_of_scope(void* ownership_data, int scope_depth);
+
 // Reset path-sensitive move state (call at function-body entry)
 void ownership_reset_function(OwnershipChecker* checker);
 
