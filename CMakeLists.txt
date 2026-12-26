@@ -239,6 +239,7 @@ set(MIR_SOURCES
     src/compiler/ir/mir_lower_closure.c
     src/compiler/ir/mir_extern.c
     src/compiler/ir/mir_opt.c
+    src/compiler/ir/mir_arc_report.c
     src/compiler/ir/mir_consteval.c
     src/compiler/ir/mir_borrow.c
     src/compiler/ir/mir_backend.c

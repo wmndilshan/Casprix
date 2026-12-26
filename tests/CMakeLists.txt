@@ -666,6 +666,14 @@ if(BUILD_COMPILER AND TARGET casprix)
     )
 
     add_test(
+        NAME compiler_arc_report
+        COMMAND ${CMAKE_COMMAND}
+            -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+            -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/arc_report
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_arc_report.cmake
+    )
+
+    add_test(
         NAME compiler_c_backend_high_level
         COMMAND ${CMAKE_COMMAND}
             -DCASPRIX_EXE=$<TARGET_FILE:casprix>

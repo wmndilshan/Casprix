@@ -37,6 +37,7 @@
 #include "compiler/codegen/optimizer.h"
 #include "compiler/ir/mir.h"
 #include "compiler/ir/mir_pipeline.h"
+#include "compiler/ir/mir_arc_report.h"
 #include "compiler/ir/mir_backend.h"
 #include "compiler/ir/mir_backend_caps.h"
 #include "compiler/ir/mir_x86_64_direct.h"
@@ -410,6 +411,7 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
                "%d call(s) inlined, %d async transform(s)\n",
                ctx.mir_module->func_count, mir_res.allocas_promoted,
                mir_res.calls_inlined, mir_res.async_transformed);
+        if (g_config.arc_report) mir_arc_report(ctx.mir_module, stdout);
         perf_end(&g_diag.perf);
         debug_phase_end("MIR Pipeline");
         debug_step_wait();
