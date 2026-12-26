@@ -117,6 +117,16 @@ static bool uses_mir_codegen_backend(void) {
             !g_config.allow_legacy_backend_fallback);
 }
 
+/* The function a program starts with, or NULL for a file of declarations. */
+static const char* program_entry_point(MirModule* module) {
+    static const char* const names[] = { "main", "__casprix_entry" };
+    for (int i = 0; i < 2; i++) {
+        const MirFunction* func = mir_module_find_function(module, names[i]);
+        if (func && !func->is_extern) return names[i];
+    }
+    return NULL;
+}
+
 static bool str_starts_with(const char* value, const char* prefix) {
     if (!value || !prefix) return false;
     while (*prefix) {
@@ -642,19 +652,22 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
             goto done;
         }
 
+        /* A program needs a place to start; C, VM and JIT output may be a library. */
+        if ((g_config.execute ||
+             (g_config.output_kind == OUTPUT_NATIVE && uses_mir_codegen_backend())) &&
+            !program_entry_point(ctx.mir_module)) {
+            fprintf(stderr,
+                "error: '%s' has no entry point: define 'func main() -> int' or add top-level "
+                "statements. To check a file of declarations, use --check-only.\n",
+                source_path);
+            result = 65; goto done;
+        }
+
         /* --- Phase 5.9: in-process CVM execution (--execute) --- */
         if (g_config.execute) {
             debug_phase_start("EXECUTE (CVM)");
 
-            const char* entry = "main";
-            if (!mir_module_find_function(ctx.mir_module, entry)) {
-                entry = "__casprix_entry";
-            }
-            if (!mir_module_find_function(ctx.mir_module, entry)) {
-                printf("\n  [ERROR] --execute: no entry point (define `func main()` "
-                       "or provide top-level statements).\n");
-                result = 65; goto done;
-            }
+            const char* entry = program_entry_point(ctx.mir_module);
 
             if (!mir_backend_caps_validate(ctx.mir_module, MIR_CAP_CVM, stderr)) {
                 printf("\n  [ERROR] --execute: MIR contains ops unsupported by CVM.\n");

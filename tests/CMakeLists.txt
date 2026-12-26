@@ -928,6 +928,7 @@ if(BUILD_COMPILER AND TARGET casprix)
                     -DCASPRIX_EXE=$<TARGET_FILE:casprix>
                     -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
                     -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/${name}_${index}
+                    -DC_COMPILER=${CMAKE_C_COMPILER}
                     -DHOST_WINDOWS=${WIN32}
                     -DSHARD_INDEX=${index}
                     -DSHARD_COUNT=${shards}
@@ -946,6 +947,7 @@ if(BUILD_COMPILER AND TARGET casprix)
     add_managed_regression(enums              check_enums.cmake              3)
     add_managed_regression(control_flow       check_control_flow.cmake       5)
     add_managed_regression(ffi                check_ffi.cmake                4)
+    add_managed_regression(entry_point        check_entry_point.cmake        4)
     add_managed_regression(inheritance        check_inheritance.cmake        5)
     add_managed_regression(temporaries        check_temporaries.cmake        4)
     add_managed_regression(print              check_print.cmake              1)

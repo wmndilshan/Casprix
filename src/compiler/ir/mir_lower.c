@@ -283,6 +283,20 @@ static void release_globals(MirLowerCtx* ctx) {
     }
 }
 
+/* Makes every use of a function name in the module mean another one. */
+static void rename_function_uses(MirModule* module, const char* from, const char* to) {
+    for (MirFunction* func = module->func_list; func; func = func->next_func)
+        for (MirBlock* block = func->block_list; block; block = block->next_block)
+            for (MirInst* inst = block->first; inst; inst = inst->next) {
+                if (inst->opcode == MIR_CALL && inst->as.call.func_name &&
+                    strcmp(inst->as.call.func_name, from) == 0)
+                    inst->as.call.func_name = to;
+                else if (inst->opcode == MIR_CONST_FUNC && inst->as.imm_string &&
+                         strcmp(inst->as.imm_string, from) == 0)
+                    inst->as.imm_string = to;
+            }
+}
+
 /* A program may have both top-level statements and main. The user's function
  * then becomes __casprix_user_main, and main runs the statements first. */
 static void wrap_user_main(MirLowerCtx* ctx, MirFunction* user_main) {
@@ -295,6 +309,8 @@ static void wrap_user_main(MirLowerCtx* ctx, MirFunction* user_main) {
     MirValueId result;
 
     user_main->name = mir_arena_strdup(module->arena, "__casprix_user_main");
+    /* The program calls its own main, not the wrapper. */
+    rename_function_uses(module, "main", user_main->name);
     if (count > 0) {
         params = mir_arena_alloc(module->arena, (size_t)count * sizeof(*params));
         args = mir_arena_alloc(module->arena, (size_t)count * sizeof(*args));
