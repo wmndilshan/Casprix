@@ -550,6 +550,7 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
         ctx.statements = all_statements;
         ctx.stmt_count = idx;
     }
+    if (!parse_generic_instances(&ctx.statements, &ctx.stmt_count)) { result = 65; goto done; }
     if (!g_config.compact_output) debug_phase_end("Module Resolution");
     debug_step_wait();
 

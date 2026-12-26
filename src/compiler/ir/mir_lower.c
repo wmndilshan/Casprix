@@ -2515,10 +2515,13 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
         if (!statements[i]) continue;
         switch (statements[i]->type) {
             case STMT_FUNCTION:
+                /* A template that is never used; see frontend/generics.h. */
+                if (statements[i]->as.function.type_param_count > 0) break;
                 var_map_reset(&ctx);
                 mir_lower_function(&ctx, statements[i]);
                 break;
             case STMT_CLASS:
+                if (statements[i]->as.class_stmt.type_param_count > 0) break;
                 lower_class(&ctx, statements[i]);
                 break;
             case STMT_IMPL:

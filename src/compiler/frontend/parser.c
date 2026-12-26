@@ -1,4 +1,5 @@
 #include "compiler/frontend/parser.h"
+#include "compiler/frontend/generics.h"
 #include "support/error.h"
 #include <limits.h>
 
@@ -289,6 +290,28 @@ static bool is_constructor_name(const char* class_name, const char* method_name)
     return strcmp(method_name, class_name) == 0;
 }
 
+/* At '<': true for `<types>(`, as opposed to a comparison. */
+static bool starts_type_arguments(Parser* parser) {
+    Lexer ahead;
+    int depth = 0;
+    init_lexer(&ahead, parser->current.start);
+    for (;;) {
+        Token token = scan_token(&ahead);
+        if (token.type == TOKEN_STRING) free(token.literal.string_value);
+        switch (token.type) {
+            case TOKEN_LESS: depth++; break;
+            case TOKEN_GREATER: depth--; break;
+            case TOKEN_RSHIFT: depth -= 2; break;
+            case TOKEN_COMMA: case TOKEN_ARROW: case TOKEN_LPAREN: case TOKEN_RPAREN:
+            case TOKEN_IDENTIFIER: break;
+            default:
+                if (!is_simple_type_token(token.type) && !is_parameterized_type_token(token.type))
+                    return false;
+        }
+        if (depth <= 0) return depth == 0 && scan_token(&ahead).type == TOKEN_LPAREN;
+    }
+}
+
 static Expr** parse_call_arguments(Parser* parser, int* out_count, const char* closing_message) {
     int capacity = 8;
     int count = 0;
@@ -428,6 +451,66 @@ static DataType parse_inner_type_param(Parser* parser, char** out_class_name) {
     return inner;
 }
 
+/* `<A, B>` after `base`, with the '<' still to come. Returns the name of that
+ * instance, to be freed by the caller. */
+static char* parse_type_arguments(Parser* parser, const char* base, int line, int column) {
+    TypeInfo* args[8];
+    int count = 0;
+    char* name;
+    consume(parser, TOKEN_LESS, "Expected '<' before type arguments");
+    do {
+        TypeInfo* arg = parse_signature_type(parser);
+        if (count < (int)(sizeof(args) / sizeof(args[0]))) {
+            args[count++] = arg;
+        } else {
+            error_at_current(parser, "Too many type arguments");
+            free_type_info(arg);
+        }
+    } while (match(parser, TOKEN_COMMA));
+    consume_generic_close(parser, "Expected '>' after generic type arguments");
+    name = generics_request(base, args, count, line, column);
+    for (int i = 0; i < count; i++) free_type_info(args[i]);
+    return name ? name : strdup(base);
+}
+
+/* The name of a class, struct, enum or type parameter, with its arguments. */
+static DataType parse_named_type(Parser* parser, char** out_class_name) {
+    const TypeInfo* bound = generics_bound_type(&parser->current);
+    const Token name = parser->current;
+    char* base;
+
+    advance(parser);
+    if (bound) {
+        if (bound->type_name) *out_class_name = strdup(bound->type_name);
+        if (bound->element_type || bound->base == TYPE_FUNC)
+            g_pending_fn_type_info = clone_type_info(bound);
+        return bound->base;
+    }
+    base = copy_identifier(&parser->previous);
+    if (generics_is_open_param(base)) {
+        /* Only the instances of the template have a type here. */
+        free(base);
+        return TYPE_ERROR;
+    }
+    if (!check(parser, TOKEN_LESS)) {
+        *out_class_name = base;
+    } else if (strcmp(base, "Array") == 0) {
+        /* Array<T> also says what the packed elements are. */
+        TypeInfo* element;
+        advance(parser);
+        element = parse_signature_type(parser);
+        consume_generic_close(parser, "Expected '>' after generic type arguments");
+        g_pending_fn_type_info = create_named_type(TYPE_CLASS, base);
+        g_pending_fn_type_info->element_type = element;
+        *out_class_name = base;
+    } else {
+        *out_class_name = parse_type_arguments(parser, base, name.line, name.column);
+        drop_pending_fn_type_info();
+        free(base);
+    }
+    return TYPE_CLASS;
+}
+
 static DataType parameterized_type_base(CpxTokenType token) {
     switch (token) {
         case TOKEN_ARRAY_TYPE:  return TYPE_ARRAY;
@@ -545,11 +628,8 @@ static DataType parse_type(Parser* parser) {
             g_pending_fn_type_info = parse_lambda_type_info(parser);
             return TYPE_FUNC;
         }
-        if (len == 1 && name[0] >= 'A' && name[0] <= 'Z') {
-            advance(parser);
-            return TYPE_ERROR;
-        }
         if (token_text_equals(&parser->current, "Tuple")) {
+            error_at_current(parser, "Tuple types are not implemented");
             advance(parser);
             if (check(parser, TOKEN_LESS)) {
                 advance(parser);
@@ -588,17 +668,10 @@ static DataType parse_type(Parser* parser) {
         }
 
         // Regular class/struct/enum name, optionally with generic arguments.
-        advance(parser);
-        if (check(parser, TOKEN_LESS)) {
-            advance(parser);
-            do {
-                char* generic_arg_class = NULL;
-                parse_type_with_class(parser, &generic_arg_class);
-                free(generic_arg_class);
-            } while (match(parser, TOKEN_COMMA));
-            consume_generic_close(parser, "Expected '>' after generic type arguments");
-        }
-        return TYPE_CLASS;
+        char* class_name = NULL;
+        DataType named = parse_named_type(parser, &class_name);
+        free(class_name);
+        return named;
     }
 
     error_at_current(parser, "Expected type name");
@@ -710,11 +783,8 @@ static DataType parse_type_with_class(Parser* parser, char** out_class_name) {
             g_pending_fn_type_info = parse_lambda_type_info(parser);
             return TYPE_FUNC;
         }
-        if (len == 1 && name[0] >= 'A' && name[0] <= 'Z') {
-            advance(parser);
-            return TYPE_ERROR;
-        }
         if (token_text_equals(&parser->current, "Tuple")) {
+            error_at_current(parser, "Tuple types are not implemented");
             advance(parser);
             if (check(parser, TOKEN_LESS)) {
                 advance(parser);
@@ -753,27 +823,7 @@ static DataType parse_type_with_class(Parser* parser, char** out_class_name) {
         }
 
         // Regular class/struct/enum type name, optionally with generic arguments.
-        advance(parser);
-        *out_class_name = copy_identifier(&parser->previous);
-        if (check(parser, TOKEN_LESS)) {
-            TypeInfo* element = NULL;
-            advance(parser);
-            if (strcmp(*out_class_name, "Array") == 0) element = parse_signature_type(parser);
-            while (element ? match(parser, TOKEN_COMMA) : true) {
-                char* generic_arg_class = NULL;
-                parse_type_with_class(parser, &generic_arg_class);
-                free(generic_arg_class);
-                if (!element && !match(parser, TOKEN_COMMA)) break;
-            }
-            /* Array<T> also says what the packed elements are. */
-            drop_pending_fn_type_info();
-            if (element) {
-                g_pending_fn_type_info = create_named_type(TYPE_CLASS, *out_class_name);
-                g_pending_fn_type_info->element_type = element;
-            }
-            consume_generic_close(parser, "Expected '>' after generic type arguments");
-        }
-        return TYPE_CLASS;
+        return parse_named_type(parser, out_class_name);
     }
 
     error_at_current(parser, "Expected type name");
@@ -838,6 +888,7 @@ static TypeParam* parse_type_params(Parser* parser, int* out_count) {
     consume_generic_close(parser, "Expected '>' after type parameters");
 
     *out_count = count;
+    generics_set_open_params(params, count);
     return params;
 }
 
@@ -1168,16 +1219,20 @@ static Expr* primary(Parser* parser) {
         int col = parser->previous.column;
 
         consume(parser, TOKEN_IDENTIFIER, "Expected class name after 'new'");
-        char* class_name = copy_identifier(&parser->previous);
+        const TypeInfo* bound = generics_bound_type(&parser->previous);
+        char* class_name = bound && bound->base == TYPE_CLASS && bound->type_name
+            ? strdup(bound->type_name) : copy_identifier(&parser->previous);
 
         if (check(parser, TOKEN_LESS)) {
-            advance(parser);
-            do {
-                char* generic_arg_class = NULL;
-                parse_type_with_class(parser, &generic_arg_class);
-                free(generic_arg_class);
-            } while (match(parser, TOKEN_COMMA));
-            consume_generic_close(parser, "Expected '>' after generic type arguments");
+            if (strcmp(class_name, "Array") == 0) {
+                advance(parser);
+                free_type_info(parse_signature_type(parser));
+                consume_generic_close(parser, "Expected '>' after generic type arguments");
+            } else {
+                char* instance = parse_type_arguments(parser, class_name, line, col);
+                free(class_name);
+                class_name = instance;
+            }
         }
 
         consume(parser, TOKEN_LPAREN, "Expected '(' after class name");
@@ -1217,78 +1272,13 @@ static Expr* primary(Parser* parser) {
             }
         }
 
-        // Check for generic type instantiation: List<Int>, Map<String, Int>
-        // Disambiguate from comparison: if '<' is followed by a type keyword or
-        // uppercase identifier (class/struct name), treat as generics.
-        // Otherwise, treat '<' as the less-than comparison operator.
-        if (check(parser, TOKEN_LESS)) {
-            // Peek at what follows '<' to disambiguate
-            // Heuristic: the token after '<' must be a type keyword or an
-            // uppercase identifier (convention for class/type names)
-            // We peek by checking the character after '<'
-            bool is_generic = false;
-            {
-                // Look ahead: what's the next token after '<'?
-                Lexer peek_lexer;
-                init_lexer(&peek_lexer, parser->current.start);
-                // Skip the '<' token
-                Token lt = scan_token(&peek_lexer);
-                (void)lt;
-                Token next = scan_token(&peek_lexer);
-                // If the next token is a type keyword, it's a generic instantiation
-                if (is_simple_type_token(next.type) ||
-                    is_parameterized_type_token(next.type) ||
-                    next.type == TOKEN_IDENTIFIER) {
-                    // For identifiers, check if it's capitalized (class/type convention)
-                    if (next.type == TOKEN_IDENTIFIER && next.length > 0) {
-                        is_generic = (next.start[0] >= 'A' && next.start[0] <= 'Z');
-                    } else if (next.type != TOKEN_IDENTIFIER) {
-                        is_generic = true;  // Type keyword like i32, f64, string, etc.
-                    }
-                }
-            }
-
-            if (is_generic) {
-            advance(parser);  // consume '<'
-
-            // Parse type arguments
-            int type_arg_capacity = 4;
-            int type_arg_count = 0;
-            DataType* type_args = ALLOCATE(DataType, type_arg_capacity);
-            char** type_arg_classes = ALLOCATE(char*, type_arg_capacity);
-
-            do {
-                if (type_arg_count >= type_arg_capacity) {
-                    type_arg_capacity = GROW_CAPACITY(type_arg_capacity);
-                    type_args = GROW_ARRAY(DataType, type_args, type_arg_count, type_arg_capacity);
-                    type_arg_classes = GROW_ARRAY(char*, type_arg_classes, type_arg_count, type_arg_capacity);
-                }
-
-                char* arg_class_name = NULL;
-                type_args[type_arg_count] = parse_type_with_class(parser, &arg_class_name);
-                type_arg_classes[type_arg_count] = arg_class_name;
-                type_arg_count++;
-            } while (match(parser, TOKEN_COMMA));
-
-            consume_generic_close(parser, "Expected '>' after generic type arguments");
-
-            // Create generic instantiation expression
-            Expr* expr = ALLOCATE(Expr, 1);
-            expr->type = EXPR_GENERIC_INST;
-            expr->line = name_token.line;
-            expr->column = name_token.column;
-            expr->data_type = TYPE_CLASS;  // Generic instantiation produces a class type
-            expr->class_name = NULL;  // Will be set during semantic analysis
-            expr->type_info = NULL;
-
-            expr->as.generic_inst.base_name = name;
-            expr->as.generic_inst.type_args = type_args;
-            expr->as.generic_inst.type_arg_classes = type_arg_classes;
-            expr->as.generic_inst.type_arg_count = type_arg_count;
-
-            return expr;
-            } // end if (is_generic)
-        } // end if (check TOKEN_LESS)
+        // A call with type arguments: swap<int>(a, b)
+        if (check(parser, TOKEN_LESS) && starts_type_arguments(parser)) {
+            char* instance = parse_type_arguments(parser, name, name_token.line,
+                                                  name_token.column);
+            free(name);
+            return create_variable_expr(instance, name_token.line, name_token.column);
+        }
 
         // Check for static member access: ClassName.member
         if (check(parser, TOKEN_DOT)) {
@@ -2195,6 +2185,19 @@ static Stmt* var_declaration(Parser* parser) {
     return stmt;
 }
 
+/* Ends a declaration that started with `<T>`: `first` is what followed. */
+static void keep_template(Parser* parser, const char* name, bool is_class,
+                          const TypeParam* params, int param_count,
+                          const Token* first, int line, int col) {
+    const char* end = parser->previous.start + parser->previous.length;
+    generics_set_open_params(NULL, 0);
+    if (!parser->panic_mode)
+        generics_add_template(name, is_class, params, param_count, first->start,
+                              (size_t)(end - first->start), first, line, col);
+}
+
+static Stmt* function_rest(Parser* parser, char* name, int line, int col);
+
 static Stmt* function_declaration(Parser* parser) {
     int line = parser->previous.line;
     int col = parser->previous.column;
@@ -2203,12 +2206,21 @@ static Stmt* function_declaration(Parser* parser) {
     char* name = copy_identifier(&parser->previous);
 
     // Check for generic type parameters: Func swap<T>(a: T, b: T) -> Void
-    TypeParam* type_params = NULL;
-    int type_param_count = 0;
     if (match(parser, TOKEN_LESS)) {
-        type_params = parse_type_params(parser, &type_param_count);
+        int type_param_count = 0;
+        TypeParam* type_params = parse_type_params(parser, &type_param_count);
+        const Token first = parser->current;
+        Stmt* stmt = function_rest(parser, name, line, col);
+        stmt->as.function.type_params = type_params;
+        stmt->as.function.type_param_count = type_param_count;
+        keep_template(parser, name, false, type_params, type_param_count, &first, line, col);
+        return stmt;
     }
+    return function_rest(parser, name, line, col);
+}
 
+/* Everything after the name and the type parameters. */
+static Stmt* function_rest(Parser* parser, char* name, int line, int col) {
     consume(parser, TOKEN_LPAREN, "Expected '(' after function name");
 
     // Parameters
@@ -2277,11 +2289,13 @@ static Stmt* function_declaration(Parser* parser) {
 
     Stmt* stmt = create_function_stmt(name, params, param_count, return_type, body, line, col);
     stmt->as.function.return_type_info = return_type_info;
-    // Add generic type parameters
-    stmt->as.function.type_params = type_params;
-    stmt->as.function.type_param_count = type_param_count;
+    stmt->as.function.type_params = NULL;
+    stmt->as.function.type_param_count = 0;
     return stmt;
 }
+
+static Stmt* class_rest(Parser* parser, char* class_name, const char* constructor_name,
+                        int line, int col);
 
 static Stmt* class_declaration(Parser* parser) {
     int line = parser->previous.line;
@@ -2291,12 +2305,23 @@ static Stmt* class_declaration(Parser* parser) {
     char* class_name = copy_identifier(&parser->previous);
 
     // Check for generic type parameters: Class List<T> or Class Map<K, V>
-    TypeParam* type_params = NULL;
-    int type_param_count = 0;
     if (match(parser, TOKEN_LESS)) {
-        type_params = parse_type_params(parser, &type_param_count);
+        int type_param_count = 0;
+        TypeParam* type_params = parse_type_params(parser, &type_param_count);
+        const Token first = parser->current;
+        Stmt* stmt = class_rest(parser, class_name, class_name, line, col);
+        stmt->as.class_stmt.type_params = type_params;
+        stmt->as.class_stmt.type_param_count = type_param_count;
+        keep_template(parser, class_name, true, type_params, type_param_count, &first, line, col);
+        return stmt;
     }
+    return class_rest(parser, class_name, class_name, line, col);
+}
 
+/* Everything after the name and the type parameters. In an instance of a
+ * template, constructors have the name of the template. */
+static Stmt* class_rest(Parser* parser, char* class_name, const char* constructor_name,
+                        int line, int col) {
     // Check for inheritance
     char* parent_name = NULL;
     if (match(parser, TOKEN_EXTENDS)) {
@@ -2452,7 +2477,11 @@ static Stmt* class_declaration(Parser* parser) {
                 : copy_identifier(&method_name_token);
 
             methods[method_count].is_constructor =
-                is_constructor_name(class_name, methods[method_count].name);
+                is_constructor_name(constructor_name, methods[method_count].name);
+            if (methods[method_count].is_constructor && class_name != constructor_name) {
+                free(methods[method_count].name);
+                methods[method_count].name = strdup(class_name);
+            }
 
             consume(parser, TOKEN_LPAREN, "Expected '(' after method name");
 
@@ -2591,9 +2620,8 @@ static Stmt* class_declaration(Parser* parser) {
 
     Stmt* stmt = create_class_stmt(class_name, parent_name, fields, field_count,
                                    methods, method_count, line, col);
-    // Add generic type parameters
-    stmt->as.class_stmt.type_params = type_params;
-    stmt->as.class_stmt.type_param_count = type_param_count;
+    stmt->as.class_stmt.type_params = NULL;
+    stmt->as.class_stmt.type_param_count = 0;
     stmt->as.class_stmt.implements = implements;
     stmt->as.class_stmt.implements_count = implements_count;
     return stmt;
@@ -3013,6 +3041,7 @@ static Stmt* trait_statement(Parser* parser) {
     stmt->as.trait_stmt.method_count    = cnt;
     stmt->as.trait_stmt.type_params     = type_params;
     stmt->as.trait_stmt.type_param_count = type_param_count;
+    generics_set_open_params(NULL, 0);
     stmt->as.trait_stmt.super_traits    = NULL;
     stmt->as.trait_stmt.super_count     = 0;
     return stmt;
@@ -3267,6 +3296,7 @@ static Stmt* impl_declaration(Parser* parser) {
     stmt->as.impl_stmt.method_count = method_count;
     stmt->as.impl_stmt.type_params = type_params;
     stmt->as.impl_stmt.type_param_count = type_param_count;
+    generics_set_open_params(NULL, 0);
     return stmt;
 }
 
@@ -3358,6 +3388,89 @@ Stmt** parse(Parser* parser, int* stmt_count) {
     drop_pending_fn_type_info();
     *stmt_count = count;
     return statements;
+}
+
+/* Parses the text of a template with its parameters bound to one instance. */
+static Stmt* parse_instance(const GenericInstance* instance, const GenericTemplate* from) {
+    Lexer lexer;
+    Parser parser;
+    char* name = strdup(instance->name);
+    Stmt* stmt;
+    init_lexer(&lexer, from->text);
+    lexer.line = from->line;
+    lexer.column = from->column;
+    init_parser(&parser, &lexer);
+    stmt = from->is_class
+        ? class_rest(&parser, name, from->name, from->decl_line, from->decl_column)
+        : function_rest(&parser, name, from->decl_line, from->decl_column);
+    parser_destroy(&parser);
+    return stmt;
+}
+
+bool parse_generic_instances(Stmt*** statements, int* stmt_count) {
+    enum { INSTANCE_LIMIT = 1000 };
+    Stmt** made = NULL;
+    bool ok = true;
+
+    /* An instance can ask for more of them. */
+    for (int i = 0; ok && i < generics_instance_count(); i++) {
+        const GenericInstance instance = *generics_instance(i);
+        const GenericTemplate* from = generics_find_template(instance.base);
+        char message[320];
+        message[0] = '\0';
+        if (!from)
+            snprintf(message, sizeof(message), "'%.200s' has no type parameters", instance.base);
+        else if (from->param_count != instance.arg_count)
+            snprintf(message, sizeof(message), "'%.200s' has %d type parameter(s), but got %d",
+                     instance.base, from->param_count, instance.arg_count);
+        else if (i >= INSTANCE_LIMIT)
+            snprintf(message, sizeof(message), "Too many instances of generic declarations, "
+                     "the last one is '%.200s'", instance.spelling);
+        if (message[0]) {
+            report_error(instance.line, instance.column, message);
+            ok = i < INSTANCE_LIMIT;
+            made = GROW_ARRAY(Stmt*, made, i, i + 1);
+            made[i] = NULL;
+            continue;
+        }
+        generics_bind(i);
+        made = GROW_ARRAY(Stmt*, made, i, i + 1);
+        made[i] = parse_instance(&instance, from);
+        generics_bind(-1);
+    }
+
+    /* The instances take the place of their template. One that is never used
+     * stays, and is checked as far as that is possible without types. */
+    if (generics_instance_count() > 0) {
+        const int total = ok ? generics_instance_count() : INSTANCE_LIMIT;
+        Stmt** merged = ALLOCATE(Stmt*, *stmt_count + total);
+        int count = 0;
+        for (int s = 0; s < *stmt_count; s++) {
+            Stmt* stmt = (*statements)[s];
+            const char* name = NULL;
+            bool used = false;
+            if (stmt && stmt->type == STMT_FUNCTION && stmt->as.function.type_param_count > 0)
+                name = stmt->as.function.name;
+            else if (stmt && stmt->type == STMT_CLASS && stmt->as.class_stmt.type_param_count > 0)
+                name = stmt->as.class_stmt.name;
+            for (int i = 0; name && i < total; i++) {
+                if (!made[i] || strcmp(generics_instance(i)->base, name) != 0) continue;
+                merged[count++] = made[i];
+                made[i] = NULL;
+                used = true;
+            }
+            if (used) free_stmt(stmt);
+            else merged[count++] = stmt;
+        }
+        for (int i = 0; i < total; i++)
+            if (made[i]) free_stmt(made[i]);
+        free(*statements);
+        *statements = merged;
+        *stmt_count = count;
+    }
+    free(made);
+    generics_reset();
+    return !had_error;
 }
 
 void parser_destroy(Parser* parser) {
