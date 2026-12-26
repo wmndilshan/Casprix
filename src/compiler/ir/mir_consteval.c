@@ -464,14 +464,16 @@ bool mir_consteval_call(MirConstEval* ce, MirFunction* func,
                     ce->current_func = previous_func;
                     return false;
                 }
-                MirConstValue call_args[16];
                 int nca = inst->as.call.n_args;
-                if (nca > 16) nca = 16;
+                MirConstValue* call_args = (MirConstValue*)malloc(
+                    (size_t)(nca > 0 ? nca : 1) * sizeof(*call_args));
                 for (int i = 0; i < nca; i++) {
                     call_args[i] = *get_slot(ce, inst->as.call.args[i]);
                 }
                 MirConstValue call_result;
-                if (!mir_consteval_call(ce, callee, call_args, nca, &call_result)) {
+                bool known = mir_consteval_call(ce, callee, call_args, nca, &call_result);
+                free(call_args);
+                if (!known) {
                     ce->call_depth--;
                     ce->current_func = previous_func;
                     return false;

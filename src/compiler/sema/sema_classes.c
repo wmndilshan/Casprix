@@ -106,8 +106,12 @@ static void register_class(SemanticAnalyzer* analyzer, Stmt** statements, int co
     for (int i = 0; i < decl->field_count; i++) {
         const FieldDecl* field = &decl->fields[i];
         FieldSymbol* added;
-        add_field_to_class(class_sym, field->name, field->type, field->class_name,
-                           field->is_static, field->access, field->is_const, field->is_mutable);
+        if (!add_field_to_class(class_sym, field->name, field->type, field->class_name,
+                                field->is_static, field->access, field->is_const,
+                                field->is_mutable)) {
+            class_error(stmt, "Class '%s' already has a field '%s'", decl->name, field->name);
+            continue;
+        }
         added = find_field(class_sym, field->name);
         if (added) added->type_info = field->type_info;
     }

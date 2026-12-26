@@ -11,6 +11,7 @@
 #include "support/error.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 /* ─── Lifecycle ─── */
 
@@ -24,6 +25,11 @@ void escape_analyzer_reset(EscapeAnalyzer* ea) {
     ea->count         = 0;
     ea->current_scope = 0;
     ea->in_closure    = false;
+}
+
+void escape_analyzer_destroy(EscapeAnalyzer* ea) {
+    free(ea->entries);
+    memset(ea, 0, sizeof(EscapeAnalyzer));
 }
 
 /* ─── Scope tracking ─── */
@@ -40,7 +46,11 @@ void escape_exit_scope(EscapeAnalyzer* ea) {
 
 EscapeInfo* escape_register_var(EscapeAnalyzer* ea, const char* name,
                                  bool is_parameter) {
-    if (ea->count >= MAX_ESCAPE_ENTRIES) return NULL;
+    if (ea->count == ea->capacity) {
+        ea->capacity = ea->capacity ? ea->capacity * 2 : 64;
+        ea->entries = (EscapeInfo*)realloc(ea->entries,
+                                           (size_t)ea->capacity * sizeof(EscapeInfo));
+    }
 
     EscapeInfo* info = &ea->entries[ea->count++];
     info->var_name      = name;

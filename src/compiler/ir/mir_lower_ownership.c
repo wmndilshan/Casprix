@@ -158,6 +158,8 @@ bool mir_lower_expr_may_call(const Expr* expr) {
         case EXPR_MEMBER_ACCESS:
             return expr->as.member.is_method_call ||
                    mir_lower_expr_may_call(expr->as.member.object);
+        case EXPR_STATIC_ACCESS:
+            return expr->as.static_access.is_method_call;
         default:
             return true;
     }

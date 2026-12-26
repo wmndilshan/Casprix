@@ -46,6 +46,12 @@ option(BUILD_PACKAGE_MANAGER "Build casprix-pkg utility"             ON)
 option(BUILD_TESTS           "Build and register the test suite"     ON)
 option(ENABLE_AVX2           "Enable AVX2/FMA SIMD optimizations"    ON)
 option(ENABLE_DEBUG_LOGGING  "Compile with DEBUG_LOGGING defined"    OFF)
+set(CASPRIX_DEFAULT_BACKEND "legacy" CACHE STRING
+    "Backend for programs compiled without a backend option: legacy or mir")
+set_property(CACHE CASPRIX_DEFAULT_BACKEND PROPERTY STRINGS legacy mir)
+if(NOT CASPRIX_DEFAULT_BACKEND MATCHES "^(legacy|mir)$")
+    message(FATAL_ERROR "CASPRIX_DEFAULT_BACKEND must be legacy or mir")
+endif()
 option(ENABLE_SKIA_GUI       "Enable Skia-based GUI framework"       OFF)
 option(SKIA_GUI_ENABLE_ASAN  "Enable AddressSanitizer for skia_gui consumers" OFF)
 option(SKIA_GUI_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer for skia_gui consumers" OFF)
@@ -222,6 +228,9 @@ set(MIR_SOURCES
     src/compiler/ir/mir_builder.c
     src/compiler/ir/mir_printer.c
     src/compiler/ir/mir_lower.c
+    src/compiler/ir/mir_lower_globals.c
+    src/compiler/ir/mir_lower_arrays.c
+    src/compiler/ir/mir_lower_control.c
     src/compiler/ir/mir_lower_ownership.c
     src/compiler/ir/mir_lower_abi.c
     src/compiler/ir/mir_lower_strbuf.c
@@ -266,6 +275,7 @@ set(UTIL_SOURCES
 set(DRIVER_SOURCES
     src/driver/cli.c
     src/driver/io.c
+    src/driver/native_link.c
     src/driver/pipeline.c
     src/main.c
 )
@@ -300,6 +310,7 @@ if(BUILD_COMPILER)
         CASPRIX_EXTERNAL_SANITIZER_FLAGS="${CASPRIX_SANITIZER_FLAGS}"
         CASPRIX_SANITIZER_CONFIG="${CASPRIX_SANITIZERS}"
         CASPRIX_RUNTIME_ABI="${CASPRIX_RUNTIME_ABI}"
+        CASPRIX_DEFAULT_BACKEND_MIR=$<STREQUAL:${CASPRIX_DEFAULT_BACKEND},mir>
     )
     target_link_libraries(casprix_compiler PRIVATE
         casprix_compile_options
@@ -483,6 +494,8 @@ if(BUILD_RUNTIME)
     if(EXISTS "${CMAKE_SOURCE_DIR}/runtime/sync/lockfree_deque.c")
         list(APPEND RUNTIME_SOURCES runtime/sync/lockfree_deque.c)
     endif()
+    # Functions declared by lib/std/sync/atomic.cpx and lib/net/Socket.cpx
+    list(APPEND RUNTIME_SOURCES runtime/sync/atomic.c runtime/net/socket_runtime.c)
 
     # Network
     foreach(_f socket http http_server)
@@ -646,7 +659,9 @@ endif()
 # Skia GUI framework
 # ============================================================================
 
-if(EXISTS "${CMAKE_SOURCE_DIR}/runtime/skia/scene_graph.c")
+# The window and drawing code exists for Windows and Android only. Elsewhere
+# there is no archive, and the driver says that the GUI runtime is missing.
+if((WIN32 OR ANDROID) AND EXISTS "${CMAKE_SOURCE_DIR}/runtime/skia/scene_graph.c")
     set(SKIA_DIR "${CMAKE_SOURCE_DIR}/third_party/skia")
     option(USE_SKIA_BACKEND
         "Use real Skia C++ backend (requires MSVC-compatible toolchain)" OFF)

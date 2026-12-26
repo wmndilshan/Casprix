@@ -5,8 +5,11 @@ Each program builds and rewires a graph of objects with class, array, string,
 strbuf and closure fields, so cycles through all of them are common. The objects
 belong to three classes that override each other's methods, module variables
 keep some of them alive between functions, and temporaries are used in place of
-variables. A model in this file runs the same statements and predicts the
-result. Every backend must agree with the model and release everything it
+variables. Static class fields, generic functions and classes, expression
+functions, recursion, and matches and branches that return on every path work on
+the same objects. Programs for the native backends also call C functions, which
+the interpreter cannot. A model in this file runs the same statements and
+predicts the result. Every backend must agree with the model and release everything it
 allocated.
 
 With --invalid, each program also gets one ownership or typing mistake, and the
@@ -113,9 +116,94 @@ func total(xs: Array<Node>) -> int {
     }
     return t
 }
+enum Kind { Even, Odd, Far }
+class Shared {
+    static mut seen: int = 2
+    static mut last: Node = make(5)
+    static func note(n: Node) -> int {
+        Shared.last = n
+        Shared.seen = (Shared.seen * 5 + n.v) % 211
+        return Shared.seen
+    }
+}
+class Cell<T> {
+    mut item: T
+    mut spare: T
+    func Cell(item: T, spare: T) {
+        this.item = item
+        this.spare = spare
+    }
+    func swap() -> T {
+        let old: T = this.item
+        this.item = this.spare
+        this.spare = old
+        return old
+    }
+}
+func same<T>(x: T) -> T => x
+func choose<T>(a: T, b: T, first: bool) -> T {
+    if first {
+        return a
+    } else {
+        return b
+    }
+}
+func value_of(n: Node) -> int => n.v
+func next_of(n: Node) -> Node => n.next
+func kind_of(n: Node) -> Kind {
+    if n.v > 40 {
+        return Kind.Far
+    } else if n.v % 2 == 0 {
+        return Kind.Even
+    } else {
+        return Kind.Odd
+    }
+}
+func weigh(n: Node, other: Node, k: int) -> int {
+    match kind_of(n) {
+        Kind.Even => {
+            if n.name == other.name {
+                return k
+            } else {
+                return n.v
+            }
+        }
+        Kind.Odd => {
+            n.next = other
+            return k + 1
+        }
+        Kind.Far => {
+            let fresh: Node = make(k)
+            fresh.next = other
+            return fresh.v + other.v
+        }
+    }
+}
+func walk(n: Node, depth: int) -> Node {
+    if depth == 0 {
+        return n
+    }
+    if depth % 2 == 0 {
+        return walk(n.kids[depth % 3], depth - 1)
+    }
+    return walk(n.next, depth - 1)
+}
+func sum_down(n: Node, depth: int) -> int {
+    let here: Node = make(n.v)
+    here.next = n
+    if depth == 0 {
+        return here.v
+    }
+    return here.v + sum_down(n.next, depth - 1)
+}
 mut root: Node = make(7)
 mut tick: int = 3
 mut shelf: Array<Node> = [root, make_leaf(8, root), make_deep(9, root)]
+"""
+
+# Only for backends that can call C.
+FFI = """extern func abs(x: int) -> int
+extern func strlen(s: string) -> int
 """
 
 
@@ -164,6 +252,26 @@ class Deep(Leaf):
         return lambda x: (inner(x) + self.w) % 997
 
 
+def weigh(n: Node, other: Node, k: int) -> int:
+    if n.v > 40:
+        return k + other.v
+    if n.v % 2 == 0:
+        return k if n.name == other.name else n.v
+    n.next = other
+    return k + 1
+
+
+def walk(n: Node, depth: int) -> Node:
+    while depth:
+        n = n.kids[depth % 3] if depth % 2 == 0 else n.next
+        depth -= 1
+    return n
+
+
+def sum_down(n: Node, depth: int) -> int:
+    return n.v + (sum_down(n.next, depth - 1) if depth else 0)
+
+
 class Return(Exception):
     pass
 
@@ -171,8 +279,12 @@ class Return(Exception):
 class Program:
     """Generates source and runs the model at the same time."""
 
-    def __init__(self, rng: random.Random) -> None:
+    def __init__(self, rng: random.Random, ffi: bool, most: int) -> None:
         self.rng = rng
+        self.ffi = ffi
+        self.most = most
+        self.seen = 2
+        self.last = Node(5)
         self.lines: list[str] = []
         self.fresh = 0
         self.root = Node(7)
@@ -200,7 +312,7 @@ class Program:
                 self.emit(1, f"let n{i}: Node = {maker}({value}, {other})")
                 nodes[f"n{i}"] = cls(value, nodes[other])
         try:
-            for _ in range(self.rng.randint(6, 22)):
+            for _ in range(self.rng.randint(6, self.most)):
                 self.statement(1, nodes)
             self.emit(1, "return t")
         except Return:
@@ -213,12 +325,14 @@ class Program:
         self.t = (self.t + value) % 100003
 
     def path(self, nodes: dict[str, Node]) -> tuple[str, Node]:
-        at = self.rng.randrange(12)
+        at = self.rng.randrange(13)
         if at == 0:
             name, node = "root", self.root
         elif at == 1:
             i = self.rng.randrange(3)
             name, node = f"shelf[{i}]", self.shelf[i]
+        elif at == 2:
+            name, node = "Shared.last", self.last
         else:
             name = self.rng.choice(sorted(nodes))
             node = nodes[name]
@@ -238,7 +352,7 @@ class Program:
         k = rng.randint(1, 9)
         self.fresh += 1
         new = f"x{self.fresh}"
-        kind = rng.randrange(32)
+        kind = rng.randrange(48 if self.ffi else 46)
         if kind == 0:
             self.emit(d, f"{a}.next = {b}")
             na.next = nb
@@ -384,6 +498,123 @@ class Program:
             self.add(d, f"total(pair({a}, make({k})))", na.v + k)
         elif kind == 31:
             self.add(d, f"Deep.of({k}).cb({k})", k + k)
+        elif kind == 32:
+            self.emit(d, f"Shared.last = {a}")
+            self.last = na
+        elif kind == 33:
+            self.last = na
+            self.seen = (self.seen * 5 + na.v) % 211
+            self.add(d, f"Shared.note({a})", self.seen)
+        elif kind == 34:
+            self.emit(d, f"Shared.seen += {a}.v")
+            self.seen += na.v
+            self.add(d, "Shared.seen", self.seen)
+        elif kind == 35:
+            self.emit(d, f"let {new}: Node = choose<Node>({a}, same<Node>({b}), {a}.v < {b}.v)")
+            if d == 1:
+                nodes[new] = na if na.v < nb.v else nb
+        elif kind == 36:
+            self.add(d, f"choose<int>({a}.v, {k}, {a}.v > {b}.v)", na.v if na.v > nb.v else k)
+        elif kind == 37:
+            self.emit(d, f"let {new}: Cell<Node> = new Cell<Node>({a}, {b})")
+            self.add(d, f"{new}.swap().score({k})", na.score(k))
+            self.add(d, f"{new}.item.v", nb.v)
+        elif kind == 38:
+            self.emit(d, f"let {new}: Cell<string> = new Cell<string>({a}.name, same<string>({b}.name))")
+            self.emit(d, f"if ({new}.swap() == {new}.item) {{")
+            self.add_if(d + 1, na.name == nb.name, k)
+            self.emit(d, "}")
+        elif kind == 39:
+            self.add(d, f"value_of(next_of({a}))", na.next.v)
+        elif kind == 40:
+            self.add(d, f"weigh({a}, {b}, {k})", weigh(na, nb, k))
+        elif kind == 41:
+            self.emit(d, f"let {new}: Node = walk({a}, {k})")
+            if d == 1:
+                nodes[new] = walk(na, k)
+        elif kind == 42:
+            self.add(d, f"sum_down({a}, {k})", sum_down(na, k))
+        elif kind == 43 and d == 1:
+            # Every arm but one leaves the function, some from a nested branch.
+            low, high = na.v < 20, na.v >= 45
+            self.emit(d, f"match {a}.v {{")
+            self.emit(d + 1, "0..20 => {")
+            self.emit(d + 2, f"let {new}: Node = make({k})")
+            self.emit(d + 2, f"{new}.next = {b}")
+            self.add_if(d + 2, low, k)
+            self.emit(d + 1, "}")
+            self.emit(d + 1, "20..45 => {")
+            self.emit(d + 2, f"t = (t + {b}.v) % 100003")
+            self.emit(d + 1, "}")
+            self.emit(d + 1, "_ => {")
+            self.emit(d + 2, f"if ({a}.v > {b}.v) {{")
+            self.emit(d + 3, f"let {new}: Node = make({k})")
+            self.emit(d + 3, f"{new}.next = {b}")
+            self.emit(d + 3, "return t")
+            self.emit(d + 2, "} else {")
+            self.emit(d + 3, f"return t + {k}")
+            self.emit(d + 2, "}")
+            self.emit(d + 1, "}")
+            self.emit(d, "}")
+            if high:
+                self.t += 0 if na.v > nb.v else k
+                raise Return()
+            if not low:
+                self.t = (self.t + nb.v) % 100003
+        elif kind == 44:
+            # Each variable takes the old value of another one.
+            p, q, r = (f"{c}{self.fresh}" for c in "pqr")
+            count = rng.randint(1, 5)
+            self.emit(d, f"mut {p}: int = {a}.v")
+            self.emit(d, f"mut {q}: int = {b}.v")
+            self.emit(d, f"mut {r}: int = {k}")
+            self.emit(d, f"for step{self.fresh} in 0..{count} {{")
+            order = (p, q, r) if rng.random() < 0.5 else (r, q, p)
+            branch = rng.random() < 0.5
+            self.emit(d + 1, f"let {new}: int = {order[0]}")
+            self.emit(d + 1, f"{order[0]} = {order[1]}")
+            self.emit(d + 1, f"{order[1]} = {order[2]}")
+            self.emit(d + 1, f"{order[2]} = {new}")
+            if branch:
+                self.emit(d + 1, f"if ({p} > {q}) {{")
+                self.emit(d + 2, f"{r} = {r} + 1")
+                self.emit(d + 1, "}")
+            self.emit(d, "}")
+            vp, vq, vr = na.v, nb.v, k
+            for _ in range(count):
+                vp, vq, vr = (vq, vr, vp) if order[0] == p else (vr, vp, vq)
+                if branch and vp > vq:
+                    vr += 1
+            self.add(d, f"{p} * 3 + {q} * 5 + {r} * 7", vp * 3 + vq * 5 + vr * 7)
+        elif kind == 45:
+            p, q = (f"{c}{self.fresh}" for c in "pq")
+            count = rng.randint(1, 5)
+            self.emit(d, f"mut {p}: Node = {a}")
+            self.emit(d, f"mut {q}: Node = {b}")
+            self.emit(d, f"for step{self.fresh} in 0..{count} {{")
+            self.emit(d + 1, f"let {new}: Node = {p}")
+            self.emit(d + 1, f"{p} = {q}")
+            self.emit(d + 1, f"{q} = {new}")
+            branch = rng.random() < 0.5
+            if branch:
+                self.emit(d + 1, f"if ({p}.v > {k}) {{")
+                self.emit(d + 2, f"{q} = {q}.next")
+                self.emit(d + 1, "}")
+            self.emit(d, "}")
+            np, nq = na, nb
+            for _ in range(count):
+                np, nq = nq, np
+                if branch and np.v > k:
+                    nq = nq.next
+            self.add(d, f"{p}.v * 3 + {q}.v", np.v * 3 + nq.v)
+            self.emit(d, f"let z{self.fresh}: Node = {q}")
+            if d == 1:
+                nodes[f"z{self.fresh}"] = nq
+        elif kind == 46:
+            self.add(d, f"abs({a}.v - {b}.v)", abs(na.v - nb.v))
+        elif kind == 47:
+            self.add(d, f"strlen({a}.name)", len(na.name))
+            self.add(d, f"strlen({a}.name + \"{'y' * k}\")", len(na.name) + k)
 
     def add_if(self, d: int, taken: bool, k: int) -> None:
         self.emit(d, f"t = (t + {k}) % 100003")
@@ -399,7 +630,7 @@ class Program:
         # The exit status only carries a byte, and values below 128 are safe
         # on every platform.
         main = f"func main() -> int {{\n    let sum: int = {calls}\n    return sum % 101\n}}\n"
-        return PRELUDE + "\n".join(self.lines) + "\n" + main, sum(v for _, v in self.functions) % 101
+        return (FFI if self.ffi else "") + PRELUDE + "\n".join(self.lines) + "\n" + main, sum(v for _, v in self.functions) % 101
 
 
 # Mistakes for --invalid: declarations for the end of the file, statements for
@@ -428,13 +659,13 @@ def spoil(source: str, seed: int) -> tuple[str, str]:
     return source + declaration, message
 
 
-def generate(seed: int) -> tuple[str, int]:
+def generate(seed: int, ffi: bool, most: int) -> tuple[str, int]:
     # A chain of closures can reach itself; the model then recurses forever.
     # Such a program is not a valid test, so take the next one.
     rng = random.Random(seed)
     while True:
         try:
-            return Program(rng).source()
+            return Program(rng, ffi, most).source()
         except RecursionError:
             continue
 
@@ -519,9 +750,12 @@ def main() -> int:
     out = args.output or tempfile.mkdtemp(prefix="casprix_fuzz_")
     os.makedirs(out, exist_ok=True)
     cells = []
+    modes = args.modes.split(",")
+    # Without registers, the frame of a longer function exceeds its limit.
+    most = 13 if "spill" in modes else 22
     invalid = []
     for seed in range(args.seed, args.seed + args.programs):
-        source, expect = generate(seed)
+        source, expect = generate(seed, "cvm" not in modes, most)
         path = os.path.join(out, f"fuzz_{seed}.cpx")
         with open(path, "w", newline="\n") as f:
             f.write(source)
@@ -531,7 +765,7 @@ def main() -> int:
             with open(path_bad, "w", newline="\n") as f:
                 f.write(source)
             invalid.append((args.compiler, path_bad, message))
-        for mode in args.modes.split(","):
+        for mode in modes:
             for level in (0, 2):
                 cells.append((args.compiler, path, os.path.join(out, f"fuzz_{seed}_{mode}{level}"),
                               mode, level, expect))

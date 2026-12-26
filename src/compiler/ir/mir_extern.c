@@ -6,6 +6,7 @@
  * backend has no headers; the same table keeps it from calling a function with
  * the wrong kind of argument.
  */
+#include "mir_extern.h"
 #include "mir_lower_internal.h"
 
 #include <stdio.h>
@@ -112,10 +113,18 @@ static bool result_agrees(char code, DataType type) {
     }
 }
 
+static const char* c_signature(const char* name) {
+    for (size_t i = 0; name && i < sizeof(c_functions) / sizeof(c_functions[0]); i++)
+        if (strcmp(c_functions[i].name, name) == 0) return c_functions[i].signature;
+    return NULL;
+}
+
+bool mir_is_c_function(const char* name) {
+    return c_signature(name) != NULL;
+}
+
 bool mir_lower_check_c_function(MirLowerCtx* ctx, const ExternStmt* ext) {
-    const char* code = NULL;
-    for (size_t i = 0; i < sizeof(c_functions) / sizeof(c_functions[0]) && !code; i++)
-        if (strcmp(c_functions[i].name, ext->name) == 0) code = c_functions[i].signature;
+    const char* code = c_signature(ext->name);
     if (!code) return false;
 
     if (!result_agrees(*code, ext->return_type)) {

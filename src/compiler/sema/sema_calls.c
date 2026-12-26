@@ -438,15 +438,13 @@ void sema_analyze_new_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         sema_analyze_expr(analyzer, new_expr->arguments[i]);
     }
 
-    /* Collect this class's constructor overloads in declaration order.
-     * Constructors are named exactly like the instantiated class and are not
+    /* Constructors are named exactly like the instantiated class and are not
      * inherited from parent classes. */
-    int ctor_positions[16];
     int ctor_n = 0;
-    for (int i = 0; i < class_sym->method_count && ctor_n < 16; i++) {
-        if (class_sym->methods[i].is_constructor) {
-            ctor_positions[ctor_n++] = i;
-        }
+    MethodSymbol* first_ctor = NULL;
+    for (int i = 0; i < class_sym->method_count; i++) {
+        if (!class_sym->methods[i].is_constructor) continue;
+        if (ctor_n++ == 0) first_ctor = &class_sym->methods[i];
     }
 
     if (ctor_n == 0) {
@@ -469,14 +467,17 @@ void sema_analyze_new_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     int best_pos = -1;      /* method_count index */
     int best_ctor_ord = -1; /* ordinal among constructors (0-based) */
     int best_ties = 0;
-    for (int c = 0; c < ctor_n; c++) {
-        MethodSymbol* cand = &class_sym->methods[ctor_positions[c]];
+    int ord = -1;
+    for (int i = 0; i < class_sym->method_count; i++) {
+        MethodSymbol* cand = &class_sym->methods[i];
+        if (!cand->is_constructor) continue;
+        ord++;
         int s = score_constructor(cand, new_expr->arguments, new_expr->arg_count);
         if (s < 0) continue;
         if (s > best_score) {
             best_score = s;
-            best_pos = ctor_positions[c];
-            best_ctor_ord = c;
+            best_pos = i;
+            best_ctor_ord = ord;
             best_ties = 1;
         } else if (s == best_score) {
             best_ties++;
@@ -487,11 +488,10 @@ void sema_analyze_new_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         /* No overload has a compatible signature. */
         char msg[320];
         if (ctor_n == 1) {
-            MethodSymbol* only = &class_sym->methods[ctor_positions[0]];
-            if (only->param_count != new_expr->arg_count) {
+            if (first_ctor->param_count != new_expr->arg_count) {
                 snprintf(msg, sizeof(msg),
                         "Constructor expects %d argument(s), got %d",
-                        only->param_count, new_expr->arg_count);
+                        first_ctor->param_count, new_expr->arg_count);
             } else {
                 snprintf(msg, sizeof(msg),
                         "No matching constructor for '%s': argument types do not match",

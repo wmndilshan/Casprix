@@ -116,11 +116,20 @@ static void consume_generic_close(Parser* parser, const char* message) {
     error_at_current(parser, message);
 }
 
+/* Skip a token that no part of the program will own. */
+static void discard(Parser* parser) {
+    if (parser->current.type == TOKEN_STRING) {
+        free(parser->current.literal.string_value);
+        parser->current.literal.string_value = NULL;
+    }
+    advance(parser);
+}
+
 static void synchronize(Parser* parser) {
     parser->panic_mode = false;
     
     // Guarantee progress by advancing at least once
-    advance(parser);
+    discard(parser);
     
     while (parser->current.type != TOKEN_EOF) {
         if (parser->previous.type == TOKEN_SEMICOLON) return;
@@ -137,7 +146,7 @@ static void synchronize(Parser* parser) {
                 ; // Do nothing
         }
         
-        advance(parser);
+        discard(parser);
     }
 }
 
@@ -145,7 +154,7 @@ static void synchronize_block(Parser* parser) {
     parser->panic_mode = false;
     
     // Guarantee progress by advancing at least once
-    advance(parser);
+    discard(parser);
     
     while (parser->current.type != TOKEN_EOF) {
         if (parser->current.type == TOKEN_RBRACE) return;
@@ -181,7 +190,7 @@ static void synchronize_block(Parser* parser) {
                 break;
         }
         
-        advance(parser);
+        discard(parser);
     }
 }
 
@@ -290,7 +299,7 @@ static bool is_constructor_name(const char* class_name, const char* method_name)
     return strcmp(method_name, class_name) == 0;
 }
 
-/* At '<': true for `<types>(`, as opposed to a comparison. */
+/* At '<': true for `<types>(` and `<types>.`, as opposed to a comparison. */
 static bool starts_type_arguments(Parser* parser) {
     Lexer ahead;
     int depth = 0;
@@ -308,8 +317,25 @@ static bool starts_type_arguments(Parser* parser) {
                 if (!is_simple_type_token(token.type) && !is_parameterized_type_token(token.type))
                     return false;
         }
-        if (depth <= 0) return depth == 0 && scan_token(&ahead).type == TOKEN_LPAREN;
+        if (depth <= 0) {
+            /* A call, or a static member of a generic class. */
+            CpxTokenType next = scan_token(&ahead).type;
+            return depth == 0 && (next == TOKEN_LPAREN || next == TOKEN_DOT);
+        }
     }
+}
+
+static char* parse_type_arguments(Parser* parser, const char* name, int line, int col);
+
+/* The expression for a name that was just read, with the type arguments that
+ * may follow it: swap<int>(a, b), Cell<int>.count. Takes over `name`. */
+static Expr* parse_name_expression(Parser* parser, char* name, int line, int col) {
+    if (check(parser, TOKEN_LESS) && starts_type_arguments(parser)) {
+        char* instance = parse_type_arguments(parser, name, line, col);
+        free(name);
+        name = instance;
+    }
+    return create_variable_expr(name, line, col);
 }
 
 static Expr** parse_call_arguments(Parser* parser, int* out_count, const char* closing_message) {
@@ -1272,29 +1298,9 @@ static Expr* primary(Parser* parser) {
             }
         }
 
-        // A call with type arguments: swap<int>(a, b)
-        if (check(parser, TOKEN_LESS) && starts_type_arguments(parser)) {
-            char* instance = parse_type_arguments(parser, name, name_token.line,
-                                                  name_token.column);
-            free(name);
-            return create_variable_expr(instance, name_token.line, name_token.column);
-        }
-
-        // Check for static member access: ClassName.member
-        if (check(parser, TOKEN_DOT)) {
-            // This could be either:
-            // 1. Variable followed by member access (handled in postfix)
-            // 2. ClassName.staticMember (static access)
-            // We'll create a variable expr and let semantic analysis determine if it's a class
-            // Actually, let's handle it here to avoid ambiguity
-
-            // Peek ahead: if identifier starts with uppercase, might be class name
-            // For now, create variable expr and let postfix/semantic handle it
-            // We'll convert EXPR_MEMBER_ACCESS to EXPR_STATIC_ACCESS in semantic if needed
-            return create_variable_expr(name, name_token.line, name_token.column);
-        }
-
-        return create_variable_expr(name, name_token.line, name_token.column);
+        /* ClassName.member is parsed as member access; the analyzer turns it
+         * into EXPR_STATIC_ACCESS. */
+        return parse_name_expression(parser, name, name_token.line, name_token.column);
     }
     
     if (match(parser, TOKEN_LPAREN)) {
@@ -2874,7 +2880,7 @@ static Stmt* declaration(Parser* parser) {
         // Put the identifier into an expression and continue from there.
 
         char* var_name = copy_identifier(&id_token);
-        Expr* expr = create_variable_expr(var_name, id_token.line, id_token.column);
+        Expr* expr = parse_name_expression(parser, var_name, id_token.line, id_token.column);
 
         // Now continue parsing the rest as postfix operations (., [])
         expr = postfix_with_expr(parser, expr);

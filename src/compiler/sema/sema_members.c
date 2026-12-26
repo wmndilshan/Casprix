@@ -83,6 +83,9 @@ void sema_analyze_this_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     expr->data_type = TYPE_CLASS;
 }
 
+static FieldSymbol* find_field_with_owner(ClassSymbol* class_sym, const char* name,
+                                          ClassSymbol** owner_out);
+
 static void set_field_type(SemanticAnalyzer* analyzer, Expr* expr, ClassSymbol* cls,
                            const FieldSymbol* field) {
     if (!sema_can_access_member(analyzer, cls, field->access, expr->line, expr->column,
@@ -234,7 +237,10 @@ void sema_analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     // This prevents error messages about undefined variables when the "variable" is actually a class name
     if (member->object->type == EXPR_VARIABLE) {
         VariableExpr* var = &member->object->as.variable;
-        ClassSymbol* potential_class = lookup_class(analyzer->symbols, var->name);
+        const Symbol* named = lookup_symbol(analyzer->symbols, var->name);
+        /* A variable hides a class of the same name. */
+        ClassSymbol* potential_class = named && (named->kind == SYMBOL_VARIABLE || named->kind == SYMBOL_PARAMETER)
+            ? NULL : lookup_class(analyzer->symbols, var->name);
 
         if (potential_class) {
             // This is static member access: ClassName.staticMember
@@ -384,6 +390,15 @@ void sema_analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             expr->data_type = TYPE_ERROR;
             return;
         }
+        if (field->is_static) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "Field '%s' is static; use '%s.%s' instead of an object",
+                     field->name, class_sym->name, field->name);
+            report_semantic_error(expr->line, expr->column, msg);
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
 
         set_field_type(analyzer, expr, class_sym, field);
     }
@@ -430,6 +445,21 @@ void sema_analyze_static_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     if (static_access->is_method_call) {
         // Look up static method
         MethodSymbol* method = find_method(class_sym, static_access->member_name);
+        const FieldSymbol* callable = method ? NULL
+            : find_field(class_sym, static_access->member_name);
+        if (callable && callable->is_static && callable->type == TYPE_FUNC) {
+            /* Class.callback(args) calls the function value held by the field. */
+            const StaticAccessExpr call = *static_access;
+            Expr* callee = create_static_access_expr(call.class_name, call.member_name,
+                                                     false, NULL, 0, expr->line, expr->column);
+            expr->type = EXPR_CALL;
+            expr->as.call.callee = callee;
+            expr->as.call.name = NULL;
+            expr->as.call.arguments = call.arguments;
+            expr->as.call.arg_count = call.arg_count;
+            sema_analyze_call_expr(analyzer, expr);
+            return;
+        }
         if (!method) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Method '%s' not found in class '%s'",
@@ -453,7 +483,8 @@ void sema_analyze_static_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
                                  static_access->arg_count);
     } else {
         // Static field access
-        FieldSymbol* field = find_field(class_sym, static_access->member_name);
+        ClassSymbol* owner = NULL;
+        FieldSymbol* field = find_field_with_owner(class_sym, static_access->member_name, &owner);
         if (!field) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Field '%s' not found in class '%s'",
@@ -473,7 +504,12 @@ void sema_analyze_static_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             return;
         }
 
-        set_field_type(analyzer, expr, class_sym, field);
+        /* A subclass names the same storage as the class that declares the field. */
+        if (owner != class_sym) {
+            free(static_access->class_name);
+            static_access->class_name = strdup(owner->name);
+        }
+        set_field_type(analyzer, expr, owner, field);
     }
 }
 
@@ -570,7 +606,9 @@ void sema_validate_assignment_target_mutability(SemanticAnalyzer* analyzer, Stmt
         !is_constructor_field_initialization(analyzer, assign->target, owner_class)) {
         char msg[256];
         snprintf(msg, sizeof(msg),
-                 "Cannot assign to immutable field '%s' outside its constructor",
+                 field->is_static ? "Cannot assign to immutable static field '%s'"
+                                  : "Cannot assign to immutable field '%s' outside its constructor",
                  field->name);
+        report_semantic_error(stmt->line, stmt->column, msg);
     }
 }

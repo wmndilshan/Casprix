@@ -62,7 +62,7 @@ static void enter_function(MirLowerCtx* ctx, MirFunction* func, FunctionScope* s
     ctx->arc_owned_count = 0;
     ctx->arc_owned_capacity = 0;
     ctx->arc_scope_depth = 0;
-    ctx->loop_depth = 0;
+    ctx->loop = NULL;
     ctx->lowering_toplevel = false;
     mir_builder_init(&ctx->builder, ctx->module, func);
     mir_builder_set_block(&ctx->builder, mir_function_add_block(func, "entry"));

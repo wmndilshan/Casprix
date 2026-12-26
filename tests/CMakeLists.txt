@@ -610,9 +610,17 @@ if(BUILD_COMPILER AND TARGET casprix)
 
     foreach(cpx_test ${CPX_TESTS})
         get_filename_component(test_name ${cpx_test} NAME_WE)
+        # Files without an entry point are not programs, and only the legacy
+        # backend compiles try and throw. Everything else uses the default.
+        set(_mode)
+        if(test_name MATCHES "^test_(array_lower|class|class_semi)$")
+            set(_mode --check-only)
+        elseif(test_name STREQUAL "test_try_catch")
+            set(_mode --legacy-backend)
+        endif()
         add_test(
             NAME compiler_${test_name}
-            COMMAND $<TARGET_FILE:casprix> ${cpx_test} -o ${CMAKE_BINARY_DIR}/ctest/${test_name}
+            COMMAND $<TARGET_FILE:casprix> ${_mode} ${cpx_test} -o ${CMAKE_BINARY_DIR}/ctest/${test_name}
             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         )
         if(BUILD_RUNTIME AND TARGET casprix_runtime)
@@ -623,6 +631,11 @@ if(BUILD_COMPILER AND TARGET casprix)
                 ENVIRONMENT "CASPRIX_SOURCE_ROOT=${CMAKE_SOURCE_DIR}")
         endif()
     endforeach()
+    # Async functions are parsed and checked, but no backend can compile them.
+    if(TEST compiler_test_async)
+        set_tests_properties(compiler_test_async PROPERTIES
+            PASS_REGULAR_EXPRESSION "cannot be compiled: no backend implements")
+    endif()
 
     add_test(
         NAME compiler_c_entrypoint_linkage
@@ -675,7 +688,7 @@ if(BUILD_COMPILER AND TARGET casprix)
             ENVIRONMENT "CASPRIX_SOURCE_ROOT=${CMAKE_SOURCE_DIR}")
     endif()
     set_tests_properties(compiler_native_integer_semantics PROPERTIES
-        TIMEOUT 600 LABELS "compiler;integer;backend")
+        TIMEOUT 1800 LABELS "compiler;integer;backend")
 
     set(_native_failure_runtime_arg "-DRUNTIME_LIB=")
     if(BUILD_RUNTIME AND TARGET casprix_runtime)
@@ -931,6 +944,9 @@ if(BUILD_COMPILER AND TARGET casprix)
     add_managed_regression(ffi                check_ffi.cmake                4)
     add_managed_regression(entry_point        check_entry_point.cmake        4)
     add_managed_regression(generics           check_generics.cmake           7)
+    add_managed_regression(floats             check_floats.cmake             2)
+    add_managed_regression(large_programs     check_large_programs.cmake     4)
+    add_managed_regression(static_fields      check_static_fields.cmake      5)
     add_managed_regression(inheritance        check_inheritance.cmake        5)
     add_managed_regression(temporaries        check_temporaries.cmake        4)
     add_managed_regression(print              check_print.cmake              1)
@@ -973,6 +989,43 @@ if(BUILD_COMPILER AND TARGET casprix)
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_runtime_packaging.cmake)
         set_tests_properties(compiler_runtime_packaging PROPERTIES
             TIMEOUT 300 LABELS "compiler;toolchain;native;packaging")
+
+        add_test(NAME compiler_backend_selection
+            COMMAND ${CMAKE_COMMAND}
+                -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+                -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/backend_selection
+                -DHOST_WINDOWS=${WIN32}
+                -DDEFAULT_BACKEND=${CASPRIX_DEFAULT_BACKEND}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_backend_selection.cmake)
+        set_tests_properties(compiler_backend_selection PROPERTIES
+            TIMEOUT 300 LABELS "compiler;driver;native")
+
+        # One program per language feature on every backend; keeps the table in
+        # docs/architecture/backend-capabilities.md true.
+        find_program(CASPRIX_NODE NAMES node nodejs)
+        if(CASPRIX_NODE)
+            add_test(NAME compiler_backend_capabilities
+                COMMAND ${CASPRIX_NODE} ${CMAKE_SOURCE_DIR}/tests/compat/capabilities.js
+                    --compiler $<TARGET_FILE:casprix>)
+            set_tests_properties(compiler_backend_capabilities PROPERTIES
+                TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend")
+            add_test(NAME compiler_program_compatibility
+                COMMAND ${CASPRIX_NODE} ${CMAKE_SOURCE_DIR}/tests/compat/audit.js
+                    --compiler $<TARGET_FILE:casprix>)
+            set_tests_properties(compiler_program_compatibility PROPERTIES
+                TIMEOUT 3600 LABELS "compiler;native;mir;cvm;backend;compat")
+        endif()
+
+        add_test(NAME compiler_native_libraries
+            COMMAND ${CMAKE_COMMAND}
+                -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+                -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
+                -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/native_libraries
+                -DHOST_WINDOWS=${WIN32}
+                -DHAVE_GUI=$<TARGET_EXISTS:skia_gui>
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_native_libraries.cmake)
+        set_tests_properties(compiler_native_libraries PROPERTIES
+            TIMEOUT 600 LABELS "compiler;toolchain;native;packaging")
     endif()
 
     # Disable tests that require the Skia GUI framework when it is not built

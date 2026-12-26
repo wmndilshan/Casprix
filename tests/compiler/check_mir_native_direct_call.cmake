@@ -65,7 +65,7 @@ function(run_bool name mnemonic source)
         math(EXPR VALID_CELLS "${VALID_CELLS} + 1")
 
         set(legacy_base "${OUTPUT_DIR}/${name}_legacy_o${level}")
-        execute_process(COMMAND "${CASPRIX_EXE}" ${opt_flag} -o "${legacy_base}" "${input}"
+        execute_process(COMMAND "${CASPRIX_EXE}" --legacy-backend ${opt_flag} -o "${legacy_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
             OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
         if(NOT rc EQUAL 0)
@@ -136,7 +136,7 @@ function(run_trap name trap_code message source)
                 endif()
                 set(run_cmd "${base}${EXE_SUFFIX}")
             elseif(backend STREQUAL "legacy")
-                execute_process(COMMAND "${CASPRIX_EXE}" ${opt_flag} -o "${base}" "${input}"
+                execute_process(COMMAND "${CASPRIX_EXE}" --legacy-backend ${opt_flag} -o "${base}" "${input}"
                     WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
                     OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
                 if(NOT rc EQUAL 0)
@@ -575,7 +575,7 @@ run_reject(rej_variadic "Expected parameter name" [=[
 extern func vary(a: i64, ...) -> i64
 func main() -> i64 { return 1i64 }
 ]=])
-run_reject(rej_dup "duplicate" [=[
+run_reject(rej_dup "already declared" [=[
 func add(a: i64) -> i64 { return a }
 func add(a: i64) -> i64 { return a + 1i64 }
 func main() -> i64 { return add(1i64) }

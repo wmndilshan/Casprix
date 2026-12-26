@@ -137,90 +137,10 @@ static void track_borrow(MirBorrowChecker* bc, MirInst* inst, MirBorrowKind kind
  * Check borrow conflicts for a given source value
  * ================================================================ */
 
-static bool inst_uses_value(MirInst* inst, MirValueId val) {
-    switch (inst->opcode) {
-        case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
-        case MIR_FADD: case MIR_FSUB: case MIR_FMUL: case MIR_FDIV:
-        case MIR_BAND: case MIR_BOR: case MIR_BXOR: case MIR_SHL: case MIR_SHR:
-        case MIR_USHR:
-        case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT: case MIR_CMP_LE:
-        case MIR_CMP_GT: case MIR_CMP_GE:
-        case MIR_LOGIC_AND: case MIR_LOGIC_OR:
-            return inst->as.binary.lhs == val || inst->as.binary.rhs == val;
-
-        case MIR_NEG: case MIR_FNEG: case MIR_BNOT: case MIR_LOGIC_NOT:
-        case MIR_CAST: case MIR_BITCAST: case MIR_TRUNC:
-        case MIR_ZEXT: case MIR_SEXT: case MIR_SITOFP: case MIR_FPTOSI:
-            return inst->as.unary.operand == val;
-
-        case MIR_LOAD:
-            return inst->as.mem.ptr == val;
-        case MIR_STORE:
-            return inst->as.mem.ptr == val || inst->as.mem.value == val;
-        case MIR_METHOD_ADDR:
-        case MIR_GET_FIELD_PTR:
-        case MIR_GET_ELEM_PTR:
-            return inst->as.gep.base == val || inst->as.gep.index == val;
-
-        case MIR_CONDBR:
-            return inst->as.condbr.cond == val;
-        case MIR_RET:
-            return inst->as.ret.value == val;
-        case MIR_SWITCH:
-            return inst->as.sw.discriminant == val;
-
-        case MIR_CALL:
-        case MIR_CALL_INDIRECT:
-            if (inst->opcode == MIR_CALL_INDIRECT && inst->as.call.callee == val)
-                return true;
-            for (int i = 0; i < inst->as.call.n_args; i++)
-                if (inst->as.call.args[i] == val) return true;
-            return false;
-
-        case MIR_PHI:
-            for (int i = 0; i < inst->as.phi.n_edges; i++)
-                if (inst->as.phi.edges[i].value == val) return true;
-            return false;
-
-        case MIR_COPY: case MIR_BORROW: case MIR_BORROW_MUT: case MIR_MOVE:
-            return inst->as.transfer.source == val;
-
-        case MIR_ARC_RETAIN: case MIR_ARC_RELEASE: case MIR_DROP:
-            return inst->as.refop.ptr == val;
-
-        case MIR_STRUCT_INIT:
-            for (int i = 0; i < inst->as.struct_init.n_fields; i++)
-                if (inst->as.struct_init.fields[i] == val) return true;
-            return false;
-
-        case MIR_EXTRACT:
-            return inst->as.field_op.aggregate == val;
-        case MIR_INSERT:
-            return inst->as.field_op.aggregate == val || inst->as.field_op.insert_val == val;
-
-        case MIR_SUSPEND:
-            return inst->as.suspend.future == val;
-
-        case MIR_VEC_LOAD: case MIR_VEC_LOAD_UNALIGNED:
-        case MIR_VEC_STORE: case MIR_VEC_STORE_UNALIGNED:
-        case MIR_VEC_BROADCAST: case MIR_VEC_REDUCE_SUM:
-        case MIR_VEC_ADD: case MIR_VEC_SUB: case MIR_VEC_MUL: case MIR_VEC_DIV:
-        case MIR_VEC_MIN: case MIR_VEC_MAX:
-        case MIR_VEC_AND: case MIR_VEC_OR:  case MIR_VEC_XOR:
-        case MIR_VEC_FMA: case MIR_VEC_DOT:
-        case MIR_VEC_CMP_EQ: case MIR_VEC_CMP_LT: case MIR_VEC_CMP_GT:
-        case MIR_VEC_SELECT:
-            return inst->as.vec.a == val || inst->as.vec.b == val || inst->as.vec.c == val;
-
-        default:
-            return false;
-    }
-}
-
 static bool is_live_after(MirBlock* bb, MirInst* start_inst, MirValueId val, bool* live_out_bb, int num_vals) {
     if (val == MIR_VALUE_NONE || val >= (MirValueId)num_vals) return false;
     for (MirInst* inst = start_inst->next; inst; inst = inst->next) {
-        if (inst_uses_value(inst, val)) return true;
+        if (mir_inst_uses(inst, val)) return true;
     }
     return live_out_bb[val];
 }
@@ -364,7 +284,7 @@ static void check_borrow_conflicts(MirBorrowChecker* bc, MirValueId source,
             }
         }
         bool active =
-            inst_uses_value(inst, existing->borrow_id) ||
+            mir_inst_uses(inst, existing->borrow_id) ||
             is_live_after(bb, inst, existing->borrow_id, live_out[bb->id], num_vals) ||
             reload_keeps_loan;
 

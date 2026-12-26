@@ -274,7 +274,10 @@ static bool direct_class_object(MirFunction* func, MirValueId id, unsigned char*
     MirInst* def;
     MirType* type;
     if (!func || id == MIR_VALUE_NONE || id >= func->next_value_id) return false;
-    if (seen[id] == 1) return false;
+    /* 1: being visited. A phi that reaches itself through a loop gets no
+     * further source from there; the other sources decide, and one that is
+     * not an object fails every phi up to the value that was asked about. */
+    if (seen[id] == 1) return true;
     if (seen[id] == 2) return true;
     if (seen[id] == 3) return false;
     seen[id] = 1;

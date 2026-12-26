@@ -1,5 +1,5 @@
 /*
- * Internal interface shared between mir_lower.c and mir_lower_ownership.c.
+ * Internal interface shared by the files that lower the syntax tree to MIR.
  * Not part of the public compiler API.
  */
 #ifndef MIR_LOWER_INTERNAL_H
@@ -37,6 +37,11 @@ MirType* mir_lower_type(MirLowerCtx* ctx, DataType dt);
 /* Use this wherever the declared type name is known. */
 MirType* mir_lower_named_type(MirLowerCtx* ctx, DataType dt, const char* class_name);
 bool mir_lower_is_enum(MirLowerCtx* ctx, const char* type_name);
+MirType* mir_lower_declaration_storage_type(MirLowerCtx* ctx,
+                                            DeclarationStmt* decl,
+                                            Symbol* symbol);
+MirValueId mir_lower_coerce_int_width(MirLowerCtx* ctx, MirValueId val,
+                                      MirType* target_ty);
 
 /* True for element types stored inline (packed) in heap arrays. */
 bool mir_lower_scalar_elem_type(DataType dt);
@@ -66,6 +71,53 @@ void mir_lower_var_set_elem_type(MirLowerCtx* ctx, MirValueId alloca_id, DataTyp
 void mir_lower_var_set_slice_len(MirLowerCtx* ctx, MirValueId alloca_id,
                                  MirValueId slice_len_id);
 MirValueId mir_lower_var_get_slice_len(MirLowerCtx* ctx, const char* name);
+
+/* ── Arrays and slices (mir_lower_arrays.c) ─────────────────────────── */
+
+/* The address of one element, bounds checked, and the heap array object it is
+ * in, if any (see MirSlice). */
+typedef struct {
+    MirValueId ptr;
+    MirValueId object;
+    Expr* array;
+} MirElement;
+
+bool mir_lower_index_uses_length_slot(DataType dt);
+bool mir_lower_expr_heap_array_elem_type(MirLowerCtx* ctx, Expr* expr, DataType* out_dt);
+MirType* mir_lower_heap_array_data_ptr_type(MirLowerCtx* ctx, Expr* arr_expr,
+                                            DataType fallback_dt, const char* class_name);
+MirValueId mir_lower_cast_to_i64(MirLowerCtx* ctx, MirValueId val);
+MirValueId mir_lower_static_array_length(MirLowerCtx* ctx, const Expr* array);
+MirElement mir_lower_element_place(MirLowerCtx* ctx, Expr* array, MirValueId index,
+                                   DataType elem_dt, const char* class_name);
+MirValueId mir_lower_index(MirLowerCtx* ctx, Expr* expr);
+MirValueId mir_lower_array_literal(MirLowerCtx* ctx, Expr* expr);
+void mir_lower_static_array_store(MirLowerCtx* ctx, MirValueId slot,
+                                  const MirType* type, Expr* value);
+void mir_lower_slice_declaration(MirLowerCtx* ctx, DeclarationStmt* decl,
+                                 MirValueId data_slot);
+void mir_lower_slice_assignment(MirLowerCtx* ctx, const char* name, MirValueId data_slot,
+                                Expr* value);
+
+/* ── Branches, loops and matches (mir_lower_control.c) ──────────────── */
+
+void mir_lower_if(MirLowerCtx* ctx, Stmt* stmt);
+void mir_lower_while(MirLowerCtx* ctx, Stmt* stmt);
+void mir_lower_for(MirLowerCtx* ctx, Stmt* stmt);
+void mir_lower_for_in(MirLowerCtx* ctx, Stmt* stmt);
+void mir_lower_match(MirLowerCtx* ctx, Stmt* stmt);
+
+/* ── Module variables and static fields (mir_lower_globals.c) ───────── */
+
+MirValueId mir_lower_global_addr(MirLowerCtx* ctx, const char* name,
+                                 MirType* value_type, bool is_const);
+void mir_lower_own_global(MirLowerCtx* ctx, const char* name);
+void mir_lower_release_globals(MirLowerCtx* ctx);
+MirValueId mir_lower_static_field_slot(MirLowerCtx* ctx, const Expr* expr, MirType** type);
+bool mir_lower_register_static_fields(MirLowerCtx* ctx, const Stmt* stmt);
+void mir_lower_initialize_static_fields(MirLowerCtx* ctx, const Stmt* stmt);
+void mir_lower_wrap_user_main(MirLowerCtx* ctx, MirFunction* user_main);
+void mir_lower_register_global_declaration(MirLowerCtx* ctx, Stmt* stmt);
 
 /* mir_extern.c: true if the extern is a C library function. Reports a
  * declaration that does not agree with the C one. */

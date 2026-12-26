@@ -103,3 +103,16 @@ declarations_only(library_class "class Test { mut x: int
  func main() -> int { return this.x } }")
 declarations_only(library_extern "extern func test() -> array<int>")
 declarations_only(empty_file "// nothing here")
+
+# 'await' has no implementation; an async function is refused by every backend.
+foreach(mode IN ITEMS --execute --native --mir-native-direct --legacy-backend)
+    file(WRITE "${OUTPUT_DIR}/async.cpx" "async func f(x: i64) -> i64 { return x + 1 }
+async func g(x: i64) -> i64 { let y: i64 = await f(x)
+ return y + 1 }
+func main() -> int { return 0 }\n")
+    execute_process(COMMAND "${CASPRIX_EXE}" ${mode} -o "${OUTPUT_DIR}/async" "${OUTPUT_DIR}/async.cpx"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+    if(NOT rc EQUAL 65 OR NOT "${outv}${errv}" MATCHES "async function 'f' cannot be compiled")
+        message(FATAL_ERROR "async ${mode} returned ${rc}:\n${errv}\n${outv}")
+    endif()
+endforeach()

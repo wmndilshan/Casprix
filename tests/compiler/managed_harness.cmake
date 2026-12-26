@@ -199,7 +199,7 @@ function(managed_print name source expect)
                 endif()
             endif()
             execute_process(COMMAND ${command}
-                WORKING_DIRECTORY "${SOURCE_ROOT}"
+                WORKING_DIRECTORY "${SOURCE_ROOT}" ENCODING UTF8
                 RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
             string(REPLACE "\r" "" outv "${outv}")
             string(REGEX REPLACE "  Prepared MIR:[^\n]*\n" "" outv "${outv}")

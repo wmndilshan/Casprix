@@ -77,6 +77,9 @@ src/
       mir_printer.c           Textual MIR dumper
       mir_lower.c             AST → MIR lowering (expr/stmt/cfg/func/class)
       mir_lower_internal.h    Internal interface between the mir_lower_*.c files
+      mir_lower_globals.c     Module variables and static class fields
+      mir_lower_arrays.c      Arrays, slices and element access
+      mir_lower_control.c     Branches, loops, match
       mir_lower_abi.c         Parameter, argument and result conventions
       mir_lower_closure.c     Function values, captures, indirect calls
       mir_lower_strbuf.c      strbuf constructors and methods
@@ -123,9 +126,14 @@ runtime/
 
 ## 3. Backend Selection and Capability Contracts
 
-Backend selection lives in `src/driver/pipeline.c` (`uses_legacy_ast_codegen`,
+What each backend supports, feature by feature, is in
+[backend-capabilities.md](backend-capabilities.md).
+
+The command line and the default are handled in `src/driver/cli.c`
+(`choose_backend`). Backend selection lives in `src/driver/pipeline.c` (`uses_legacy_ast_codegen`,
 `uses_mir_codegen_backend`, `make_mir_backend_config`, `create_mir_backend`).
-Capability validation lives in `src/compiler/ir/mir_backend_caps.c`.
+Linking is in `src/driver/native_link.c`: it adds the full runtime and the GUI
+only for programs that need them. Capability validation lives in `src/compiler/ir/mir_backend_caps.c`.
 
 | Backend | Flag | Capability profile | Ordinary classes | Cycles | Unsupported / Rejected |
 | --- | --- | --- | --- | --- | --- |
@@ -133,7 +141,7 @@ Capability validation lives in `src/compiler/ir/mir_backend_caps.c`.
 | Direct x86-64 | `--mir-native-direct` | `MIR_CAP_MIR_X86_64_DIRECT` | Yes (`casprix_native_*`) | Yes | Floats, `$`/`_`-prefixed class names, frames > 4080 bytes; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays (`MIR_ALLOC_ARRAY`) & managed strings (`MIR_CONST_STRING`) supported |
 | Generated C | `--emit-c` | `MIR_CAP_EMIT_C` | Yes (`casprix_native_*`) | Yes when linked to runtime | `$`/`_`-prefixed class names, non-pointer refops; heap arrays & managed strings supported |
 | MIR→C→native | `--native` | `MIR_CAP_MIR_C_NATIVE` | Yes (`casprix_native_*`) | Yes | `MIR_SUSPEND`, `$`/`_`-prefixed class names; closures, `strbuf`, borrows, `MIR_DROP`, heap arrays & managed strings supported |
-| Legacy native | `--legacy-backend` | N/A (AST codegen) | Yes (scanner + cycle-clear attached) | Yes for ordinary class cycles | Static arrays rejected; string concat emits `nuwan_string_concat` (unresolved on minimal link) |
+| Legacy native | `--legacy-backend` | N/A (AST codegen) | Yes (scanner + cycle-clear attached) | Yes for ordinary class cycles | Static arrays, `strbuf`, escaping closures; leaks some temporaries |
 
 ## 4. Platform ABI Differences
 

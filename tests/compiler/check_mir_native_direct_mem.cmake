@@ -602,7 +602,7 @@ set(legacy_in "${OUTPUT_DIR}/legacy_static.cpx")
 set(legacy_out "${OUTPUT_DIR}/legacy_static")
 file(WRITE "${legacy_in}" "func main() -> int {\n    mut a: [int; 2]\n    a[0] = 1\n    return a[0]\n}\n")
 file(REMOVE "${legacy_out}${EXE_SUFFIX}")
-execute_process(COMMAND "${CASPRIX_EXE}" -o "${legacy_out}" "${legacy_in}"
+execute_process(COMMAND "${CASPRIX_EXE}" --legacy-backend -o "${legacy_out}" "${legacy_in}"
     WORKING_DIRECTORY "${SOURCE_ROOT}"
     RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
 if(rc EQUAL 0 OR EXISTS "${legacy_out}${EXE_SUFFIX}")

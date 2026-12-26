@@ -49,8 +49,24 @@ void free_semantic_analyzer(SemanticAnalyzer* analyzer) {
     if (analyzer->memory) {
         ownership_checker_destroy(&analyzer->memory->ownership);
         linear_view_log_reset(&analyzer->memory->views);
+        escape_analyzer_destroy(&analyzer->memory->escape);
+        drop_planner_destroy(&analyzer->memory->drops);
         free(analyzer->memory);
         analyzer->memory = NULL;
+    }
+}
+
+/* The name of statements[index] is taken. Two functions with one name would
+ * both be compiled, and calls would reach either of them. */
+static void report_repeated_function(Stmt** statements, int index) {
+    const char* name = statements[index]->as.function.name;
+    for (int i = 0; i < index; i++) {
+        if (!statements[i] || statements[i]->type != STMT_FUNCTION ||
+            strcmp(statements[i]->as.function.name, name) != 0) continue;
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Function '%s' already declared", name);
+        report_semantic_error(statements[index]->line, statements[index]->column, msg);
+        return;
     }
 }
 
@@ -109,8 +125,9 @@ bool analyze_program(SemanticAnalyzer* analyzer, Stmt** statements, int count) {
                         param_types[j] = func->parameters[j].type;
                     }
                 }
-                add_function(analyzer->symbols, func->name, func->return_type,
-                             param_types, func->param_count, analyzer->scope_depth);
+                if (!add_function(analyzer->symbols, func->name, func->return_type,
+                                  param_types, func->param_count, analyzer->scope_depth))
+                    report_repeated_function(statements, i);
                 Symbol* function_symbol = lookup_symbol(analyzer->symbols, func->name);
                 sema_record_function_signature(function_symbol, func);
                 if (param_types) free(param_types);

@@ -16,93 +16,6 @@
 #include <string.h>
 #include <assert.h>
 
-/* ================================================================
- * Limits
- * ================================================================ */
-/* Operand enumeration mirrors optimizer DCE; local to keep mem2reg-only
- * library targets independent of the optimizer object. */
-static bool value_used_in_inst(MirInst* inst, MirValueId val) {
-    switch (inst->opcode) {
-        case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
-        case MIR_FADD: case MIR_FSUB: case MIR_FMUL: case MIR_FDIV:
-        case MIR_BAND: case MIR_BOR: case MIR_BXOR: case MIR_SHL: case MIR_SHR:
-        case MIR_USHR:
-        case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT: case MIR_CMP_LE:
-        case MIR_CMP_GT: case MIR_CMP_GE:
-        case MIR_LOGIC_AND: case MIR_LOGIC_OR:
-            return inst->as.binary.lhs == val || inst->as.binary.rhs == val;
-
-        case MIR_NEG: case MIR_FNEG: case MIR_BNOT: case MIR_LOGIC_NOT:
-        case MIR_CAST: case MIR_BITCAST: case MIR_TRUNC:
-        case MIR_ZEXT: case MIR_SEXT: case MIR_SITOFP: case MIR_FPTOSI:
-            return inst->as.unary.operand == val;
-
-        case MIR_LOAD:
-            return inst->as.mem.ptr == val;
-        case MIR_STORE:
-            return inst->as.mem.ptr == val || inst->as.mem.value == val;
-        case MIR_METHOD_ADDR:
-        case MIR_GET_FIELD_PTR:
-        case MIR_GET_ELEM_PTR:
-            return inst->as.gep.base == val || inst->as.gep.index == val;
-
-        case MIR_CONDBR:
-            return inst->as.condbr.cond == val;
-        case MIR_RET:
-            return inst->as.ret.value == val;
-        case MIR_SWITCH:
-            return inst->as.sw.discriminant == val;
-
-        case MIR_CALL:
-        case MIR_CALL_INDIRECT:
-            if (inst->as.call.callee == val) return true;
-            for (int i = 0; i < inst->as.call.n_args; i++)
-                if (inst->as.call.args[i] == val) return true;
-            return false;
-
-        case MIR_PHI:
-            for (int i = 0; i < inst->as.phi.n_edges; i++)
-                if (inst->as.phi.edges[i].value == val) return true;
-            return false;
-
-        case MIR_COPY: case MIR_BORROW: case MIR_BORROW_MUT: case MIR_MOVE:
-            return inst->as.transfer.source == val;
-
-        case MIR_ARC_RETAIN: case MIR_ARC_RELEASE: case MIR_DROP:
-            return inst->as.refop.ptr == val;
-
-        case MIR_STRUCT_INIT:
-            for (int i = 0; i < inst->as.struct_init.n_fields; i++)
-                if (inst->as.struct_init.fields[i] == val) return true;
-            return false;
-
-        case MIR_EXTRACT:
-            return inst->as.field_op.aggregate == val;
-        case MIR_INSERT:
-            return inst->as.field_op.aggregate == val ||
-                   inst->as.field_op.insert_val == val;
-
-        /* Generic vector (all share the `vec` variant with up to 3
-         * SSA sources; MIR_VALUE_NONE indicates an unused slot). */
-        case MIR_VEC_LOAD: case MIR_VEC_LOAD_UNALIGNED:
-        case MIR_VEC_STORE: case MIR_VEC_STORE_UNALIGNED:
-        case MIR_VEC_BROADCAST: case MIR_VEC_REDUCE_SUM:
-        case MIR_VEC_ADD: case MIR_VEC_SUB: case MIR_VEC_MUL: case MIR_VEC_DIV:
-        case MIR_VEC_MIN: case MIR_VEC_MAX:
-        case MIR_VEC_AND: case MIR_VEC_OR:  case MIR_VEC_XOR:
-        case MIR_VEC_FMA: case MIR_VEC_DOT:
-        case MIR_VEC_CMP_EQ: case MIR_VEC_CMP_LT: case MIR_VEC_CMP_GT:
-        case MIR_VEC_SELECT:
-            return inst->as.vec.a == val || inst->as.vec.b == val ||
-                   inst->as.vec.c == val;
-
-        default:
-            return false;
-    }
-}
-
-
-#define MAX_BLOCKS     4096
 #define MAX_ALLOCAS    1024
 
 /* ================================================================
@@ -113,9 +26,10 @@ static bool value_used_in_inst(MirInst* inst, MirValueId val) {
  * ================================================================ */
 
 typedef struct {
-    MirBlock*  blocks[MAX_BLOCKS];
+    MirBlock** blocks;
     int        count;
-    bool       visited[MAX_BLOCKS];
+    bool*      visited;     /* by block id */
+    int*       position;    /* in `blocks`, by block id */
 } BlockOrder;
 
 static void dfs_post_order(MirBlock* bb, BlockOrder* order) {
@@ -126,12 +40,17 @@ static void dfs_post_order(MirBlock* bb, BlockOrder* order) {
         dfs_post_order(bb->successors[i], order);
     }
 
-    assert(order->count < MAX_BLOCKS);
     order->blocks[order->count++] = bb;
 }
 
 static void compute_rpo(MirFunction* func, BlockOrder* rpo) {
-    memset(rpo, 0, sizeof(*rpo));
+    uint32_t ids = 1;
+    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block)
+        if (bb->id >= ids) ids = bb->id + 1;
+    rpo->count = 0;
+    rpo->blocks = (MirBlock**)malloc(ids * sizeof(*rpo->blocks));
+    rpo->visited = (bool*)calloc(ids, sizeof(*rpo->visited));
+    rpo->position = (int*)calloc(ids, sizeof(*rpo->position));
 
     /* DFS from entry → post-order */
     dfs_post_order(func->entry_block, rpo);
@@ -142,6 +61,13 @@ static void compute_rpo(MirFunction* func, BlockOrder* rpo) {
         rpo->blocks[i] = rpo->blocks[rpo->count - 1 - i];
         rpo->blocks[rpo->count - 1 - i] = tmp;
     }
+    for (int i = 0; i < rpo->count; i++) rpo->position[rpo->blocks[i]->id] = i;
+}
+
+static void free_rpo(BlockOrder* rpo) {
+    free(rpo->blocks);
+    free(rpo->visited);
+    free(rpo->position);
 }
 
 /* ================================================================
@@ -151,17 +77,11 @@ static void compute_rpo(MirFunction* func, BlockOrder* rpo) {
  * reducible CFGs), and easy to implement correctly.
  * ================================================================ */
 
-/* Per-invocation RPO-index context (no global state → re-entrant). */
-typedef struct {
-    int data[MAX_BLOCKS];
-} RpoIndexMap;
-
-static MirBlock* intersect(MirBlock* b1, MirBlock* b2,
-                            const RpoIndexMap* rpo_map) {
+static MirBlock* intersect(MirBlock* b1, MirBlock* b2, const int* position) {
     while (b1 != b2) {
-        while (rpo_map->data[b1->id] > rpo_map->data[b2->id])
+        while (position[b1->id] > position[b2->id])
             b1 = b1->idom;
-        while (rpo_map->data[b2->id] > rpo_map->data[b1->id])
+        while (position[b2->id] > position[b1->id])
             b2 = b2->idom;
     }
     return b1;
@@ -170,13 +90,9 @@ static MirBlock* intersect(MirBlock* b1, MirBlock* b2,
 void mir_compute_dominators(MirFunction* func) {
     BlockOrder rpo;
     compute_rpo(func, &rpo);
-    if (rpo.count == 0) return;
-
-    /* Build RPO index map — stack-allocated, not a global. */
-    RpoIndexMap rpo_map;
-    memset(&rpo_map, -1, sizeof(rpo_map));
-    for (int i = 0; i < rpo.count; i++) {
-        rpo_map.data[rpo.blocks[i]->id] = i;
+    if (rpo.count == 0) {
+        free_rpo(&rpo);
+        return;
     }
 
     /* Initialize: entry dominates itself, all others undefined */
@@ -208,7 +124,7 @@ void mir_compute_dominators(MirFunction* func) {
                 MirBlock* pred = bb->predecessors[p];
                 if (pred == new_idom) continue;
                 if (pred->idom != NULL) {
-                    new_idom = intersect(pred, new_idom, &rpo_map);
+                    new_idom = intersect(pred, new_idom, rpo.position);
                 }
             }
 
@@ -251,6 +167,7 @@ void mir_compute_dominators(MirFunction* func) {
             parent->dom_children[parent->dom_child_count++] = bb;
         }
     }
+    free_rpo(&rpo);
 }
 
 /* ================================================================
@@ -849,62 +766,46 @@ static void rename_block(MirFunction* func,
 /* Removes phis that no non-phi instruction reaches. Mutually dependent phis
  * (a variable scoped to a loop body, merged at both the header and the latch)
  * keep each other "used" forever, so a plain use count never removes them. */
+typedef struct {
+    MirInst** phi_of;       /* the phi that defines a value, by value */
+    MirInst** work;         /* reached phis whose operands are not visited yet */
+    int       pending;
+} PhiSearch;
+
+static void reach_phi(MirValueId* operand, void* data) {
+    PhiSearch* search = (PhiSearch*)data;
+    MirInst* phi = search->phi_of[*operand];
+    if (!phi) return;
+    search->phi_of[*operand] = NULL;
+    search->work[search->pending++] = phi;
+}
+
 static void remove_unreached_phis(MirFunction* func) {
-    MirInst** phis = NULL;
-    MirInst** work = NULL;
-    bool* live = NULL;
-    int count = 0;
-    int pending = 0;
+    size_t values = (size_t)func->next_value_id + 1;
+    PhiSearch search = { calloc(values, sizeof(MirInst*)), calloc(values, sizeof(MirInst*)), 0 };
+    if (!search.phi_of || !search.work) goto done; /* keeping dead phis is safe */
 
     for (MirBlock* bb = func->block_list; bb; bb = bb->next_block)
         for (MirInst* inst = bb->first; inst; inst = inst->next)
-            if (inst->opcode == MIR_PHI) count++;
-    if (count == 0) return;
-    phis = (MirInst**)malloc((size_t)count * sizeof(*phis));
-    work = (MirInst**)malloc((size_t)count * sizeof(*work));
-    live = (bool*)calloc((size_t)count, sizeof(*live));
-    if (!phis || !work || !live) goto done; /* keeping dead phis is safe */
-
-    count = 0;
+            if (inst->opcode == MIR_PHI) search.phi_of[inst->result] = inst;
     for (MirBlock* bb = func->block_list; bb; bb = bb->next_block)
         for (MirInst* inst = bb->first; inst; inst = inst->next)
-            if (inst->opcode == MIR_PHI) phis[count++] = inst;
+            if (inst->opcode != MIR_PHI) mir_visit_operands(inst, reach_phi, &search);
+    while (search.pending > 0)
+        mir_visit_operands(search.work[--search.pending], reach_phi, &search);
 
-    for (int p = 0; p < count; p++) {
-        for (MirBlock* bb = func->block_list; bb && !live[p]; bb = bb->next_block)
-            for (MirInst* inst = bb->first; inst; inst = inst->next)
-                if (inst->opcode != MIR_PHI && value_used_in_inst(inst, phis[p]->result)) {
-                    live[p] = true;
-                    work[pending++] = phis[p];
-                    break;
-                }
-    }
-    while (pending > 0) {
-        MirInst* user = work[--pending];
-        for (int p = 0; p < count; p++)
-            if (!live[p] && value_used_in_inst(user, phis[p]->result)) {
-                live[p] = true;
-                work[pending++] = phis[p];
-            }
-    }
-
+    /* What is left in the table was never reached. */
     for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
         MirInst* inst = bb->first;
         while (inst) {
             MirInst* next = inst->next;
-            if (inst->opcode == MIR_PHI)
-                for (int p = 0; p < count; p++)
-                    if (phis[p] == inst && !live[p]) {
-                        unlink_inst(bb, inst);
-                        break;
-                    }
+            if (inst->opcode == MIR_PHI && search.phi_of[inst->result]) unlink_inst(bb, inst);
             inst = next;
         }
     }
 done:
-    free(phis);
-    free(work);
-    free(live);
+    free(search.phi_of);
+    free(search.work);
 }
 
 int mir_mem2reg(MirFunction* func, MirMem2RegStats* stats) {
@@ -1046,6 +947,7 @@ int mir_mem2reg(MirFunction* func, MirMem2RegStats* stats) {
      * feed only each other, so liveness starts from non-phi users. Live seeds
      * remain in MIR and are rejected at executable-backend validation. */
     remove_unreached_phis(func);
+    int* uses = mir_count_uses(func);
     bool removed_dead_ssa = true;
     while (removed_dead_ssa) {
         removed_dead_ssa = false;
@@ -1054,27 +956,16 @@ int mir_mem2reg(MirFunction* func, MirMem2RegStats* stats) {
             while (inst) {
                 MirInst* next = inst->next;
                 if ((inst->opcode == MIR_PHI || inst->opcode == MIR_UNDEF) &&
-                    inst->result != MIR_VALUE_NONE) {
-                    bool used = false;
-                    for (MirBlock* use_bb = func->block_list; use_bb && !used;
-                         use_bb = use_bb->next_block) {
-                        for (MirInst* use = use_bb->first; use; use = use->next) {
-                            if (value_used_in_inst(use, inst->result)) {
-                                used = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!used && (inst->opcode == MIR_UNDEF ||
-                                  inst->opcode == MIR_PHI)) {
-                        unlink_inst(bb, inst);
-                        removed_dead_ssa = true;
-                    }
+                    inst->result != MIR_VALUE_NONE && uses[inst->result] == 0) {
+                    mir_drop_uses(inst, uses);
+                    unlink_inst(bb, inst);
+                    removed_dead_ssa = true;
                 }
                 inst = next;
             }
         }
     }
+    free(uses);
 
     /* ── Cleanup ── */
     for (int a = 0; a < n_promotable; a++) {

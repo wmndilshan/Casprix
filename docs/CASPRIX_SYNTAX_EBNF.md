@@ -17,8 +17,9 @@ fully reflected below include `async` / `await` (state-machine lowering is in
 - Block comments: `/* ... */`
 
 Implemented but not fully specified below:
-- `async` / `await` — accepted by the parser and lowered to state machines;
-  `await` is only valid inside an `async func`.
+- `async` / `await` — parsed and checked; `await` is only valid inside an
+  `async func`. No backend implements them, so compiling an `async func` is an
+  error.
 
 Parsed but not yet implemented (compiler emits a "not implemented yet"
 diagnostic):

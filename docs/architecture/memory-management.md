@@ -978,8 +978,9 @@ The compiler rejects these unless the entry says otherwise:
 - Mutable captures, capturing a variable that is reassigned after the capture,
   and capturing a borrow, slice, struct or static array.
 - Closures that take slice or borrowed parameters.
-- Static fields (`Class.field`) on the MIR backends; the default legacy backend
-  has them. Static methods work everywhere, inherited ones included.
+- Static fields that are slices or fixed arrays. Static initializers run in the
+  order of declaration, before the first statement of the program; one that
+  reads a later field sees zero.
 - Assigning to `super.field`, and methods of `impl Trait for Class` blocks that
   use `this`.
 - Returning a slice, from any function. A slice does not own its array, and the

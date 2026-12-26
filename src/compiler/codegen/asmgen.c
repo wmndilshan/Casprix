@@ -307,6 +307,29 @@ static void call_area_narrow_f32(AssemblyGenerator* gen, const CallArea* area,
     }
 }
 
+/* Arguments of a C function. Casprix functions number both kinds of register
+ * by position, as Win64 does; System V counts integers and floats separately. */
+static void call_area_load_c(AssemblyGenerator* gen, const CallArea* area,
+                             const DataType* types, int type_count) {
+    if (ABI_SHADOW_SPACE > 0) {
+        call_area_load(gen, area, 0, types, type_count);
+        return;
+    }
+    int ints = 0, floats = 0, stacked = 0;
+    for (int i = 0; i < area->total; i++) {
+        DataType type = types && i < type_count ? types[i] : TYPE_I64;
+        bool is_float = type == TYPE_FLOAT || type == TYPE_F32 || type == TYPE_F64;
+        if (is_float && floats < 8) {
+            emit_asm(gen, "    movq xmm%d, [rsp + %d]\n", floats++, call_slot(area, i));
+        } else if (!is_float && ints < ABI_I_REG_COUNT) {
+            emit_asm(gen, "    mov %s, [rsp + %d]\n", ABI_I_REGS[ints++], call_slot(area, i));
+        } else {
+            emit_asm(gen, "    mov rax, [rsp + %d]\n", call_slot(area, i));
+            emit_asm(gen, "    mov [rsp + %d], rax\n", 8 * stacked++);
+        }
+    }
+}
+
 static void call_area_end(AssemblyGenerator* gen, const CallArea* area, const char* reg) {
     emit_asm(gen, "    add rsp, %d\n", area->size);
     emit_mov(gen, reg, "rax");
@@ -329,23 +352,10 @@ static void format_global_var_symbol(const char* name, char* buf, size_t buf_siz
 
 void init_asm_generator(AssemblyGenerator* gen, FILE* output, void* unused) {
     (void)unused;  /* Logger parameter deprecated */
+    memset(gen, 0, sizeof(*gen));
     gen->output = output;
-    gen->label_count = 0;
-    gen->string_count = 0;
-    gen->var_count = 0;
-    gen->temp_count = 0;
     gen->string_capacity = 16;
-    gen->string_size = 0;
     gen->string_literals = ALLOCATE(char*, gen->string_capacity);
-    gen->current_class = NULL;
-    gen->loop_depth = 0;
-    gen->local_names = NULL;
-    gen->local_offsets = NULL;
-    gen->local_is_ref = NULL;
-    gen->local_count = 0;
-    gen->local_capacity = 0;
-    gen->frame_size = 0;
-    gen->error_count = 0;
     drop_planner_init(&gen->drop_ctx);
 }
 
@@ -356,6 +366,7 @@ void free_asm_generator(AssemblyGenerator* gen) {
     free(gen->local_is_ref);
     free(gen->local_owner);
     free(gen->local_order);
+    drop_planner_destroy(&gen->drop_ctx);
     gen->local_names = NULL;
     gen->local_offsets = NULL;
     gen->local_is_ref = NULL;
@@ -383,39 +394,18 @@ static void emit_mov(AssemblyGenerator* gen, const char* dest, const char* src) 
     emit_asm(gen, "    mov %s, %s\n", dest, src);
 }
 
-/* NASM `db "..."` must not contain raw newlines/quotes; escape for printf + NASM. */
+/* NASM does not interpret anything inside double quotes, so whatever cannot
+ * stand there is written as a number: db "a", 10, "b", 0. */
 static void emit_data_string_literal(AssemblyGenerator* gen, int idx, const char* raw) {
-    char esc[4096];
-    size_t j = 0;
-    for (size_t i = 0; raw[i] && j + 8 < sizeof(esc); i++) {
-        unsigned char c = (unsigned char)raw[i];
-        if (c == '%') {
-            esc[j++] = '%';
-            esc[j++] = '%';
-        } else if (c == '\\') {
-            esc[j++] = '\\';
-            esc[j++] = '\\';
-        } else if (c == '"') {
-            esc[j++] = '\\';
-            esc[j++] = '"';
-        } else if (c == '\n') {
-            esc[j++] = '\\';
-            esc[j++] = 'n';
-        } else if (c == '\r') {
-            esc[j++] = '\\';
-            esc[j++] = 'r';
-        } else if (c == '\t') {
-            esc[j++] = '\\';
-            esc[j++] = 't';
-        } else if (c >= 32 && c < 127) {
-            esc[j++] = (char)c;
-        } else {
-            int n = snprintf(esc + j, sizeof(esc) - j, "\\x%02X", (unsigned)c);
-            if (n > 0) j += (size_t)n;
-        }
+    emit_asm(gen, "    str_%d db ", idx);
+    for (const unsigned char* p = (const unsigned char*)raw; *p;) {
+        const unsigned char* end = p;
+        while (*end >= 32 && *end < 127 && *end != '"') end++;
+        if (end == p) emit_asm(gen, "%u, ", (unsigned)*p++);
+        else emit_asm(gen, "\"%.*s\", ", (int)(end - p), (const char*)p);
+        if (end > p) p = end;
     }
-    esc[j] = '\0';
-    emit_asm(gen, "    str_%d db \"%s\", 0\n", idx, esc);
+    emit_asm(gen, "0\n");
 }
 
 /* ── Local variable frame management ─────────────────────────────────────── */
@@ -1510,7 +1500,7 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
             generate_asm_variable(gen, expr, reg, symbols);
             break;
         case EXPR_AWAIT:
-            /* Await is handled by async lowering; no-op in asm gen */
+            /* Unreachable: the driver rejects async functions. */
             break;
         case EXPR_BINARY:
             generate_asm_binary(gen, expr, reg, symbols);
@@ -1631,10 +1621,13 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                 call_area_args(gen, &area, 0, call->arguments, call->arg_count,
                                is_function && !is_extern ? func_sym->param_ownerships : NULL,
                                is_function ? func_sym->param_count : 0, symbols);
-                if (is_extern)
+                if (is_extern) {
                     call_area_narrow_f32(gen, &area, func_sym->param_types, func_sym->param_count);
-                call_area_load(gen, &area, 0, func_sym ? func_sym->param_types : NULL,
-                               func_sym ? func_sym->param_count : 0);
+                    call_area_load_c(gen, &area, func_sym->param_types, func_sym->param_count);
+                } else {
+                    call_area_load(gen, &area, 0, func_sym ? func_sym->param_types : NULL,
+                                   func_sym ? func_sym->param_count : 0);
+                }
                 if (is_extern) {
                     emit_asm(gen, "    call %s\n", call->name);
                     /* Casprix carries floating-point values as their 64-bit bit pattern
@@ -2429,6 +2422,20 @@ static void generate_asm_if(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* sym
     emit_asm(gen, "%s:\n", end_label);
 }
 
+/* Sets where break and continue go. The caller lowers loop_depth afterwards. */
+static bool enter_loop(AssemblyGenerator* gen, const char* continue_label,
+                       const char* break_label) {
+    if (gen->loop_depth == 32) {
+        fprintf(stderr, "legacy native backend: loops are nested more than 32 deep\n");
+        gen->error_count++;
+        return false;
+    }
+    snprintf(gen->loop_start_labels[gen->loop_depth], 32, "%s", continue_label);
+    snprintf(gen->loop_end_labels[gen->loop_depth], 32, "%s", break_label);
+    gen->loop_drop_scope[gen->loop_depth++] = gen->drop_ctx.current_scope + 1;
+    return true;
+}
+
 static void generate_asm_while(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* symbols) {
     WhileStmt* while_stmt = &stmt->as.while_stmt;
     
@@ -2436,14 +2443,7 @@ static void generate_asm_while(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* 
     snprintf(loop_label, sizeof(loop_label), "L%d", gen->label_count++);
     snprintf(end_label, sizeof(end_label), "L%d", gen->label_count++);
     
-    // Push loop labels onto stack for break/continue
-    if (gen->loop_depth < 32) {
-        strcpy(gen->loop_start_labels[gen->loop_depth], loop_label);
-        strcpy(gen->loop_end_labels[gen->loop_depth], end_label);
-    }
-    if (gen->loop_depth < 32)
-        gen->loop_drop_scope[gen->loop_depth] = gen->drop_ctx.current_scope + 1;
-    gen->loop_depth++;
+    if (!enter_loop(gen, loop_label, end_label)) return;
     
     emit_asm(gen, "%s:\n", loop_label);
     generate_asm_expr(gen, while_stmt->condition, "rax", symbols);
@@ -2477,14 +2477,7 @@ static void generate_asm_for(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* sy
     snprintf(continue_label, sizeof(continue_label), "L%d", gen->label_count++);
     snprintf(end_label, sizeof(end_label), "L%d", gen->label_count++);
     
-    // Push loop labels onto stack for break/continue
-    if (gen->loop_depth < 32) {
-        strcpy(gen->loop_start_labels[gen->loop_depth], continue_label);
-        strcpy(gen->loop_end_labels[gen->loop_depth], end_label);
-    }
-    if (gen->loop_depth < 32)
-        gen->loop_drop_scope[gen->loop_depth] = gen->drop_ctx.current_scope + 1;
-    gen->loop_depth++;
+    if (!enter_loop(gen, continue_label, end_label)) return;
     
     emit_asm(gen, "%s:\n", loop_label);
     generate_asm_expr(gen, for_stmt->condition, "rax", symbols);
@@ -3232,13 +3225,7 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
                 emit_asm(gen, "    mov [rbp - %d], rax  ; range end\n", end_off);
                 bind_declared(gen, fi->var_name, stmt);
 
-                if (gen->loop_depth < 32) {
-                    snprintf(gen->loop_start_labels[gen->loop_depth], 32, "%s", continue_lbl);
-                    snprintf(gen->loop_end_labels[gen->loop_depth], 32, "%s", end_lbl);
-                }
-                if (gen->loop_depth < 32)
-        gen->loop_drop_scope[gen->loop_depth] = gen->drop_ctx.current_scope + 1;
-    gen->loop_depth++;
+                if (!enter_loop(gen, continue_lbl, end_lbl)) break;
 
                 emit_asm(gen, "%s:\n", cond_lbl);
                 emit_asm(gen, "    mov rax, [rbp - %d]\n", var_off);
@@ -3293,14 +3280,7 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
             emit_asm(gen, "    mov [rbp - %d], rax  ; save length\n", fi_len_off);
             emit_asm(gen, "    mov qword [rbp - %d], 0  ; idx = 0\n", idx_off);
 
-            /* Push loop labels for break/continue */
-            if (gen->loop_depth < 32) {
-                snprintf(gen->loop_start_labels[gen->loop_depth], 32, "%s", continue_lbl);
-                snprintf(gen->loop_end_labels[gen->loop_depth], 32, "%s", end_lbl);
-            }
-            if (gen->loop_depth < 32)
-        gen->loop_drop_scope[gen->loop_depth] = gen->drop_ctx.current_scope + 1;
-    gen->loop_depth++;
+            if (!enter_loop(gen, continue_lbl, end_lbl)) break;
 
             emit_asm(gen, "%s:\n", loop_lbl);
             emit_asm(gen, "    mov rax, [rbp - %d]  ; load idx\n", idx_off);

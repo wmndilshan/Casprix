@@ -412,3 +412,28 @@ func main() -> int {
     return c.bump(6) + g(f(1)) + twice(|x: int| => x * 3 + base) + p(1)
 }"
 45 LEGACY)
+
+# A module variable is not captured: the closure uses the variable itself.
+managed_case(closure_writes_module_variable
+"mut count: int = 0
+mut text: string = \"a\" + \"b\"
+let next = |x: int| -> int { count = count + x
+ return count }
+func main() -> int { let add = |t: string| -> int { text = text + t
+  return 1 }
+ next(2)
+ count = count + 10
+ add(\"c\")
+ if text == \"abc\" { return next(3) }
+ return 0 }"
+15 LEGACY)
+
+managed_case(closure_sees_later_assignment
+"class Box { mut v: int }
+mut b: Box = new Box()
+func main() -> int { let read = |x: int| => b.v + x
+ let other: Box = new Box()
+ other.v = 40
+ b = other
+ return read(2) }"
+42)

@@ -23,17 +23,17 @@ func PrintLn(x: string) -> void {
     print("\n");
 }
 
-func PrintLn(x: int) -> void {
+func PrintLnInt(x: int) -> void {
     print(x);
     print("\n");
 }
 
-func PrintLn(x: float) -> void {
+func PrintLnFloat(x: float) -> void {
     print(x);
     print("\n");
 }
 
-func PrintLn(x: bool) -> void {
+func PrintLnBool(x: bool) -> void {
     print(x);
     print("\n");
 }

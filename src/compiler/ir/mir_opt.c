@@ -19,206 +19,85 @@
 #include "mir_opt.h"
 #include "integer_semantics.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <assert.h>
 
 /* ================================================================
- * Helper: find instruction that defines a value
+ * Helper: the instruction that defines each value
  * ================================================================ */
 
-static MirInst* find_def(MirFunction* func, MirValueId val) {
-    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
-        for (MirInst* inst = bb->first; inst; inst = inst->next) {
-            if (inst->result == val) return inst;
-        }
-    }
-    return NULL;
+typedef struct {
+    MirInst** defs;     /* by value */
+    uint32_t  count;
+} DefTable;
+
+/* A pass may change the instructions in the table, but not remove them. */
+static DefTable build_defs(MirFunction* func) {
+    DefTable table;
+    table.count = func->next_value_id + 1;
+    table.defs = (MirInst**)calloc(table.count, sizeof(*table.defs));
+    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block)
+        for (MirInst* inst = bb->first; inst; inst = inst->next)
+            if (inst->result != MIR_VALUE_NONE) table.defs[inst->result] = inst;
+    return table;
+}
+
+static MirInst* find_def(const DefTable* table, MirValueId value) {
+    return value < table->count ? table->defs[value] : NULL;
 }
 
 /* ================================================================
- * Helper: count uses of a value
+ * Helper: replace all uses of values
+ *
+ * Replacements are recorded first and applied to the whole function in one
+ * walk. Until then an instruction has to be brought up to date before a pass
+ * looks at its operands.
  * ================================================================ */
 
-bool value_used_in_inst(MirInst* inst, MirValueId val) {
-    switch (inst->opcode) {
-        case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
-        case MIR_FADD: case MIR_FSUB: case MIR_FMUL: case MIR_FDIV:
-        case MIR_BAND: case MIR_BOR: case MIR_BXOR: case MIR_SHL: case MIR_SHR:
-        case MIR_USHR:
-        case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT: case MIR_CMP_LE:
-        case MIR_CMP_GT: case MIR_CMP_GE:
-        case MIR_LOGIC_AND: case MIR_LOGIC_OR:
-            return inst->as.binary.lhs == val || inst->as.binary.rhs == val;
+typedef struct {
+    MirValueId* now;    /* by value; itself unless replaced */
+    uint32_t    count;
+    bool        any;
+} Replacements;
 
-        case MIR_NEG: case MIR_FNEG: case MIR_BNOT: case MIR_LOGIC_NOT:
-        case MIR_CAST: case MIR_BITCAST: case MIR_TRUNC:
-        case MIR_ZEXT: case MIR_SEXT: case MIR_SITOFP: case MIR_FPTOSI:
-            return inst->as.unary.operand == val;
-
-        case MIR_LOAD:
-            return inst->as.mem.ptr == val;
-        case MIR_STORE:
-            return inst->as.mem.ptr == val || inst->as.mem.value == val;
-        case MIR_METHOD_ADDR:
-        case MIR_GET_FIELD_PTR:
-        case MIR_GET_ELEM_PTR:
-            return inst->as.gep.base == val || inst->as.gep.index == val;
-
-        case MIR_CONDBR:
-            return inst->as.condbr.cond == val;
-        case MIR_RET:
-            return inst->as.ret.value == val;
-        case MIR_SWITCH:
-            return inst->as.sw.discriminant == val;
-
-        case MIR_CALL:
-        case MIR_CALL_INDIRECT:
-            if (inst->as.call.callee == val) return true;
-            for (int i = 0; i < inst->as.call.n_args; i++)
-                if (inst->as.call.args[i] == val) return true;
-            return false;
-
-        case MIR_PHI:
-            for (int i = 0; i < inst->as.phi.n_edges; i++)
-                if (inst->as.phi.edges[i].value == val) return true;
-            return false;
-
-        case MIR_COPY: case MIR_BORROW: case MIR_BORROW_MUT: case MIR_MOVE:
-            return inst->as.transfer.source == val;
-
-        case MIR_ARC_RETAIN: case MIR_ARC_RELEASE: case MIR_DROP:
-            return inst->as.refop.ptr == val;
-
-        case MIR_STRUCT_INIT:
-            for (int i = 0; i < inst->as.struct_init.n_fields; i++)
-                if (inst->as.struct_init.fields[i] == val) return true;
-            return false;
-
-        case MIR_EXTRACT:
-            return inst->as.field_op.aggregate == val;
-        case MIR_INSERT:
-            return inst->as.field_op.aggregate == val ||
-                   inst->as.field_op.insert_val == val;
-
-        /* Generic vector (all share the `vec` variant with up to 3
-         * SSA sources; MIR_VALUE_NONE indicates an unused slot). */
-        case MIR_VEC_LOAD: case MIR_VEC_LOAD_UNALIGNED:
-        case MIR_VEC_STORE: case MIR_VEC_STORE_UNALIGNED:
-        case MIR_VEC_BROADCAST: case MIR_VEC_REDUCE_SUM:
-        case MIR_VEC_ADD: case MIR_VEC_SUB: case MIR_VEC_MUL: case MIR_VEC_DIV:
-        case MIR_VEC_MIN: case MIR_VEC_MAX:
-        case MIR_VEC_AND: case MIR_VEC_OR:  case MIR_VEC_XOR:
-        case MIR_VEC_FMA: case MIR_VEC_DOT:
-        case MIR_VEC_CMP_EQ: case MIR_VEC_CMP_LT: case MIR_VEC_CMP_GT:
-        case MIR_VEC_SELECT:
-            return inst->as.vec.a == val || inst->as.vec.b == val ||
-                   inst->as.vec.c == val;
-
-        default:
-            return false;
-    }
+static Replacements begin_replacing(MirFunction* func) {
+    Replacements r;
+    r.count = func->next_value_id + 1;
+    r.now = (MirValueId*)malloc(r.count * sizeof(*r.now));
+    r.any = false;
+    for (uint32_t i = 0; i < r.count; i++) r.now[i] = i;
+    return r;
 }
 
-static int count_uses(MirFunction* func, MirValueId val) {
-    int count = 0;
-    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
-        for (MirInst* inst = bb->first; inst; inst = inst->next) {
-            if (value_used_in_inst(inst, val)) count++;
-        }
+static MirValueId replacement_of(Replacements* r, MirValueId value) {
+    MirValueId root = value;
+    if (value >= r->count) return value;
+    while (r->now[root] != root) root = r->now[root];
+    while (r->now[value] != root) {
+        MirValueId next = r->now[value];
+        r->now[value] = root;
+        value = next;
     }
-    return count;
+    return root;
 }
 
-/* ================================================================
- * Helper: replace all uses of a value
- * ================================================================ */
-
-static void replace_value_in_inst(MirInst* inst, MirValueId old_val, MirValueId new_val) {
-    switch (inst->opcode) {
-        case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
-        case MIR_FADD: case MIR_FSUB: case MIR_FMUL: case MIR_FDIV:
-        case MIR_BAND: case MIR_BOR: case MIR_BXOR: case MIR_SHL: case MIR_SHR:
-        case MIR_USHR:
-        case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT: case MIR_CMP_LE:
-        case MIR_CMP_GT: case MIR_CMP_GE:
-        case MIR_LOGIC_AND: case MIR_LOGIC_OR:
-            if (inst->as.binary.lhs == old_val) inst->as.binary.lhs = new_val;
-            if (inst->as.binary.rhs == old_val) inst->as.binary.rhs = new_val;
-            break;
-
-        case MIR_NEG: case MIR_FNEG: case MIR_BNOT: case MIR_LOGIC_NOT:
-        case MIR_CAST: case MIR_BITCAST: case MIR_TRUNC:
-        case MIR_ZEXT: case MIR_SEXT: case MIR_SITOFP: case MIR_FPTOSI:
-            if (inst->as.unary.operand == old_val) inst->as.unary.operand = new_val;
-            break;
-
-        case MIR_LOAD:
-            if (inst->as.mem.ptr == old_val) inst->as.mem.ptr = new_val;
-            break;
-        case MIR_STORE:
-            if (inst->as.mem.ptr == old_val) inst->as.mem.ptr = new_val;
-            if (inst->as.mem.value == old_val) inst->as.mem.value = new_val;
-            break;
-        case MIR_METHOD_ADDR:
-        case MIR_GET_FIELD_PTR:
-        case MIR_GET_ELEM_PTR:
-            if (inst->as.gep.base == old_val) inst->as.gep.base = new_val;
-            if (inst->as.gep.index == old_val) inst->as.gep.index = new_val;
-            break;
-
-        case MIR_CONDBR:
-            if (inst->as.condbr.cond == old_val) inst->as.condbr.cond = new_val;
-            break;
-        case MIR_RET:
-            if (inst->as.ret.value == old_val) inst->as.ret.value = new_val;
-            break;
-
-        case MIR_CALL:
-        case MIR_CALL_INDIRECT:
-            if (inst->as.call.callee == old_val) inst->as.call.callee = new_val;
-            for (int i = 0; i < inst->as.call.n_args; i++)
-                if (inst->as.call.args[i] == old_val) inst->as.call.args[i] = new_val;
-            break;
-
-        case MIR_PHI:
-            for (int i = 0; i < inst->as.phi.n_edges; i++)
-                if (inst->as.phi.edges[i].value == old_val) inst->as.phi.edges[i].value = new_val;
-            break;
-
-        case MIR_COPY: case MIR_BORROW: case MIR_BORROW_MUT: case MIR_MOVE:
-            if (inst->as.transfer.source == old_val) inst->as.transfer.source = new_val;
-            break;
-
-        case MIR_ARC_RETAIN: case MIR_ARC_RELEASE: case MIR_DROP:
-            if (inst->as.refop.ptr == old_val) inst->as.refop.ptr = new_val;
-            break;
-
-        /* Generic vector (up to 3 SSA sources). */
-        case MIR_VEC_LOAD: case MIR_VEC_LOAD_UNALIGNED:
-        case MIR_VEC_STORE: case MIR_VEC_STORE_UNALIGNED:
-        case MIR_VEC_BROADCAST: case MIR_VEC_REDUCE_SUM:
-        case MIR_VEC_ADD: case MIR_VEC_SUB: case MIR_VEC_MUL: case MIR_VEC_DIV:
-        case MIR_VEC_MIN: case MIR_VEC_MAX:
-        case MIR_VEC_AND: case MIR_VEC_OR:  case MIR_VEC_XOR:
-        case MIR_VEC_FMA: case MIR_VEC_DOT:
-        case MIR_VEC_CMP_EQ: case MIR_VEC_CMP_LT: case MIR_VEC_CMP_GT:
-        case MIR_VEC_SELECT:
-            if (inst->as.vec.a == old_val) inst->as.vec.a = new_val;
-            if (inst->as.vec.b == old_val) inst->as.vec.b = new_val;
-            if (inst->as.vec.c == old_val) inst->as.vec.c = new_val;
-            break;
-
-        default:
-            break;
-    }
+static void replace_uses(Replacements* r, MirValueId old_val, MirValueId new_val) {
+    new_val = replacement_of(r, new_val);
+    if (new_val == old_val) return;
+    r->now[old_val] = new_val;
+    r->any = true;
 }
 
-static void replace_all_uses(MirFunction* func, MirValueId old_val, MirValueId new_val) {
-    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
-        for (MirInst* inst = bb->first; inst; inst = inst->next) {
-            replace_value_in_inst(inst, old_val, new_val);
-        }
-    }
+static void update_operand(MirValueId* operand, void* data) {
+    *operand = replacement_of((Replacements*)data, *operand);
+}
+
+static void finish_replacing(MirFunction* func, Replacements* r) {
+    for (MirBlock* bb = r->any ? func->block_list : NULL; bb; bb = bb->next_block)
+        for (MirInst* inst = bb->first; inst; inst = inst->next)
+            mir_visit_operands(inst, update_operand, r);
+    free(r->now);
 }
 
 /* ================================================================
@@ -244,13 +123,16 @@ static void remove_inst(MirBlock* block, MirInst* inst) {
 
 int mir_pass_constant_fold(MirFunction* func) {
     int changes = 0;
+    DefTable defs = build_defs(func);
+    Replacements replaced = begin_replacing(func);
 
     for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
         for (MirInst* inst = bb->first; inst; inst = inst->next) {
+            if (replaced.any) mir_visit_operands(inst, update_operand, &replaced);
             /* Integer binary constant folding */
             if (inst->opcode >= MIR_ADD && inst->opcode <= MIR_MOD) {
-                MirInst* lhs_def = find_def(func, inst->as.binary.lhs);
-                MirInst* rhs_def = find_def(func, inst->as.binary.rhs);
+                MirInst* lhs_def = find_def(&defs, inst->as.binary.lhs);
+                MirInst* rhs_def = find_def(&defs, inst->as.binary.rhs);
                 if (lhs_def && lhs_def->opcode == MIR_CONST_INT &&
                     rhs_def && rhs_def->opcode == MIR_CONST_INT) {
                     MirType* operand_type = mir_function_value_type(func, inst->as.binary.lhs);
@@ -285,8 +167,8 @@ int mir_pass_constant_fold(MirFunction* func) {
             }
 
             if (inst->opcode == MIR_BAND || inst->opcode == MIR_BOR || inst->opcode == MIR_BXOR) {
-                MirInst* lhs_def = find_def(func, inst->as.binary.lhs);
-                MirInst* rhs_def = find_def(func, inst->as.binary.rhs);
+                MirInst* lhs_def = find_def(&defs, inst->as.binary.lhs);
+                MirInst* rhs_def = find_def(&defs, inst->as.binary.rhs);
                 if (lhs_def && lhs_def->opcode == MIR_CONST_INT &&
                     rhs_def && rhs_def->opcode == MIR_CONST_INT) {
                     MirType* type = mir_function_value_type(func, inst->as.binary.lhs);
@@ -305,7 +187,7 @@ int mir_pass_constant_fold(MirFunction* func) {
             }
 
             if (inst->opcode == MIR_NEG || inst->opcode == MIR_BNOT) {
-                MirInst* operand_def = find_def(func, inst->as.unary.operand);
+                MirInst* operand_def = find_def(&defs, inst->as.unary.operand);
                 if (operand_def && operand_def->opcode == MIR_CONST_INT) {
                     MirType* type = mir_function_value_type(func, inst->as.unary.operand);
                     unsigned width = (unsigned)mir_type_size(type) * 8;
@@ -324,8 +206,8 @@ int mir_pass_constant_fold(MirFunction* func) {
 
             /* Fold valid constant shifts with the same width checks as execution. */
             if (inst->opcode == MIR_SHL || inst->opcode == MIR_SHR || inst->opcode == MIR_USHR) {
-                MirInst* lhs_def = find_def(func, inst->as.binary.lhs);
-                MirInst* rhs_def = find_def(func, inst->as.binary.rhs);
+                MirInst* lhs_def = find_def(&defs, inst->as.binary.lhs);
+                MirInst* rhs_def = find_def(&defs, inst->as.binary.rhs);
                 if (lhs_def && lhs_def->opcode == MIR_CONST_INT &&
                     rhs_def && rhs_def->opcode == MIR_CONST_INT) {
                     MirType* type = mir_function_value_type(func, inst->as.binary.lhs);
@@ -346,8 +228,8 @@ int mir_pass_constant_fold(MirFunction* func) {
 
             /* Comparison constant folding */
             if (inst->opcode >= MIR_CMP_EQ && inst->opcode <= MIR_CMP_GE) {
-                MirInst* lhs_def = find_def(func, inst->as.binary.lhs);
-                MirInst* rhs_def = find_def(func, inst->as.binary.rhs);
+                MirInst* lhs_def = find_def(&defs, inst->as.binary.lhs);
+                MirInst* rhs_def = find_def(&defs, inst->as.binary.rhs);
                 if (lhs_def && lhs_def->opcode == MIR_CONST_INT &&
                     rhs_def && rhs_def->opcode == MIR_CONST_INT) {
                     int64_t l = lhs_def->as.imm_i64;
@@ -378,20 +260,20 @@ int mir_pass_constant_fold(MirFunction* func) {
              *   x + 0 → x,  x * 1 → x,  x * 0 → 0,
              *   x - 0 → x,  x / 1 → x  */
             if (inst->opcode == MIR_ADD || inst->opcode == MIR_SUB) {
-                MirInst* rhs_def = find_def(func, inst->as.binary.rhs);
+                MirInst* rhs_def = find_def(&defs, inst->as.binary.rhs);
                 if (rhs_def && rhs_def->opcode == MIR_CONST_INT &&
                     rhs_def->as.imm_i64 == 0) {
                     /* Replace with copy of lhs */
-                    replace_all_uses(func, inst->result, inst->as.binary.lhs);
+                    replace_uses(&replaced, inst->result, inst->as.binary.lhs);
                     inst->opcode = MIR_NOP;
                     changes++;
                 }
             }
             if (inst->opcode == MIR_MUL) {
-                MirInst* rhs_def = find_def(func, inst->as.binary.rhs);
+                MirInst* rhs_def = find_def(&defs, inst->as.binary.rhs);
                 if (rhs_def && rhs_def->opcode == MIR_CONST_INT) {
                     if (rhs_def->as.imm_i64 == 1) {
-                        replace_all_uses(func, inst->result, inst->as.binary.lhs);
+                        replace_uses(&replaced, inst->result, inst->as.binary.lhs);
                         inst->opcode = MIR_NOP;
                         changes++;
                     } else if (rhs_def->as.imm_i64 == 0) {
@@ -403,6 +285,8 @@ int mir_pass_constant_fold(MirFunction* func) {
             }
         }
     }
+    finish_replacing(func, &replaced);
+    free(defs.defs);
     return changes;
 }
 
@@ -415,12 +299,14 @@ int mir_pass_constant_fold(MirFunction* func) {
 
 int mir_pass_copy_propagate(MirFunction* func) {
     int changes = 0;
+    Replacements replaced = begin_replacing(func);
 
     for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
         for (MirInst* inst = bb->first; inst; inst = inst->next) {
+            if (replaced.any) mir_visit_operands(inst, update_operand, &replaced);
             /* Trivial copy propagation */
             if (inst->opcode == MIR_COPY && inst->result != MIR_VALUE_NONE) {
-                replace_all_uses(func, inst->result, inst->as.transfer.source);
+                replace_uses(&replaced, inst->result, inst->as.transfer.source);
                 changes++;
             }
 
@@ -435,13 +321,14 @@ int mir_pass_copy_propagate(MirFunction* func) {
                     }
                 }
                 if (all_same && first != inst->result) {
-                    replace_all_uses(func, inst->result, first);
+                    replace_uses(&replaced, inst->result, first);
                     inst->opcode = MIR_NOP;
                     changes++;
                 }
             }
         }
     }
+    finish_replacing(func, &replaced);
     return changes;
 }
 
@@ -472,6 +359,7 @@ static bool has_side_effects(MirOpcode op) {
 
 int mir_pass_dead_code_eliminate(MirFunction* func) {
     int changes = 0;
+    int* uses = mir_count_uses(func);
 
     for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
         MirInst* inst = bb->first;
@@ -483,7 +371,8 @@ int mir_pass_dead_code_eliminate(MirFunction* func) {
                 changes++;
             } else if (inst->result != MIR_VALUE_NONE &&
                        !has_side_effects(inst->opcode) &&
-                       count_uses(func, inst->result) == 0) {
+                       uses[inst->result] == 0) {
+                mir_drop_uses(inst, uses);
                 remove_inst(bb, inst);
                 changes++;
             }
@@ -491,6 +380,7 @@ int mir_pass_dead_code_eliminate(MirFunction* func) {
             inst = next;
         }
     }
+    free(uses);
     return changes;
 }
 
@@ -527,12 +417,13 @@ static void inst_insert_before(MirBlock* bb, MirInst* before, MirInst* inst) {
 
 int mir_pass_strength_reduce(MirFunction* func) {
     int changes = 0;
+    DefTable defs = build_defs(func);
     MirArena* arena = func->parent->arena;
 
     for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
         for (MirInst* inst = bb->first; inst; inst = inst->next) {
             if (inst->opcode == MIR_MUL) {
-                MirInst* rhs_def = find_def(func, inst->as.binary.rhs);
+                MirInst* rhs_def = find_def(&defs, inst->as.binary.rhs);
                 if (rhs_def && rhs_def->opcode == MIR_CONST_INT &&
                     is_power_of_two(rhs_def->as.imm_i64)) {
                     int shift = log2_int(rhs_def->as.imm_i64);
@@ -553,7 +444,7 @@ int mir_pass_strength_reduce(MirFunction* func) {
 
             if (inst->opcode == MIR_MOD && mir_type_is_unsigned(
                     mir_function_value_type(func, inst->as.binary.lhs))) {
-                MirInst* rhs_def = find_def(func, inst->as.binary.rhs);
+                MirInst* rhs_def = find_def(&defs, inst->as.binary.rhs);
                 if (rhs_def && rhs_def->opcode == MIR_CONST_INT &&
                     is_power_of_two(rhs_def->as.imm_i64)) {
                     /* x % 2^n → x & (2^n - 1): emit fresh mask constant. */
@@ -572,6 +463,7 @@ int mir_pass_strength_reduce(MirFunction* func) {
             }
         }
     }
+    free(defs.defs);
     return changes;
 }
 
@@ -622,13 +514,14 @@ static void cfg_remove_succ(MirBlock* pred, MirBlock* succ) {
 
 int mir_pass_simplify_cfg(MirFunction* func) {
     int changes = 0;
+    DefTable defs = build_defs(func);
 
     for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
         if (!bb->last) continue;
 
         /* condbr on constant → br; fully repair CFG and phi edges. */
         if (bb->last->opcode == MIR_CONDBR) {
-            MirInst* cond_def = find_def(func, bb->last->as.condbr.cond);
+            MirInst* cond_def = find_def(&defs, bb->last->as.condbr.cond);
             if (cond_def && cond_def->opcode == MIR_CONST_BOOL) {
                 MirBlock* target   = cond_def->as.imm_bool
                                      ? bb->last->as.condbr.true_bb
@@ -688,6 +581,7 @@ int mir_pass_simplify_cfg(MirFunction* func) {
             }
         }
     }
+    free(defs.defs);
     /* Constant-folded branches leave unreachable blocks in the list. Their
      * stale dominators make the later intersection walk fail to terminate,
      * so drop them before the next dominator rebuild. */
@@ -723,7 +617,7 @@ int mir_pass_arc_elision(MirFunction* func) {
                      * Stores, calls, and field ops can alias or observe the object. */
                     bool intervening_use = false;
                     for (MirInst* mid = retain->next; mid != release; mid = mid->next) {
-                        if (value_used_in_inst(mid, ptr) ||
+                        if (mir_inst_uses(mid, ptr) ||
                             mid->opcode == MIR_STORE ||
                             mid->opcode == MIR_CALL ||
                             mid->opcode == MIR_CALL_INDIRECT ||
@@ -740,7 +634,7 @@ int mir_pass_arc_elision(MirFunction* func) {
                     break;
                 }
                 /* If ptr is used, stop searching (it may escape) */
-                if (value_used_in_inst(release, ptr)) break;
+                if (mir_inst_uses(release, ptr)) break;
             }
         }
     }

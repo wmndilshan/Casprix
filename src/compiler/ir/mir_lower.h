@@ -24,6 +24,14 @@
 /* ────────────────────────────────────────────────
  * Lowering context — tracks state during AST walk
  * ──────────────────────────────────────────────── */
+/* Where break and continue go. It lives in the frame that lowers the loop. */
+typedef struct MirLoop {
+    MirBlock*       break_bb;
+    MirBlock*       continue_bb;
+    int             arc_depth;    /* ownership scope outside the loop body */
+    struct MirLoop* outer;
+} MirLoop;
+
 typedef struct {
     MirModule*      module;
     MirBuilder      builder;
@@ -52,13 +60,7 @@ typedef struct {
     int             arc_owned_capacity;
     int             arc_scope_depth;
 
-    /* Loop break/continue targets */
-    struct {
-        MirBlock*   break_bb;
-        MirBlock*   continue_bb;
-        int         arc_depth;    /* ownership scope outside the loop body */
-    }               loop_stack[32];
-    int             loop_depth;
+    MirLoop*        loop;         /* the innermost loop, NULL outside of one */
 
     /* True while lowering synthetic top-level entry statements. */
     bool            lowering_toplevel;

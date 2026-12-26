@@ -128,6 +128,7 @@ SUPPORT_SOURCES = \
 FRONTEND_SOURCES = \
     $(SRC_DIR)/compiler/frontend/lexer.c \
     $(SRC_DIR)/compiler/frontend/parser.c \
+    $(SRC_DIR)/compiler/frontend/generics.c \
     $(SRC_DIR)/compiler/frontend/ast.c
 
 # Semantic analysis
@@ -148,7 +149,8 @@ SEMA_SOURCES = \
     $(SRC_DIR)/compiler/sema/ownership_check.c \
     $(SRC_DIR)/compiler/sema/escape_analysis.c \
     $(SRC_DIR)/compiler/sema/drop_planner.c \
-    $(SRC_DIR)/compiler/sema/linear_view.c
+    $(SRC_DIR)/compiler/sema/linear_view.c \
+    $(SRC_DIR)/compiler/sema/type_compat.c
 
 # Data layout
 LAYOUT_SOURCES = \
@@ -157,7 +159,6 @@ LAYOUT_SOURCES = \
 # Middle-end transforms
 MIDDLE_SOURCES = \
     $(SRC_DIR)/compiler/middle/closure.c \
-    $(SRC_DIR)/compiler/middle/monomorphize.c \
     $(SRC_DIR)/compiler/middle/trait.c \
     $(SRC_DIR)/compiler/middle/async.c
 
@@ -171,6 +172,10 @@ MIR_SOURCES = \
     $(SRC_DIR)/compiler/ir/mir_lower_abi.c \
     $(SRC_DIR)/compiler/ir/mir_lower_strbuf.c \
     $(SRC_DIR)/compiler/ir/mir_lower_closure.c \
+    $(SRC_DIR)/compiler/ir/mir_extern.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_globals.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_arrays.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_control.c \
     $(SRC_DIR)/compiler/ir/mir_opt.c \
     $(SRC_DIR)/compiler/ir/mir_consteval.c \
     $(SRC_DIR)/compiler/ir/mir_borrow.c \
@@ -203,6 +208,7 @@ OPT_SOURCES = \
 # Utilities
 UTIL_SOURCES = \
     $(SRC_DIR)/util/tools.c \
+    $(SRC_DIR)/util/process.c \
     $(SRC_DIR)/util/module.c
 
 # Driver (CLI, I/O, pipeline, entry point)
@@ -210,6 +216,7 @@ DRIVER_SOURCES = \
     $(SRC_DIR)/driver/cli.c \
     $(SRC_DIR)/driver/io.c \
     $(SRC_DIR)/driver/pipeline.c \
+    $(SRC_DIR)/driver/native_link.c \
     $(SRC_DIR)/main.c
 
 ALL_COMPILER_SOURCES = \
