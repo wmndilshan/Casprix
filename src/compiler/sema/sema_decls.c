@@ -143,18 +143,7 @@ void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         sema_analyze_stmt(analyzer, func->body);
     }
 
-    /* A non-void function must not have a reachable fallthrough path.  The
-     * same conservative divergence analysis used by ownership-state merging
-     * already understands blocks, if/else chains, match arms, return and
-     * throw, so reuse it here rather than maintaining a second CFG walker. */
-    if (func->return_type != TYPE_VOID && func->return_type != TYPE_ERROR &&
-        func->body && !sema_branch_diverges(func->body)) {
-        char msg[256];
-        snprintf(msg, sizeof(msg),
-                 "Function '%s' may complete without returning %s",
-                 func->name, datatype_to_string(func->return_type));
-        report_type_error(stmt->line, stmt->column, msg);
-    }
+    sema_require_return(func->name, func->return_type, func->body, stmt->line, stmt->column);
 
     /* ── Memory model: run escape analysis on function body ── */
     escape_analyze_function(&analyzer->memory->escape, stmt);
@@ -315,6 +304,9 @@ void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         // Analyze method body
         if (method->body) {
             sema_analyze_stmt(analyzer, method->body);
+            if (!method->is_constructor)
+                sema_require_return(method->name, method->return_type, method->body,
+                                    stmt->line, stmt->column);
         }
 
         exit_scope(analyzer->symbols, &analyzer->scope_depth);

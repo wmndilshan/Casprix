@@ -559,6 +559,16 @@ MirBlock* mir_function_add_block(MirFunction* func, const char* label) {
     return block;
 }
 
+void mir_function_discard_block(MirFunction* func, MirBlock* block) {
+    MirBlock** link = &func->block_list;
+    uint32_t id = 0;
+    assert(block != func->entry_block && !block->first && block->pred_count == 0);
+    while (*link && *link != block) link = &(*link)->next_block;
+    if (*link) *link = block->next_block;
+    for (MirBlock* b = func->block_list; b; b = b->next_block) b->id = id++;
+    func->block_count = (int)id;
+}
+
 MirValueId mir_function_new_value(MirFunction* func, MirType* type) {
     MirValueId id = func->next_value_id++;
 

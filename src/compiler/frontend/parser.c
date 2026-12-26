@@ -1971,6 +1971,7 @@ static Stmt* match_statement(Parser* parser) {
     stmt->as.match_stmt.subject   = subject;
     stmt->as.match_stmt.arms      = arms;
     stmt->as.match_stmt.arm_count = count;
+    stmt->as.match_stmt.is_exhaustive = false;
     return stmt;
 }
 

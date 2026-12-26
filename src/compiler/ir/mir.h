@@ -548,6 +548,8 @@ const char* mir_type_name(MirType* t);
  * Function API
  * ──────────────────────────────────────────────────────────── */
 MirBlock*   mir_function_add_block(MirFunction* func, const char* label);
+/* Takes back an empty block that nothing branches to, and renumbers the rest. */
+void        mir_function_discard_block(MirFunction* func, MirBlock* block);
 MirValueId  mir_function_new_value(MirFunction* func, MirType* type);
 MirType*    mir_function_value_type(MirFunction* func, MirValueId id);
 

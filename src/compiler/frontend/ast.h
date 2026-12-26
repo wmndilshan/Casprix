@@ -618,6 +618,7 @@ typedef struct {
     Expr* subject;         // The expression being matched
     MatchArm* arms;
     int arm_count;
+    bool is_exhaustive;    // Set by semantic analysis: some arm always runs
 } MatchStmt;
 
 // Catch clause: catch (ex: ExType) { body }

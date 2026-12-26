@@ -76,6 +76,8 @@ void sema_init_flags_merge(const InitFlagSnap* pre,
                            bool has_else);
 void sema_init_flags_free(InitFlagSnap* snap);
 bool sema_branch_diverges(Stmt* s);
+void sema_require_return(const char* name, DataType return_type, Stmt* body,
+                         int line, int column);
 bool sema_stmt_has_move(Stmt* s);
 
 /* sema_exprs.c */

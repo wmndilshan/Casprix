@@ -190,6 +190,8 @@ void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             lambda->return_type = result->data_type;
     } else if (lambda->block_body) {
         sema_analyze_stmt(analyzer, lambda->block_body);
+        sema_require_return("lambda", lambda->return_type, lambda->block_body,
+                            expr->line, expr->column);
         result = find_returned_value(lambda->block_body);
     }
     exit_scope(analyzer->symbols, &analyzer->scope_depth);
