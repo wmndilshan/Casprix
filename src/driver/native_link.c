@@ -498,8 +498,8 @@ int native_link(const char* input, const char* exe_path, const NativeLinkNeeds* 
         return 74;
     }
     if (!casprix_publish_file(temp_path, final_path)) {
-        fprintf(stderr, "Casprix: could not publish completed executable '%s' (errno %d).\n",
-                final_path, errno);
+        fprintf(stderr, "Casprix: could not write the executable '%s': %s.\n",
+                final_path, errno == EACCES ? "it is in use or protected" : strerror(errno));
         remove(temp_path);
         return 74;
     }
