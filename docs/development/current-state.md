@@ -145,6 +145,33 @@ Part 6 of `docs/architecture/memory-management.md` and the tables of
   runtime (AI functions) do not link. The error names the missing functions.
 - The runtime does not detect use from several threads.
 
+## Phase U, First Part
+
+On the branch `feat/arc-ownership-optimization`. The plan and the numbers are in
+`docs/research/arc-optimization-roadmap.md`.
+
+| Commit | Content |
+| --- | --- |
+| `e8c407a` | The last reference of a variable goes to the function it is passed to |
+| `b41b663` | Direct backend: a value live into a block survives a call at its start |
+| `452477f` | The release that tells the collector about a cycle stays |
+
+The last two fix what the first whole test run of `e8c407a` found: a cycle that was
+never collected, and a wrong sum over a slice with `--mir-native-direct` on Linux.
+The register fault is older than the phase; joined blocks made it easy to reach.
+
+Tested: `452477f` merged with `main` at `7872ce9`, whole suites. Windows 246 of 248,
+Linux with sanitizers 248 of 249. The computer was several times slower than usual
+in that run, and three tests failed. Each passed when it was run again alone:
+
+| Test | First run |
+| --- | --- |
+| `compiler_program_compatibility`, Windows | Three compilations over the time limit |
+| `compiler_mir_x86_64_direct_abi`, Windows | One link step failed; the cause was not recorded |
+| `compiler_native_integer_semantics`, Linux | A C compilation failed without a message; a second run hit the limit of 30 s in another step |
+
+Next: cleanup blocks shared by several calls, then step U2.
+
 ## Files Left Alone
 
 These files in the working tree are not part of the project and were not made in
