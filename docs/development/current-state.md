@@ -3,8 +3,8 @@
 - **Last updated**: 2026-12-26
 - **Active branch**: `feat/mir-default-release-readiness` (local only, not pushed)
 - **Started from**: `main` at `8c1989f`, which contains Phase T2 (pull request 24)
-- **Default backend**: legacy. `-DCASPRIX_DEFAULT_BACKEND=mir` builds a compiler
-  whose default is `--native`.
+- **Default backend**: `--native`. `-DCASPRIX_DEFAULT_BACKEND=legacy` builds a
+  compiler with the old default.
 
 ## Phase T3 Commits on This Branch
 
@@ -27,8 +27,9 @@
 | `81af7e8` | What escape analysis needs. Documentation only |
 | `388cb7d` | The audit no longer takes a program that was cut off for a success |
 
-The switch of the default is prepared alone, on the local branch
+The switch of the default is the last commit, alone on the local branch
 `feat/mir-default-switch`.
+
 ## Wrong Results Fixed
 
 - `try`/`throw` with the legacy backend crashed on Windows. It is refused now, and
@@ -91,7 +92,7 @@ right (33,850 of them with sanitizers).
 
 ## Default Backend
 
-The default is still legacy on this branch. The conditions for changing it:
+The default is `--native` since the last commit. The conditions for changing it:
 
 | Condition | State |
 | --- | --- |
@@ -159,7 +160,8 @@ this phase. They are not committed and not ignored; the owner decides:
 
 ## Next Action
 
-1. Owner: review and merge this branch, then decide about `feat/mir-default-switch`.
+1. Owner: review and merge `feat/mir-default-release-readiness`, then decide about this
+   branch, `feat/mir-default-switch`.
 2. Owner: decide about the files above.
 3. Phase U: join chains of blocks in `simplify_cfg`, then steps U2 and U3 of
    `docs/research/arc-optimization-roadmap.md`.

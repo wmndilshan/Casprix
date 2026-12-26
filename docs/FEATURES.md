@@ -51,7 +51,7 @@ Relevant backend / pipeline flags (see `--help` for the full set):
 
 - `--native` / `--aot` — executable via MIR and generated C
 - `--mir-native-direct` — executable via MIR and NASM, no floating point
-- `--legacy-backend` — executable from the syntax tree; the current default
+- `--legacy-backend` — executable from the syntax tree; the default until December 2026
 - `--execute` — run in the bytecode interpreter
 - `--emit-c`, `--vm` — write the generated C or the bytecode
 - `--mir` — run the MIR passes also with the legacy backend

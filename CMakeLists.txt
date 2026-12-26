@@ -46,7 +46,7 @@ option(BUILD_PACKAGE_MANAGER "Build casprix-pkg utility"             ON)
 option(BUILD_TESTS           "Build and register the test suite"     ON)
 option(ENABLE_AVX2           "Enable AVX2/FMA SIMD optimizations"    ON)
 option(ENABLE_DEBUG_LOGGING  "Compile with DEBUG_LOGGING defined"    OFF)
-set(CASPRIX_DEFAULT_BACKEND "legacy" CACHE STRING
+set(CASPRIX_DEFAULT_BACKEND "mir" CACHE STRING
     "Backend for programs compiled without a backend option: legacy or mir")
 set_property(CACHE CASPRIX_DEFAULT_BACKEND PROPERTY STRINGS legacy mir)
 if(NOT CASPRIX_DEFAULT_BACKEND MATCHES "^(legacy|mir)$")
