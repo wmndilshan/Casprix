@@ -7,6 +7,7 @@ if(NOT DEFINED CASPRIX_EXE OR NOT DEFINED SOURCE_ROOT OR
     message(FATAL_ERROR "missing direct call differential arguments")
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/direct_shards.cmake")
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
 if(HOST_WINDOWS)
     set(EXE_SUFFIX ".exe")
@@ -20,6 +21,7 @@ set(VALID_CELLS 0)
 set(FAIL_CELLS 0)
 
 function(run_bool name mnemonic source)
+    direct_shard_gate(VALID)
     set(input "${OUTPUT_DIR}/${name}.cpx")
     file(WRITE "${input}" "${source}\n")
     foreach(level IN ITEMS 0 2)
@@ -111,6 +113,7 @@ function(run_bool name mnemonic source)
 endfunction()
 
 function(run_trap name trap_code message source)
+    direct_shard_gate(TRAP)
     set(input "${OUTPUT_DIR}/${name}.cpx")
     file(WRITE "${input}" "${source}\n")
     foreach(level IN ITEMS 0 2)
@@ -528,6 +531,7 @@ func main() -> i64 { return boom(1i64) }
 ]=])
 
 function(run_reject name needle source)
+    direct_shard_gate(REJECT)
     set(input "${OUTPUT_DIR}/${name}.cpx")
     set(base "${OUTPUT_DIR}/${name}_reject")
     file(WRITE "${input}" "${source}\n")
@@ -589,6 +593,7 @@ func main() -> i64 { return 1i64 }
 
 # The integer fixture keeps a counter in a module variable and prints every
 # result, so the whole program has to agree with the generated C.
+if(SHARD_INDEX EQUAL 0)
 set(orig "${SOURCE_ROOT}/tests/compiler/fixture_native_integer_semantics.cpx")
 set(orig_expected "")
 foreach(mode --native --mir-native-direct)
@@ -612,5 +617,9 @@ foreach(mode --native --mir-native-direct)
         endif()
     endforeach()
 endforeach()
+endif()
 
 message(STATUS "direct call differential valid_cells=${VALID_CELLS} fail_cells=${FAIL_CELLS}")
+direct_check_cells(VALID "${VALID_CELLS}" 10)
+direct_check_cells(TRAP "${FAIL_CELLS}" 10)
+direct_check_total(58)

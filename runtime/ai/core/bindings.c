@@ -12,7 +12,7 @@ void* cpx_ai_tensor(void* graph, i32 rows, i32 cols, i32 requires_grad) {
     return ai_value_copy((AiGraph*)graph, 2, shape, NULL, requires_grad != 0);
 }
 
-void* cpx_ai_parameter(void* graph, i32 rows, i32 cols, double initial_value) {
+void* cpx_ai_parameter(void* graph, i32 rows, i32 cols, float initial_value) {
     i32 shape[2] = {rows, cols};
     AiValue* value = ai_parameter((AiGraph*)graph, 2, shape, NULL);
     if (value) tensor_fill(value->data, (f32)initial_value);
@@ -20,7 +20,7 @@ void* cpx_ai_parameter(void* graph, i32 rows, i32 cols, double initial_value) {
 }
 
 void* cpx_ai_parameter_normal(void* graph, i32 rows, i32 cols,
-                              double standard_deviation, i32 seed) {
+                              float standard_deviation, i32 seed) {
     AiValue* value = (AiValue*)cpx_ai_parameter(graph, rows, cols, 0.0);
     if (!value || standard_deviation < 0.0) return NULL;
     unsigned state = seed ? (unsigned)seed : 0x9e3779b9u;
@@ -37,24 +37,24 @@ void* cpx_ai_parameter_normal(void* graph, i32 rows, i32 cols,
     return value;
 }
 
-void cpx_ai_set(void* handle, i32 index, double number) {
+void cpx_ai_set(void* handle, i32 index, float number) {
     AiValue* value = (AiValue*)handle;
     if (value && index >= 0 && (size_t)index < value->data->size)
         value->data->data[index] = (f32)number;
 }
 
-double cpx_ai_get(void* handle, i32 index) {
+float cpx_ai_get(void* handle, i32 index) {
     AiValue* value = (AiValue*)handle;
     return value && index >= 0 && (size_t)index < value->data->size ? value->data->data[index] : 0.0f;
 }
 
-double cpx_ai_grad(void* handle, i32 index) {
+float cpx_ai_grad(void* handle, i32 index) {
     AiValue* value = (AiValue*)handle;
     return value && value->grad && index >= 0 && (size_t)index < value->grad->size
         ? value->grad->data[index] : 0.0f;
 }
 
-i32 cpx_ai_is_near(void* handle, i32 index, double expected, double tolerance) {
+i32 cpx_ai_is_near(void* handle, i32 index, float expected, float tolerance) {
     return fabs(cpx_ai_get(handle, index) - expected) <= tolerance ? 1 : 0;
 }
 
@@ -67,7 +67,7 @@ void* cpx_ai_sigmoid(void* x) { return ai_sigmoid((AiValue*)x); }
 void* cpx_ai_mean(void* x) { return ai_mean((AiValue*)x); }
 void* cpx_ai_mse(void* a, void* b) { return ai_mse_loss((AiValue*)a, (AiValue*)b); }
 void* cpx_ai_embedding(void* ids, void* table) { return ai_embedding((AiValue*)ids, (AiValue*)table); }
-void* cpx_ai_layer_norm(void* value, void* gamma, void* beta, double epsilon) {
+void* cpx_ai_layer_norm(void* value, void* gamma, void* beta, float epsilon) {
     return ai_layer_norm((AiValue*)value, (AiValue*)gamma, (AiValue*)beta, (f32)epsilon);
 }
 void* cpx_ai_causal_attention(void* query, void* key, void* value,
@@ -79,7 +79,7 @@ void* cpx_ai_cross_entropy(void* logits, void* targets) {
     return ai_cross_entropy((AiValue*)logits, (AiValue*)targets);
 }
 i32 cpx_ai_backward(void* loss) { return ai_backward((AiValue*)loss) ? 1 : 0; }
-void cpx_ai_sgd(void* parameter, double learning_rate) {
+void cpx_ai_sgd(void* parameter, float learning_rate) {
     AiValue* value = (AiValue*)parameter;
     ai_graph_sgd_step(&value, 1, (f32)learning_rate);
 }
@@ -92,8 +92,8 @@ typedef struct CpxAiOptimizer {
     i32 count;
 } CpxAiOptimizer;
 
-void* cpx_ai_adamw_create(i32 parameter_count, double learning_rate,
-                          double beta1, double beta2, double weight_decay) {
+void* cpx_ai_adamw_create(i32 parameter_count, float learning_rate,
+                          float beta1, float beta2, float weight_decay) {
     if (parameter_count <= 0) return NULL;
     CpxAiOptimizer* handle = (CpxAiOptimizer*)calloc(1, sizeof(*handle));
     if (!handle) return NULL;
@@ -137,7 +137,7 @@ i32 cpx_ai_adamw_step(void* opaque) {
     free(parameters); free(gradients); return ok;
 }
 
-void cpx_ai_adamw_set_lr(void* opaque, double learning_rate) {
+void cpx_ai_adamw_set_lr(void* opaque, float learning_rate) {
     CpxAiOptimizer* handle = (CpxAiOptimizer*)opaque;
     if (handle && learning_rate >= 0.0)
         handle->implementation->config.learning_rate = (f32)learning_rate;

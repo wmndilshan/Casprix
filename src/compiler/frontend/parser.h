@@ -18,4 +18,8 @@ void init_parser(Parser* parser, Lexer* lexer);
 Stmt** parse(Parser* parser, int* stmt_count);
 void parser_destroy(Parser* parser);
 
+/* Adds the instances of generic declarations that all modules parsed so far
+ * use. Call once, after the last module. False if an error was reported. */
+bool parse_generic_instances(Stmt*** statements, int* stmt_count);
+
 #endif // PARSER_H

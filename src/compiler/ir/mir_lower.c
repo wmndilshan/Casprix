@@ -283,6 +283,20 @@ static void release_globals(MirLowerCtx* ctx) {
     }
 }
 
+/* Makes every use of a function name in the module mean another one. */
+static void rename_function_uses(MirModule* module, const char* from, const char* to) {
+    for (MirFunction* func = module->func_list; func; func = func->next_func)
+        for (MirBlock* block = func->block_list; block; block = block->next_block)
+            for (MirInst* inst = block->first; inst; inst = inst->next) {
+                if (inst->opcode == MIR_CALL && inst->as.call.func_name &&
+                    strcmp(inst->as.call.func_name, from) == 0)
+                    inst->as.call.func_name = to;
+                else if (inst->opcode == MIR_CONST_FUNC && inst->as.imm_string &&
+                         strcmp(inst->as.imm_string, from) == 0)
+                    inst->as.imm_string = to;
+            }
+}
+
 /* A program may have both top-level statements and main. The user's function
  * then becomes __casprix_user_main, and main runs the statements first. */
 static void wrap_user_main(MirLowerCtx* ctx, MirFunction* user_main) {
@@ -295,6 +309,8 @@ static void wrap_user_main(MirLowerCtx* ctx, MirFunction* user_main) {
     MirValueId result;
 
     user_main->name = mir_arena_strdup(module->arena, "__casprix_user_main");
+    /* The program calls its own main, not the wrapper. */
+    rename_function_uses(module, "main", user_main->name);
     if (count > 0) {
         params = mir_arena_alloc(module->arena, (size_t)count * sizeof(*params));
         args = mir_arena_alloc(module->arena, (size_t)count * sizeof(*args));
@@ -1748,6 +1764,17 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
     }
 }
 
+/* Continues in `block`, if anything branches to it. Otherwise it is taken back
+ * and lowering stays in a finished block, so callers emit nothing more. */
+static bool continue_in(MirLowerCtx* ctx, MirBlock* block) {
+    if (block->pred_count == 0) {
+        mir_function_discard_block(ctx->builder.func, block);
+        return false;
+    }
+    mir_builder_set_block(&ctx->builder, block);
+    return true;
+}
+
 static void lower_if(MirLowerCtx* ctx, Stmt* stmt) {
     IfStmt* if_s = &stmt->as.if_stmt;
 
@@ -1776,7 +1803,7 @@ static void lower_if(MirLowerCtx* ctx, Stmt* stmt) {
         }
     }
 
-    mir_builder_set_block(&ctx->builder, merge_bb);
+    (void)continue_in(ctx, merge_bb);
 }
 
 static void lower_while(MirLowerCtx* ctx, Stmt* stmt) {
@@ -1854,16 +1881,13 @@ static void lower_for(MirLowerCtx* ctx, Stmt* stmt) {
     }
 
     /* Increment */
-    mir_builder_set_block(&ctx->builder, incr_bb);
-    if (f->increment) {
-        mir_lower_stmt(ctx, f->increment);
-    }
-    if (!mir_block_is_terminated(ctx->builder.current_block)) {
+    if (continue_in(ctx, incr_bb)) {
+        if (f->increment) mir_lower_stmt(ctx, f->increment);
         mir_build_br(&ctx->builder, cond_bb);
     }
 
     ctx->loop_depth--;
-    mir_builder_set_block(&ctx->builder, exit_bb);
+    (void)continue_in(ctx, exit_bb);
 }
 
 /* A sequence being iterated: where its elements start and how many it has. */
@@ -1959,10 +1983,11 @@ static void lower_for_in_array(MirLowerCtx* ctx, ForInStmt* f) {
     }
     mir_lower_arc_scope_pop_to(ctx, outer_depth + 1);
 
-    mir_builder_set_block(&ctx->builder, incr_bb);
-    idx = mir_build_load(&ctx->builder, idx_ptr, i64_ty);
-    mir_build_store(&ctx->builder, idx_ptr, mir_build_add(&ctx->builder, idx, one));
-    mir_build_br(&ctx->builder, cond_bb);
+    if (continue_in(ctx, incr_bb)) {
+        idx = mir_build_load(&ctx->builder, idx_ptr, i64_ty);
+        mir_build_store(&ctx->builder, idx_ptr, mir_build_add(&ctx->builder, idx, one));
+        mir_build_br(&ctx->builder, cond_bb);
+    }
 
     ctx->loop_depth--;
     mir_builder_set_block(&ctx->builder, exit_bb);
@@ -2025,12 +2050,13 @@ static void lower_for_in(MirLowerCtx* ctx, Stmt* stmt) {
     if (!mir_block_is_terminated(ctx->builder.current_block))
         mir_build_br(&ctx->builder, incr_bb);
 
-    mir_builder_set_block(&ctx->builder, incr_bb);
-    current = mir_build_load(&ctx->builder, counter_ptr, int_type);
-    MirValueId one = mir_build_const_int(&ctx->builder, 1, int_type);
-    mir_build_store(&ctx->builder, counter_ptr,
-                    mir_build_add(&ctx->builder, current, one));
-    mir_build_br(&ctx->builder, cond_bb);
+    if (continue_in(ctx, incr_bb)) {
+        current = mir_build_load(&ctx->builder, counter_ptr, int_type);
+        MirValueId one = mir_build_const_int(&ctx->builder, 1, int_type);
+        mir_build_store(&ctx->builder, counter_ptr,
+                        mir_build_add(&ctx->builder, current, one));
+        mir_build_br(&ctx->builder, cond_bb);
+    }
 
     ctx->loop_depth--;
     mir_builder_set_block(&ctx->builder, exit_bb);
@@ -2046,9 +2072,12 @@ static void lower_match(MirLowerCtx* ctx, Stmt* stmt) {
     for (int i = 0; i < m->arm_count; i++) {
         MatchArm* arm = &m->arms[i];
         MirBlock* arm_bb = mir_function_add_block(ctx->builder.func, "match.arm");
+        /* A wildcard takes what is left. So does the last arm of a match that
+         * covers every value. */
+        bool takes_rest = !arm->pattern || (m->is_exhaustive && i + 1 == m->arm_count);
 
-        if (arm->pattern == NULL) {
-            /* Wildcard — always taken */
+        next_test = NULL;
+        if (takes_rest) {
             mir_build_br(&ctx->builder, arm_bb);
         } else {
             next_test = (i + 1 < m->arm_count)
@@ -2082,12 +2111,11 @@ static void lower_match(MirLowerCtx* ctx, Stmt* stmt) {
             mir_build_br(&ctx->builder, merge_bb);
         }
 
-        if (next_test && next_test != merge_bb) {
-            mir_builder_set_block(&ctx->builder, next_test);
-        }
+        if (takes_rest) break;
+        if (next_test != merge_bb) mir_builder_set_block(&ctx->builder, next_test);
     }
 
-    mir_builder_set_block(&ctx->builder, merge_bb);
+    (void)continue_in(ctx, merge_bb);
 }
 
 void mir_lower_return_value(MirLowerCtx* ctx, Expr* value) {
@@ -2129,14 +2157,10 @@ void mir_lower_finish_function(MirLowerCtx* ctx) {
     MirType* type = ctx->builder.func->return_type;
     if (mir_block_is_terminated(ctx->builder.current_block)) return;
     mir_lower_emit_arc_releases_from(ctx, 0);
-    if (type->kind == MIR_TYPE_VOID) {
-        mir_build_ret_void(&ctx->builder);
-    } else if (type->kind == MIR_TYPE_PTR) {
-        mir_build_ret(&ctx->builder, mir_build_const_null(&ctx->builder, type));
-    } else {
-        /* Falling off the end yields zero; semantic analysis reports it. */
-        mir_build_ret(&ctx->builder, mir_build_const_int(&ctx->builder, 0, type));
-    }
+    if (type->kind != MIR_TYPE_VOID)
+        /* Semantic analysis rejects this, so the two disagree about a path. */
+        mir_lower_error(ctx, "a function can end without returning a value");
+    mir_build_ret_void(&ctx->builder);
 }
 
 static void lower_print(MirLowerCtx* ctx, Stmt* stmt) {
@@ -2250,6 +2274,8 @@ void mir_lower_stmt(MirLowerCtx* ctx, Stmt* stmt) {
             break;
         case STMT_TRY:
         case STMT_THROW:
+            mir_lower_error(ctx, "try and throw are not supported by the MIR backends");
+            break;
         case STMT_INCLUDE:
         case STMT_CLASS:
         case STMT_EXTERN:
@@ -2427,6 +2453,7 @@ static void lower_extern(MirLowerCtx* ctx, Stmt* stmt) {
     MirFunction* func = mir_module_add_function(ctx->module, ext->name,
                                                  ret_type, params, ext->param_count);
     func->is_extern = true;
+    func->in_c_header = mir_lower_check_c_function(ctx, ext);
 }
 
 MirModule* mir_lower_program(Stmt** statements, int stmt_count,
@@ -2488,10 +2515,13 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
         if (!statements[i]) continue;
         switch (statements[i]->type) {
             case STMT_FUNCTION:
+                /* A template that is never used; see frontend/generics.h. */
+                if (statements[i]->as.function.type_param_count > 0) break;
                 var_map_reset(&ctx);
                 mir_lower_function(&ctx, statements[i]);
                 break;
             case STMT_CLASS:
+                if (statements[i]->as.class_stmt.type_param_count > 0) break;
                 lower_class(&ctx, statements[i]);
                 break;
             case STMT_IMPL:
@@ -2546,7 +2576,8 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
                     case STMT_UNION: case STMT_TRAIT: case STMT_INCLUDE:
                         break;   /* already handled */
                     default:
-                        mir_lower_stmt(&ctx, statements[i]);
+                        if (!mir_block_is_terminated(ctx.builder.current_block))
+                            mir_lower_stmt(&ctx, statements[i]);
                         break;
                 }
             }

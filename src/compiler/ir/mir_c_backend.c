@@ -183,11 +183,29 @@ static void c_emit_escaped_string(FILE* out, const char* text) {
     fputc('"', out);
 }
 
+/* Names the C side has to find keep their spelling. All others get a prefix:
+ * a program may call its function `abs`, `index` or `double`. */
+static void c_emit_function_name(FILE* out, MirModule* module, const char* name) {
+    MirFunction* func = name ? mir_module_find_function(module, name) : NULL;
+    if (func && !func->is_extern && strcmp(name, "main") != 0 &&
+        strcmp(name, "__casprix_entry") != 0)
+        fputs("cpx_f_", out);
+    fputs(name ? name : "cpx_unknown_function", out);
+}
+
+/* C's main returns int, whatever the program declares. */
+static bool c_is_main(const MirFunction* func) {
+    return !func->is_extern && strcmp(func->name, "main") == 0;
+}
+
 static void c_emit_signature(FILE* out, const char* prefix, MirFunction* func) {
     char ret_buf[64];
-    c_type_name(func->return_type, ret_buf, sizeof(ret_buf));
+    if (c_is_main(func)) snprintf(ret_buf, sizeof(ret_buf), "int32_t");
+    else c_type_name(func->return_type, ret_buf, sizeof(ret_buf));
     if (prefix && prefix[0] != '\0') fprintf(out, "%s ", prefix);
-    fprintf(out, "%s %s(", ret_buf, func->name);
+    fprintf(out, "%s ", ret_buf);
+    c_emit_function_name(out, func->parent, func->name);
+    fputc('(', out);
     for (int i = 0; i < func->param_count; i++) {
         char param_buf[64];
         c_type_name(func->params[i].type, param_buf, sizeof(param_buf));
@@ -202,7 +220,7 @@ static void c_emit_signature(FILE* out, const char* prefix, MirFunction* func) {
  * code can find it. Other lowered functions remain translation-unit local. */
 static const char* c_function_linkage(MirFunction* func) {
     if (func->is_extern) return "extern";
-    if (strcmp(func->name, "main") == 0) return "";
+    if (c_is_main(func)) return "";
     return "static";
 }
 
@@ -392,15 +410,16 @@ static void c_emit_phi_assignments(CBackendData* data, MirBlock* block) {
 }
 
 /* One CasprixNativeClassInfo per class (see native_class.h). */
-static void c_emit_classes(FILE* out, const MirModule* module) {
+static void c_emit_classes(FILE* out, MirModule* module) {
     for (int c = 0; c < module->class_count; c++) {
         const MirClass* type = module->classes[c];
         if (type->method_count > 0) {
             fprintf(out, "static void (*const cpx_methods_%d[])(void) = {", c);
             for (int m = 0; m < type->method_count; m++) {
-                if (type->methods[m]) fprintf(out, "%s(void (*)(void))%s", m ? ", " : "",
-                                              type->methods[m]);
-                else fprintf(out, "%sNULL", m ? ", " : "");
+                if (type->methods[m]) {
+                    fprintf(out, "%s(void (*)(void))", m ? ", " : "");
+                    c_emit_function_name(out, module, type->methods[m]);
+                } else fprintf(out, "%sNULL", m ? ", " : "");
             }
             fprintf(out, "};\n");
         }
@@ -435,7 +454,8 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
     fprintf(data->out, "#include <stdint.h>\n");
     fprintf(data->out, "#include <stdlib.h>\n");
     fprintf(data->out, "#include <stdio.h>\n");
-    fprintf(data->out, "#include <string.h>\n\n");
+    fprintf(data->out, "#include <string.h>\n");
+    fprintf(data->out, "#include <math.h>\n\n");
     fprintf(data->out,
         "static void cpx_arithmetic_fail(const char* why) { fprintf(stderr, \"Casprix arithmetic failure: %%s\\n\", why); abort(); }\n"
         "static uint64_t cpx_int_mask(unsigned w) { return w == 64 ? UINT64_MAX : ((UINT64_C(1) << w) - 1); }\n"
@@ -487,6 +507,7 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
     c_emit_global_decls(data->out, module);
 
     for (MirFunction* func = module->func_list; func; func = func->next_func) {
+        if (func->in_c_header) continue;
         c_emit_signature(data->out, c_function_linkage(func), func);
         fprintf(data->out, ";\n");
         if (strcmp(func->name, "__casprix_entry") == 0) data->has_entry = true;
@@ -613,8 +634,9 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             fprintf(data->out, ")->methods[%d];\n", inst->as.gep.field_index);
             break;
         case MIR_CONST_FUNC:
-            fprintf(data->out, "    cpx_v%u = (void*)&%s;\n", inst->result,
-                    inst->as.imm_string ? inst->as.imm_string : "cpx_unknown_func");
+            fprintf(data->out, "    cpx_v%u = (void*)&", inst->result);
+            c_emit_function_name(data->out, data->module, inst->as.imm_string);
+            fputs(";\n", data->out);
             break;
         case MIR_CONST_NULL:
             fprintf(data->out, "    cpx_v%u = NULL;\n", inst->result);
@@ -801,7 +823,8 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             } else {
                 fprintf(data->out, "    ");
             }
-            fprintf(data->out, "%s(", inst->as.call.func_name ? inst->as.call.func_name : "cpx_unknown_call");
+            c_emit_function_name(data->out, data->module, inst->as.call.func_name);
+            fputc('(', data->out);
             for (int i = 0; i < inst->as.call.n_args; i++) {
                 MirType* expected = (callee && i < callee->param_count) ? callee->params[i].type : NULL;
                 if (i > 0) fprintf(data->out, ", ");
@@ -955,12 +978,12 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             fprintf(data->out, "    }\n");
             break;
         case MIR_RET:
-            fprintf(data->out, "    return ");
+            fprintf(data->out, c_is_main(func) ? "    return (int32_t)" : "    return ");
             c_emit_value(data->out, func, inst->as.ret.value, func->return_type);
             fprintf(data->out, ";\n");
             break;
         case MIR_RET_VOID:
-            fprintf(data->out, "    return;\n");
+            fprintf(data->out, c_is_main(func) ? "    return 0;\n" : "    return;\n");
             break;
         case MIR_UNREACHABLE:
             fprintf(data->out, "    abort();\n");

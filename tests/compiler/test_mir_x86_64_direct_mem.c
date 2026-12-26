@@ -698,9 +698,9 @@ static int write_host_files(void) {
         "void host_fill(unsigned char* p) {\n"
         "    int i; for (i = 0; i < 16; i++) p[i] = (unsigned char)(0x41 + i);\n"
         "}\n"
-        "extern void paint(unsigned char*);\n"
-        "extern unsigned long long digest(unsigned char*);\n"
-        "extern unsigned char* borrowed(void);\n"
+        "extern void paint(unsigned char*) __asm__(\"paint.f\");\n"
+        "extern unsigned long long digest(unsigned char*) __asm__(\"digest.f\");\n"
+        "extern unsigned char* borrowed(void) __asm__(\"borrowed.f\");\n"
         "extern unsigned long long casprix_result(void);\n"
         "static void dump(const unsigned char* p, int n) {\n"
         "    int i; for (i = 0; i < n; i++) printf(\"%02x\", p[i]);\n"
@@ -1382,10 +1382,10 @@ static void test_bools(void) {
 static void test_host(void) {
     uint64_t sum = 0;
     MirModule* module = build_host(&sum);
-    if (emit_asm("mem_host", module, 0, "call host_fill", -1))
+    if (emit_asm("mem_host", module, 0, "call $host_fill", -1))
         CHECK(observe_host(sum));
     module = build_host(&sum);
-    if (emit_asm("mem_host_o2", module, 2, "call host_fill", -1))
+    if (emit_asm("mem_host_o2", module, 2, "call $host_fill", -1))
         CHECK(observe_host(sum));
 }
 
@@ -1653,7 +1653,7 @@ static void test_capture(void) {
     mir_build_store(&b, arg, mir_build_const_int(&b, 5, i64));
     mir_build_call(&b, "helper", &arg, 1, voidt);
     mir_build_ret(&b, mir_build_load(&b, arg, i64));
-    CHECK(emit_asm("cap_trust", module, 0, "call helper", -1));
+    CHECK(emit_asm("cap_trust", module, 0, "call $helper", -1));
 }
 
 int main(void) {

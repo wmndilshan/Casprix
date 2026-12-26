@@ -700,16 +700,17 @@ static int write_host_objects(void) {
     snprintf(path, sizeof(path), "%s/abi_caller.c", CFG_OUT_DIR);
     if (!write_text(path,
         "#include <stdio.h>\n#include <stdint.h>\n"
-        "extern long long fold0(void);\n"
-        "extern long long fold4(long long,long long,long long,long long);\n"
-        "extern long long fold5(long long,long long,long long,long long,long long);\n"
-        "extern long long fold7(long long,long long,long long,long long,long long,long long,long long);\n"
-        "extern long long fold10(long long,long long,long long,long long,long long,long long,long long,long long,long long,long long);\n"
-        "extern long long i8add(long long,long long);\n"
-        "extern long long bpick(long long);\n"
-        "extern long long gnarrow(long long,long long,long long,long long,long long,long long,long long);\n"
-        "extern long long gflag(long long);\n"
-        "extern void vmark(long long);\n"
+        "#define FROM_CASPRIX(name) __asm__(#name \".f\")\n"
+        "extern long long fold0(void) FROM_CASPRIX(fold0);\n"
+        "extern long long fold4(long long,long long,long long,long long) FROM_CASPRIX(fold4);\n"
+        "extern long long fold5(long long,long long,long long,long long,long long) FROM_CASPRIX(fold5);\n"
+        "extern long long fold7(long long,long long,long long,long long,long long,long long,long long) FROM_CASPRIX(fold7);\n"
+        "extern long long fold10(long long,long long,long long,long long,long long,long long,long long,long long,long long,long long) FROM_CASPRIX(fold10);\n"
+        "extern long long i8add(long long,long long) FROM_CASPRIX(i8add);\n"
+        "extern long long bpick(long long) FROM_CASPRIX(bpick);\n"
+        "extern long long gnarrow(long long,long long,long long,long long,long long,long long,long long) FROM_CASPRIX(gnarrow);\n"
+        "extern long long gflag(long long) FROM_CASPRIX(gflag);\n"
+        "extern void vmark(long long) FROM_CASPRIX(vmark);\n"
         "extern long long host_take(void);\n"
         "int main(void) {\n"
         "    unsigned long long acc = 0;\n"
@@ -737,7 +738,7 @@ static int write_host_objects(void) {
         return 0;
 #ifdef _WIN32
     if (!write_text(CFG_OUT_DIR "/abi_regs_stub.asm",
-        "bits 64\nsection .text\nglobal casprix_check_regs\nextern leaf_add\n"
+        "bits 64\nsection .text\nglobal casprix_check_regs\nextern leaf_add.f\n"
         "casprix_check_regs:\n"
         "    push rbp\n    mov rbp, rsp\n"
         "    push rbx\n    push rsi\n    push rdi\n"
@@ -750,7 +751,7 @@ static int write_host_objects(void) {
         "    mov r13, 0x5555555555555555\n"
         "    mov r14, 0x6666666666666666\n"
         "    mov r15, 0x7777777777777777\n"
-        "    mov rcx, 20\n    mov rdx, 22\n    call leaf_add\n"
+        "    mov rcx, 20\n    mov rdx, 22\n    call leaf_add.f\n"
         "    mov r10, 0x1111111111111111\n    xor r10, rbx\n"
         "    mov r11, 0x2222222222222222\n    xor r11, rsi\n    or r10, r11\n"
         "    mov r11, 0x3333333333333333\n    xor r11, rdi\n    or r10, r11\n"
@@ -765,7 +766,7 @@ static int write_host_objects(void) {
         return 0;
 #else
     if (!write_text(CFG_OUT_DIR "/abi_regs_stub.asm",
-        "bits 64\nsection .text\nglobal casprix_check_regs\nextern leaf_add\n"
+        "bits 64\nsection .text\nglobal casprix_check_regs\nextern leaf_add.f\n"
         "casprix_check_regs:\n"
         "    push rbp\n    mov rbp, rsp\n"
         "    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n"
@@ -775,7 +776,7 @@ static int write_host_objects(void) {
         "    mov r13, 0x5555555555555555\n"
         "    mov r14, 0x6666666666666666\n"
         "    mov r15, 0x7777777777777777\n"
-        "    mov rdi, 20\n    mov rsi, 22\n    call leaf_add\n"
+        "    mov rdi, 20\n    mov rsi, 22\n    call leaf_add.f\n"
         "    mov r10, 0x1111111111111111\n    xor r10, rbx\n"
         "    mov r11, 0x4444444444444444\n    xor r11, r12\n    or r10, r11\n"
         "    mov r11, 0x5555555555555555\n    xor r11, r13\n    or r10, r11\n"
@@ -1028,7 +1029,7 @@ static void test_alignment_and_registers(void) {
     char obj[512];
     probe->is_extern = true;
     mir_build_ret(&b, call_consts(&b, "casprix_entry_align", i64, NULL, 0));
-    if (!emit_asm("abi_align", module, 0, "call casprix_entry_align")) return;
+    if (!emit_asm("abi_align", module, 0, "call $casprix_entry_align")) return;
     snprintf(obj, sizeof(obj), "%s/abi_align_probe.o", CFG_OUT_DIR);
     CHECK(assemble(CFG_OUT_DIR "/abi_align_stub.asm", obj) == 0);
     snprintf(extras, sizeof(extras), "\"%s/abi_observe.c\" \"%s\" ", CFG_OUT_DIR, obj);
@@ -1052,7 +1053,7 @@ static void test_alignment_and_registers(void) {
         mir_build_ret(&nb, sum);
     }
     mir_build_ret(&b, mir_build_const_int(&b, 0, i64));
-    if (!emit_asm("abi_regs", module, 0, "call host_clobber")) return;
+    if (!emit_asm("abi_regs", module, 0, "call $host_clobber")) return;
     snprintf(obj, sizeof(obj), "%s/abi_regs_probe.o", CFG_OUT_DIR);
     CHECK(assemble(CFG_OUT_DIR "/abi_regs_stub.asm", obj) == 0);
     {

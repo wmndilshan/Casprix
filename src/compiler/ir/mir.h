@@ -442,6 +442,7 @@ struct MirFunction {
     /* For const-eval: is this function constexpr? */
     bool            is_constexpr;
     bool            is_extern;
+    bool            in_c_header;    /* extern that a standard C header declares */
     /* Explicit contract: pointer parameters are borrowed for the call only.
      * Default false. A void or integer return does not imply this, and
      * production code does not infer it from a function name. */
@@ -548,6 +549,8 @@ const char* mir_type_name(MirType* t);
  * Function API
  * ──────────────────────────────────────────────────────────── */
 MirBlock*   mir_function_add_block(MirFunction* func, const char* label);
+/* Takes back an empty block that nothing branches to, and renumbers the rest. */
+void        mir_function_discard_block(MirFunction* func, MirBlock* block);
 MirValueId  mir_function_new_value(MirFunction* func, MirType* type);
 MirType*    mir_function_value_type(MirFunction* func, MirValueId id);
 

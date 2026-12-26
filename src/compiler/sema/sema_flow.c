@@ -253,7 +253,7 @@ bool sema_branch_diverges(Stmt* s) {
         }
         case STMT_MATCH: {
             MatchStmt* m = &s->as.match_stmt;
-            if (m->arm_count == 0) return false;
+            if (m->arm_count == 0 || !m->is_exhaustive) return false;
             for (int i = 0; i < m->arm_count; i++) {
                 if (!sema_branch_diverges(m->arms[i].body)) return false;
             }
@@ -262,6 +262,18 @@ bool sema_branch_diverges(Stmt* s) {
         default:
             return false;
     }
+}
+
+/* A body with a result must not have a path that reaches its end. */
+void sema_require_return(const char* name, DataType return_type, Stmt* body,
+                         int line, int column) {
+    char msg[256];
+    if (return_type == TYPE_VOID || return_type == TYPE_ERROR || !body ||
+        sema_branch_diverges(body))
+        return;
+    snprintf(msg, sizeof(msg), "Function '%s' may complete without returning %s",
+             name, datatype_to_string(return_type));
+    report_type_error(line, column, msg);
 }
 
 static bool expr_has_move(Expr* e) {

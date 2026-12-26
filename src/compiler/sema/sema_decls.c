@@ -30,6 +30,21 @@ bool sema_declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param) 
     return true;
 }
 
+/* The platform calls main and takes its result as the exit code. */
+static void check_main_signature(const FunctionStmt* func, const Stmt* stmt) {
+    const DataType result = func->return_type;
+    bool parameters_fit = func->param_count <= 2;
+    if (result != TYPE_VOID && result != TYPE_BOOL && result != TYPE_ERROR &&
+        !type_is_integer(result))
+        report_type_error(stmt->line, stmt->column,
+                          "'main' must return an integer, bool or nothing");
+    if (func->param_count > 0 && func->parameters[0].type != TYPE_I32) parameters_fit = false;
+    if (func->param_count > 1 && !type_is_pointer(func->parameters[1].type)) parameters_fit = false;
+    if (!parameters_fit)
+        report_type_error(stmt->line, stmt->column,
+                          "'main' takes no parameters, or an int count and a rawptr to the arguments");
+}
+
 void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     FunctionStmt* func = &stmt->as.function;
 
@@ -143,18 +158,8 @@ void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         sema_analyze_stmt(analyzer, func->body);
     }
 
-    /* A non-void function must not have a reachable fallthrough path.  The
-     * same conservative divergence analysis used by ownership-state merging
-     * already understands blocks, if/else chains, match arms, return and
-     * throw, so reuse it here rather than maintaining a second CFG walker. */
-    if (func->return_type != TYPE_VOID && func->return_type != TYPE_ERROR &&
-        func->body && !sema_branch_diverges(func->body)) {
-        char msg[256];
-        snprintf(msg, sizeof(msg),
-                 "Function '%s' may complete without returning %s",
-                 func->name, datatype_to_string(func->return_type));
-        report_type_error(stmt->line, stmt->column, msg);
-    }
+    sema_require_return(func->name, func->return_type, func->body, stmt->line, stmt->column);
+    if (func->name && strcmp(func->name, "main") == 0) check_main_signature(func, stmt);
 
     /* ── Memory model: run escape analysis on function body ── */
     escape_analyze_function(&analyzer->memory->escape, stmt);
@@ -315,6 +320,9 @@ void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         // Analyze method body
         if (method->body) {
             sema_analyze_stmt(analyzer, method->body);
+            if (!method->is_constructor)
+                sema_require_return(method->name, method->return_type, method->body,
+                                    stmt->line, stmt->column);
         }
 
         exit_scope(analyzer->symbols, &analyzer->scope_depth);

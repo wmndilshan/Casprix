@@ -8,6 +8,8 @@ if(NOT DEFINED CASPRIX_EXE OR NOT DEFINED SOURCE_ROOT OR
     message(FATAL_ERROR "missing direct ownership differential arguments")
 endif()
 
+cmake_policy(SET CMP0057 NEW) # if(IN_LIST)
+include("${CMAKE_CURRENT_LIST_DIR}/direct_shards.cmake")
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
 if(HOST_WINDOWS)
     set(EXE_SUFFIX ".exe")
@@ -35,6 +37,8 @@ set(REJECT_CELLS 0)
 set(FAIL_CELLS 0)
 
 function(run_own name source expect)
+    direct_shard_gate(VALID)
+    set_property(GLOBAL APPEND PROPERTY OWN_COMPILED "${name}")
     set(input "${OUTPUT_DIR}/${name}.cpx")
     file(WRITE "${input}" "${source}\n")
     foreach(level IN ITEMS 0 2)
@@ -159,6 +163,7 @@ function(run_own name source expect)
 endfunction()
 
 function(run_reject name source needle)
+    direct_shard_gate(REJECT)
     set(input "${OUTPUT_DIR}/${name}.cpx")
     file(WRITE "${input}" "${source}\n")
     execute_process(COMMAND "${CASPRIX_EXE}" --mir-native-direct -O0 -o "${OUTPUT_DIR}/${name}_direct" "${input}"
@@ -395,6 +400,11 @@ func main() -> int {
 2)
 
 function(run_observe name expect destroys)
+    # Uses the assembly that run_own left, so it runs in the same shard.
+    get_property(compiled GLOBAL PROPERTY OWN_COMPILED)
+    if(NOT "${name}" IN_LIST compiled)
+        return()
+    endif()
     set(asm "${OUTPUT_DIR}/${name}_direct_o0.asm")
     set(obs_asm "${OUTPUT_DIR}/${name}_obs.asm")
     set(obs_obj "${OUTPUT_DIR}/${name}_obs.o")
@@ -466,3 +476,4 @@ func main() -> int {
 "moved")
 
 message("direct ownership differentials: ${VALID_CELLS} valid cells, ${REJECT_CELLS} rejected cells")
+direct_check_total(17)

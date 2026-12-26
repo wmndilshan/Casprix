@@ -296,6 +296,17 @@ static void call_area_load(AssemblyGenerator* gen, const CallArea* area, int hid
     }
 }
 
+/* This backend keeps every floating-point value as a double. A C function
+ * declared with f32 takes a float. */
+static void call_area_narrow_f32(AssemblyGenerator* gen, const CallArea* area,
+                                 const DataType* types, int type_count) {
+    for (int i = 0; i < area->total && i < type_count; i++) {
+        if (types[i] != TYPE_F32) continue;
+        emit_asm(gen, "    cvtsd2ss xmm0, qword [rsp + %d]\n", call_slot(area, i));
+        emit_asm(gen, "    movd dword [rsp + %d], xmm0\n", call_slot(area, i));
+    }
+}
+
 static void call_area_end(AssemblyGenerator* gen, const CallArea* area, const char* reg) {
     emit_asm(gen, "    add rsp, %d\n", area->size);
     emit_mov(gen, reg, "rax");
@@ -1620,6 +1631,8 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                 call_area_args(gen, &area, 0, call->arguments, call->arg_count,
                                is_function && !is_extern ? func_sym->param_ownerships : NULL,
                                is_function ? func_sym->param_count : 0, symbols);
+                if (is_extern)
+                    call_area_narrow_f32(gen, &area, func_sym->param_types, func_sym->param_count);
                 call_area_load(gen, &area, 0, func_sym ? func_sym->param_types : NULL,
                                func_sym ? func_sym->param_count : 0);
                 if (is_extern) {
@@ -1627,6 +1640,8 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                     /* Casprix carries floating-point values as their 64-bit bit pattern
                      * in general-purpose registers.  Native C ABIs return floating
                      * values in xmm0, so bridge the representation at the FFI edge. */
+                    if (func_sym->return_type == TYPE_F32)
+                        emit_asm(gen, "    cvtss2sd xmm0, xmm0\n");
                     if (func_sym->return_type == TYPE_FLOAT ||
                         func_sym->return_type == TYPE_F32) {
                         emit_asm(gen, "    movq rax, xmm0  ; native float return\n");

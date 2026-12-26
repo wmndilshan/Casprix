@@ -183,6 +183,7 @@ set(FRONTEND_SOURCES
     src/compiler/frontend/lexer.c
     src/compiler/frontend/parser.c
     src/compiler/frontend/ast.c
+    src/compiler/frontend/generics.c
 )
 
 set(SEMA_SOURCES
@@ -212,7 +213,6 @@ set(LAYOUT_SOURCES
 
 set(MIDDLE_SOURCES
     src/compiler/middle/closure.c
-    src/compiler/middle/monomorphize.c
     src/compiler/middle/trait.c
     src/compiler/middle/async.c
 )
@@ -226,6 +226,7 @@ set(MIR_SOURCES
     src/compiler/ir/mir_lower_abi.c
     src/compiler/ir/mir_lower_strbuf.c
     src/compiler/ir/mir_lower_closure.c
+    src/compiler/ir/mir_extern.c
     src/compiler/ir/mir_opt.c
     src/compiler/ir/mir_consteval.c
     src/compiler/ir/mir_borrow.c

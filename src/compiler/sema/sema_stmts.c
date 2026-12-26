@@ -777,6 +777,18 @@ static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 }
 
 /* ─── match expression ─── */
+/* `true` and `false` both have an arm. */
+static bool covers_both_bools(const MatchStmt* match) {
+    bool seen[2] = { false, false };
+    if (match->subject->data_type != TYPE_BOOL) return false;
+    for (int i = 0; i < match->arm_count; i++) {
+        const Expr* pattern = match->arms[i].pattern;
+        if (pattern && pattern->type == EXPR_LITERAL && pattern->data_type == TYPE_BOOL)
+            seen[pattern->as.literal.value.bool_value ? 1 : 0] = true;
+    }
+    return seen[0] && seen[1];
+}
+
 static void analyze_match_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     MatchStmt* ms = &stmt->as.match_stmt;
     if (!ms->subject) {
@@ -825,6 +837,7 @@ static void analyze_match_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     own_state_free(&acc);
     own_state_free(&pre);
 
+    ms->is_exhaustive = has_wildcard || covers_both_bools(ms);
     if (!has_wildcard && ms->subject->class_name) {
         ClassSymbol* enum_type = lookup_class(analyzer->symbols,
                                               ms->subject->class_name);
@@ -847,6 +860,7 @@ static void analyze_match_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                          enum_type->name, covered, enum_type->enum_variant_count);
                 report_semantic_error(stmt->line, stmt->column, msg);
             }
+            ms->is_exhaustive = true; /* or an error was reported */
         }
     }
 }
