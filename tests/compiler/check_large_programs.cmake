@@ -70,22 +70,11 @@ func main() -> int { let c: C = new C(${args}1)
 18)
 
 # More values than one interpreter frame could once hold, and more blocks than
-# the optimizer could. The host compiler needs too long for it at -O2.
-function(interpreted name source expect)
-    managed_shard_gate()
-    file(WRITE "${OUTPUT_DIR}/${name}.cpx" "${source}\n")
-    foreach(level IN ITEMS 0 2)
-        execute_process(COMMAND "${CASPRIX_EXE}" --execute --opt-level=${level}
-                "${OUTPUT_DIR}/${name}.cpx"
-            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 120)
-        if(NOT rc EQUAL expect)
-            message(FATAL_ERROR "${name} O${level} returned ${rc}, expected ${expect}:\n${errv}\n${outv}")
-        endif()
-    endforeach()
-endfunction()
-
+# the optimizer could.
 generate(steps 2500 "if t == @ { t = t + 1 }\n")
-interpreted(many_blocks "func main() -> int { mut t: int = 0\n${steps} return t - 2482 }" 18)
+managed_case(many_blocks
+"func main() -> int { mut t: int = 0\n${steps} return t - 2482 }"
+18 NO_SPILL)
 
 # Releasing the first of many objects that hold one another must not recurse.
 managed_case(long_list
@@ -163,9 +152,12 @@ func main() -> int { let v: int = five()
  return t - 185 }"
 18)
 
-# Every loop is left by its own break, and the outer ones run on.
+# Every loop is left by its own break, and the outer ones run on. Through helper
+# functions for the counters, GCC took twice as long for each further loop.
 generate(open 60 "for it@ in 0..2 {\nif it@ == 1 { break }\n")
-interpreted(nested_for_loops "func main() -> int { mut t: int = 0\n${open} t = t + 18\n${close60} return t }" 18)
+managed_case(nested_for_loops
+"func main() -> int { mut t: int = 0\n${open} t = t + 18\n${close60} return t }"
+18)
 
 # The legacy backend has a limit, and says so.
 generate(open 40 "for it@ in 0..2 {\n")

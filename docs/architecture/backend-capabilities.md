@@ -71,9 +71,8 @@ node tests/compat/capabilities.js --compiler build/dev/casprix --markdown \
 | Frames up to 65,520 bytes | direct x86-64 |
 | 32 loops inside each other | legacy |
 | 512 active calls | `--execute` |
-| Time in the C compiler | `--native`: at `-O2`, GCC needs over 30 s for 36 loops inside each other |
 
-The first three are reported errors. `compiler_large_programs` compiles
+These are reported errors. `compiler_large_programs` compiles
 functions with thousands of statements, deep nesting and many parameters.
 
 ## Classification

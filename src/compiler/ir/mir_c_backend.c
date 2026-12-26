@@ -364,6 +364,14 @@ static void c_emit_literal(FILE* out, int64_t value, MirType* type) {
         fprintf(out, "INT64_C(%llu)", (unsigned long long)bits);
 }
 
+/* Division, remainder and shifts have cases to check and go through helpers.
+ * The others wrap around, as unsigned C arithmetic and the conversion back do.
+ * They are written directly: inside deep loops, GCC needed seconds to minutes
+ * to work out the ranges of the inlined helpers. */
+static bool c_wraps_plainly(char op) {
+    return op == '+' || op == '-' || op == '*' || op == '&' || op == '|' || op == '^';
+}
+
 static void c_emit_integer_binary(CBackendData* data, MirInst* inst, char op) {
     char type_buf[64];
     MirType* lhs_type = mir_function_value_type(data->current_func, inst->as.binary.lhs);
@@ -377,6 +385,14 @@ static void c_emit_integer_binary(CBackendData* data, MirInst* inst, char op) {
     else suffix[0] = '\0';
     c_type_name(inst->type, type_buf, sizeof(type_buf));
     fprintf(data->out, "    cpx_v%u = ", inst->result);
+    if (c_wraps_plainly(op)) {
+        fprintf(data->out, "(%s)((uint64_t)(", type_buf);
+        c_emit_value(data->out, data->current_func, inst->as.binary.lhs, lhs_type);
+        fprintf(data->out, ") %c (uint64_t)(", op);
+        c_emit_value(data->out, data->current_func, inst->as.binary.rhs, rhs_type);
+        fprintf(data->out, "));\n");
+        return;
+    }
     if (is_signed) fprintf(data->out, "(%s)cpx_int_signed_value(cpx_int_binary((uint64_t)(", type_buf);
     else fprintf(data->out, "(%s)cpx_int_binary((uint64_t)(", type_buf);
     c_emit_value(data->out, data->current_func, inst->as.binary.lhs, lhs_type);
@@ -389,18 +405,11 @@ static void c_emit_integer_binary(CBackendData* data, MirInst* inst, char op) {
 
 static void c_emit_integer_unary(CBackendData* data, MirInst* inst, char op) {
     char type_buf[64];
-    unsigned width = c_integer_width(inst->type);
-    bool is_signed = c_integer_is_signed(inst->type);
-    char suffix[32];
-    if (is_signed) snprintf(suffix, sizeof(suffix), ", %u)", width);
-    else suffix[0] = '\0';
     c_type_name(inst->type, type_buf, sizeof(type_buf));
-    fprintf(data->out, "    cpx_v%u = ", inst->result);
-    if (is_signed) fprintf(data->out, "(%s)cpx_int_signed_value(cpx_int_unary((uint64_t)(", type_buf);
-    else fprintf(data->out, "(%s)cpx_int_unary((uint64_t)(", type_buf);
+    fprintf(data->out, "    cpx_v%u = (%s)(%s(uint64_t)(", inst->result, type_buf,
+            op == '-' ? "UINT64_C(0) - " : "~");
     c_emit_value(data->out, data->current_func, inst->as.unary.operand, inst->type);
-    fprintf(data->out, "), %u, %s, '%c')%s;\n",
-            width, is_signed ? "true" : "false", op, suffix);
+    fprintf(data->out, "));\n");
 }
 
 static MirValueId c_phi_input(const MirInst* phi, const MirBlock* from) {
@@ -498,8 +507,6 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
         "static uint64_t cpx_int_binary(uint64_t a, uint64_t b, unsigned w, bool s, bool cs, char op) {\n"
         "    uint64_t m = cpx_int_mask(w), sign = UINT64_C(1) << (w - 1); a &= m; b &= m;\n"
         "    switch (op) {\n"
-        "    case '+': return (a + b) & m; case '-': return (a - b) & m; case '*': return (a * b) & m;\n"
-        "    case '&': return a & b; case '|': return a | b; case '^': return a ^ b;\n"
         "    case '/': case '%%': {\n"
         "        if (!b) cpx_arithmetic_fail(op == '/' ? \"division by zero\" : \"remainder by zero\");\n"
         "        if (!s) return op == '/' ? a / b : a %% b;\n"
@@ -518,7 +525,6 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
         "        return ((a >> (unsigned)b) | (m ^ (m >> (unsigned)b))) & m; }\n"
         "    default: cpx_arithmetic_fail(\"unsupported integer operation\"); return 0; }\n"
         "}\n"
-        "static uint64_t cpx_int_unary(uint64_t a, unsigned w, bool s, char op) { uint64_t m = cpx_int_mask(w); (void)s; a &= m; return op == '-' ? (UINT64_C(0) - a) & m : (~a) & m; }\n"
         "static int64_t cpx_int_signed_value(uint64_t a, unsigned w) { uint64_t m = cpx_int_mask(w), sign = UINT64_C(1) << (w - 1); a &= m; return (a & sign) ? -1 - (int64_t)(m - a) : (int64_t)a; }\n"
         "\n");
     /* Managed class objects use the shared native class runtime. The
