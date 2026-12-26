@@ -57,11 +57,6 @@ typedef struct CvmJitBridge CvmJitBridge;
 #  define CVM_JIT_THRESHOLD  1000
 #endif
 
-/* Maximum register-file slots per frame (hard upper bound for safety). */
-#ifndef CVM_MAX_REGS
-#  define CVM_MAX_REGS  4096
-#endif
-
 /* Maximum call-stack depth before a stack-overflow trap. */
 #ifndef CVM_MAX_CALL_DEPTH
 #  define CVM_MAX_CALL_DEPTH  512

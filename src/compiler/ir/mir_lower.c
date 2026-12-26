@@ -1307,17 +1307,15 @@ void mir_lower_stmt(MirLowerCtx* ctx, Stmt* stmt) {
             mir_lower_return_value(ctx, stmt->as.return_stmt.value);
             break;
         case STMT_BREAK:
-            if (ctx->loop_depth > 0) {
-                mir_lower_emit_arc_releases_from(ctx,
-                    ctx->loop_stack[ctx->loop_depth - 1].arc_depth + 1);
-                mir_build_br(&ctx->builder, ctx->loop_stack[ctx->loop_depth - 1].break_bb);
+            if (ctx->loop) {
+                mir_lower_emit_arc_releases_from(ctx, ctx->loop->arc_depth + 1);
+                mir_build_br(&ctx->builder, ctx->loop->break_bb);
             }
             break;
         case STMT_CONTINUE:
-            if (ctx->loop_depth > 0) {
-                mir_lower_emit_arc_releases_from(ctx,
-                    ctx->loop_stack[ctx->loop_depth - 1].arc_depth + 1);
-                mir_build_br(&ctx->builder, ctx->loop_stack[ctx->loop_depth - 1].continue_bb);
+            if (ctx->loop) {
+                mir_lower_emit_arc_releases_from(ctx, ctx->loop->arc_depth + 1);
+                mir_build_br(&ctx->builder, ctx->loop->continue_bb);
             }
             break;
         case STMT_PRINT:
@@ -1375,8 +1373,8 @@ MirFunction* mir_lower_function(MirLowerCtx* ctx, Stmt* func_stmt) {
     /* Save and set up context */
     MirBuilder saved_builder = ctx->builder;
     int saved_var_count = ctx->var_map_count;
-    int saved_loop_depth = ctx->loop_depth;
-    ctx->loop_depth = 0;
+    MirLoop* saved_loop = ctx->loop;
+    ctx->loop = NULL;
 
     MirBlock* entry = mir_function_add_block(mir_func, "entry");
     mir_builder_init(&ctx->builder, ctx->module, mir_func);
@@ -1399,7 +1397,7 @@ MirFunction* mir_lower_function(MirLowerCtx* ctx, Stmt* func_stmt) {
     /* Restore context */
     ctx->builder = saved_builder;
     ctx->var_map_count = saved_var_count;
-    ctx->loop_depth = saved_loop_depth;
+    ctx->loop = saved_loop;
     ctx->arc_owned_count = saved_arc_count;
     ctx->arc_scope_depth = saved_arc_depth;
 
@@ -1453,7 +1451,7 @@ static void lower_class(MirLowerCtx* ctx, Stmt* stmt) {
         int saved_vars = ctx->var_map_count;
         int saved_arc_count = ctx->arc_owned_count;
         int saved_arc_depth = ctx->arc_scope_depth;
-        ctx->loop_depth = 0;
+        ctx->loop = NULL;
         ctx->arc_scope_depth = 0;
 
         MirBlock* entry = mir_function_add_block(mir_func, "entry");
@@ -1530,7 +1528,7 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
     ctx.var_map = NULL;
     ctx.var_map_count = 0;
     ctx.var_map_capacity = 0;
-    ctx.loop_depth = 0;
+    ctx.loop = NULL;
     ctx.lowering_toplevel = false;
     ctx.error_count = 0;
 

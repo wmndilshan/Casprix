@@ -49,6 +49,8 @@ void free_semantic_analyzer(SemanticAnalyzer* analyzer) {
     if (analyzer->memory) {
         ownership_checker_destroy(&analyzer->memory->ownership);
         linear_view_log_reset(&analyzer->memory->views);
+        escape_analyzer_destroy(&analyzer->memory->escape);
+        drop_planner_destroy(&analyzer->memory->drops);
         free(analyzer->memory);
         analyzer->memory = NULL;
     }

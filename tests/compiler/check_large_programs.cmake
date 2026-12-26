@@ -1,0 +1,103 @@
+# Programs that are larger or nested deeper than the compiler's tables once
+# allowed. The interpreter and the C backend have no such limits.
+include("${CMAKE_CURRENT_LIST_DIR}/managed_harness.cmake")
+
+# generate(<variable> <count> <text>): the text once for each number, with @
+# standing for the number.
+function(generate out count text)
+    math(EXPR last "${count} - 1")
+    set(all "")
+    foreach(i RANGE ${last})
+        string(REPLACE "@" "${i}" one "${text}")
+        string(APPEND all "${one}")
+    endforeach()
+    set(${out} "${all}" PARENT_SCOPE)
+endfunction()
+
+string(REPEAT "}\n" 60 close60)
+string(REPEAT "}\n" 30 close30)
+
+string(REPEAT "if t < 18 {\n" 60 open)
+managed_case(nested_blocks
+"func main() -> int { mut t: int = 0
+${open} t = t + 18
+${close60} return t }"
+18 LEGACY)
+
+string(REPEAT "while t < 18 {\n" 60 open)
+managed_case(nested_while_loops
+"func main() -> int { mut t: int = 0
+${open} t = t + 1
+${close60} return t }"
+18)
+
+string(REPEAT "for b in xs {\n" 30 open)
+managed_case(nested_loops_over_objects
+"class Box { mut v: int }
+func main() -> int { let one: Box = new Box()
+ one.v = 6
+ let xs: Array<Box> = [one]
+ mut t: int = 0
+${open} t = t + b.v * 3
+${close30} return t }"
+18 NO_DIRECT)
+
+generate(objects 600 "let x@: Box = box(1)\nt = t + x@.v\n")
+managed_case(many_live_objects
+"class Box { mut v: int }
+func box(v: int) -> Box { let b: Box = new Box()
+ b.v = v
+ return b }
+func main() -> int { mut t: int = 0
+${objects} return t - 582 }"
+18 NO_DIRECT)
+
+set(constructors "")
+set(params "")
+foreach(i RANGE 23)
+    string(APPEND constructors " func C(${params}) { this.v = ${i} }\n")
+    if(NOT params STREQUAL "")
+        string(APPEND params ", ")
+    endif()
+    string(APPEND params "p${i}: int")
+endforeach()
+string(REPEAT "1, " 17 args)
+managed_case(many_constructors
+"class C { mut v: int
+${constructors}}
+func main() -> int { let c: C = new C(${args}1)
+ return c.v }"
+18)
+
+# More values than one interpreter frame could once hold, and more blocks than
+# the optimizer could. The host compiler needs too long for it at -O2.
+function(interpreted name source expect)
+    managed_shard_gate()
+    file(WRITE "${OUTPUT_DIR}/${name}.cpx" "${source}\n")
+    foreach(level IN ITEMS 0 2)
+        execute_process(COMMAND "${CASPRIX_EXE}" --execute --opt-level=${level}
+                "${OUTPUT_DIR}/${name}.cpx"
+            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 120)
+        if(NOT rc EQUAL expect)
+            message(FATAL_ERROR "${name} O${level} returned ${rc}, expected ${expect}:\n${errv}\n${outv}")
+        endif()
+    endforeach()
+endfunction()
+
+generate(steps 2500 "if t == @ { t = t + 1 }\n")
+interpreted(many_blocks "func main() -> int { mut t: int = 0\n${steps} return t - 2482 }" 18)
+
+# Every loop is left by its own break, and the outer ones run on.
+generate(open 60 "for it@ in 0..2 {\nif it@ == 1 { break }\n")
+interpreted(nested_for_loops "func main() -> int { mut t: int = 0\n${open} t = t + 18\n${close60} return t }" 18)
+
+# The legacy backend has a limit, and says so.
+generate(open 40 "for it@ in 0..2 {\n")
+string(REPEAT "}\n" 40 close40)
+managed_reject_legacy(legacy_nested_loops
+"func main() -> int { mut t: int = 0
+${open} t = 1
+${close40} return t }"
+"loops are nested more than 32 deep")
+
+message("large program regression passed")

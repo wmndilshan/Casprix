@@ -63,11 +63,10 @@ typedef struct {
 
 /* ─── Analysis context ─── */
 
-#define MAX_ESCAPE_ENTRIES 512
-
 typedef struct EscapeAnalyzer {
-    EscapeInfo   entries[MAX_ESCAPE_ENTRIES];
+    EscapeInfo*  entries;      /* moves when a variable is registered       */
     int          count;
+    int          capacity;
     int          current_scope;
     bool         in_closure;   /* True when inside a closure body           */
 } EscapeAnalyzer;
@@ -77,6 +76,7 @@ typedef struct EscapeAnalyzer {
 /* Lifecycle */
 void escape_analyzer_init(EscapeAnalyzer* ea);
 void escape_analyzer_reset(EscapeAnalyzer* ea);
+void escape_analyzer_destroy(EscapeAnalyzer* ea);
 
 /* Scope tracking */
 void escape_enter_scope(EscapeAnalyzer* ea);

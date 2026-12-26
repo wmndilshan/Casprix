@@ -61,16 +61,19 @@ typedef struct {
 
 /* ─── Drop planner context ─── */
 
-#define MAX_DROP_ENTRIES    256
-#define MAX_DROP_SCOPES      32
-
 typedef struct {
-    DropEntry  entries[MAX_DROP_ENTRIES];
+    DropEntry* entries;
     int        count;
+    int        capacity;
     int        current_scope;
 
     /* Scope bookmarks: entries[scope_start[level]..count) belong to scope */
-    int        scope_start[MAX_DROP_SCOPES];
+    int*       scope_start;
+    int        scope_capacity;
+
+    /* What the last query returned. */
+    DropEntry* result;
+    int        result_capacity;
 } DropPlanner;
 
 /* ─── API ─── */
@@ -78,6 +81,7 @@ typedef struct {
 /* Lifecycle */
 void drop_planner_init(DropPlanner* dp);
 void drop_planner_reset(DropPlanner* dp);
+void drop_planner_destroy(DropPlanner* dp);
 
 /* Scope management */
 void drop_planner_enter_scope(DropPlanner* dp);

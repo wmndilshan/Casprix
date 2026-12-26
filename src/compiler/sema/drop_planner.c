@@ -10,14 +10,31 @@
 #include "compiler/sema/linear_view.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <assert.h>
 
 /* ─── Lifecycle ─── */
 
 void drop_planner_init(DropPlanner* dp) {
     memset(dp, 0, sizeof(DropPlanner));
-    dp->current_scope = 0;
-    dp->scope_start[0] = 0;
+    dp->scope_capacity = 32;
+    dp->scope_start = (int*)calloc((size_t)dp->scope_capacity, sizeof(int));
+}
+
+void drop_planner_destroy(DropPlanner* dp) {
+    free(dp->entries);
+    free(dp->scope_start);
+    free(dp->result);
+    memset(dp, 0, sizeof(DropPlanner));
+}
+
+static DropEntry* new_entry(DropPlanner* dp) {
+    if (dp->count == dp->capacity) {
+        dp->capacity = dp->capacity ? dp->capacity * 2 : 64;
+        dp->entries = (DropEntry*)realloc(dp->entries,
+                                          (size_t)dp->capacity * sizeof(DropEntry));
+    }
+    return &dp->entries[dp->count++];
 }
 
 void drop_planner_reset(DropPlanner* dp) {
@@ -30,7 +47,11 @@ void drop_planner_reset(DropPlanner* dp) {
 
 void drop_planner_enter_scope(DropPlanner* dp) {
     dp->current_scope++;
-    assert(dp->current_scope < MAX_DROP_SCOPES && "Drop planner: scope nesting overflow");
+    if (dp->current_scope == dp->scope_capacity) {
+        dp->scope_capacity *= 2;
+        dp->scope_start = (int*)realloc(dp->scope_start,
+                                        (size_t)dp->scope_capacity * sizeof(int));
+    }
     dp->scope_start[dp->current_scope] = dp->count;
 }
 
@@ -49,9 +70,8 @@ void drop_planner_register(DropPlanner* dp, const char* var_name,
                             int stack_offset, DropKind kind,
                             const char* dtor_name,
                             bool is_param) {
-    assert(dp->count < MAX_DROP_ENTRIES && "Drop planner: too many entries");
 
-    DropEntry* e   = &dp->entries[dp->count++];
+    DropEntry* e   = new_entry(dp);
     e->var_name    = var_name;
     e->scope_level = dp->current_scope;
     e->stack_offset = stack_offset;
@@ -69,9 +89,8 @@ void drop_planner_register_linear_view(DropPlanner* dp,
                                        const char* parent_string_name,
                                        int decl_line) {
     assert(dp && "Drop planner: NULL planner");
-    assert(dp->count < MAX_DROP_ENTRIES && "Drop planner: too many entries");
 
-    DropEntry* e   = &dp->entries[dp->count++];
+    DropEntry* e   = new_entry(dp);
     e->var_name    = view_name;
     e->scope_level = dp->current_scope;
     e->stack_offset = 0;
@@ -119,15 +138,20 @@ void drop_planner_mark_borrowed(DropPlanner* dp, const char* var_name) {
 
 /* ─── Drop queries ─── */
 
-/* Internal buffer for reverse-order results */
-static DropEntry g_drop_result[MAX_DROP_ENTRIES];
-static int       g_drop_result_count = 0;
+/* Room for a result of every live entry. */
+static void reserve_result(DropPlanner* dp) {
+    if (dp->result_capacity >= dp->capacity && dp->result) return;
+    dp->result_capacity = dp->capacity ? dp->capacity : 1;
+    dp->result = (DropEntry*)realloc(dp->result,
+                                     (size_t)dp->result_capacity * sizeof(DropEntry));
+}
 
 const DropEntry* drop_planner_get_scope_drops(DropPlanner* dp, int* count) {
     int start = dp->scope_start[dp->current_scope];
     int end   = dp->count;
 
-    g_drop_result_count = 0;
+    int found = 0;
+    reserve_result(dp);
 
     /* Walk in reverse order (LIFO — last declared is dropped first) */
     for (int i = end - 1; i >= start; i--) {
@@ -140,17 +164,18 @@ const DropEntry* drop_planner_get_scope_drops(DropPlanner* dp, int* count) {
         if (e->is_moved)                 continue;  /* Ownership transferred   */
         if (e->is_borrowed)              continue;  /* Not the owner           */
 
-        g_drop_result[g_drop_result_count++] = *e;
+        dp->result[found++] = *e;
     }
 
-    if (count) *count = g_drop_result_count;
-    return g_drop_result;
+    if (count) *count = found;
+    return dp->result;
 }
 
 const DropEntry* drop_planner_get_drops_to_scope(DropPlanner* dp,
                                                    int target_scope,
                                                    int* count) {
-    g_drop_result_count = 0;
+    int found = 0;
+    reserve_result(dp);
 
     /* Walk all entries from current back to target scope (for early return) */
     for (int i = dp->count - 1; i >= 0; i--) {
@@ -164,11 +189,11 @@ const DropEntry* drop_planner_get_drops_to_scope(DropPlanner* dp,
         if (e->is_moved)                 continue;
         if (e->is_borrowed)              continue;
 
-        g_drop_result[g_drop_result_count++] = *e;
+        dp->result[found++] = *e;
     }
 
-    if (count) *count = g_drop_result_count;
-    return g_drop_result;
+    if (count) *count = found;
+    return dp->result;
 }
 
 /* ─── Linear-view safety check ────────────────────────────────────────────
@@ -184,9 +209,7 @@ const DropEntry* drop_planner_get_drops_to_scope(DropPlanner* dp,
  *   3. Each surviving view emits a compile error pinned at the parent's
  *      drop line, with a note pointing to the view's declaration line.
  *
- * The function is intentionally O(N²) in planner size — N is bounded by
- * MAX_DROP_ENTRIES (256) and this runs only at scope boundaries during
- * semantic analysis, well below any compiler hot path.
+ * O(N²) in the number of live variables, and run only at scope boundaries.
  * ──────────────────────────────────────────────────────────────────────── */
 int drop_planner_check_string_drop_invariants(DropPlanner* dp,
                                               int drop_line) {

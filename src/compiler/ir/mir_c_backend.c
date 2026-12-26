@@ -225,18 +225,9 @@ static const char* c_function_linkage(MirFunction* func) {
     return "static";
 }
 
-static MirInst* c_find_inst_by_result(MirFunction* func, MirValueId id) {
-    for (MirBlock* block = func->block_list; block; block = block->next_block) {
-        for (MirInst* inst = block->first; inst; inst = inst->next) {
-            if (inst->result == id) return inst;
-        }
-    }
-    return NULL;
-}
-
-static void c_emit_decl_for_value(FILE* out, MirFunction* func, MirValueId id) {
-    MirInst* inst = c_find_inst_by_result(func, id);
-    if (!inst || inst->result == MIR_VALUE_NONE || !inst->type) return;
+static void c_emit_decl_for_value(FILE* out, const MirInst* inst) {
+    const MirValueId id = inst->result;
+    if (!inst->type) return;
 
     if (inst->opcode == MIR_ALLOCA) {
         char ptr_buf[64];
@@ -270,22 +261,21 @@ static void c_emit_decl_for_value(FILE* out, MirFunction* func, MirValueId id) {
 }
 
 static void c_emit_locals(FILE* out, MirFunction* func) {
+    /* The instruction that defines each value; parameters have none. */
+    const MirInst** defs = calloc((size_t)func->next_value_id + 1, sizeof(*defs));
     for (int i = 0; i < func->param_count; i++) {
         char type_buf[64];
         c_type_name(func->params[i].type, type_buf, sizeof(type_buf));
         fprintf(out, "    %s cpx_v%u = arg%d;\n", type_buf, func->params[i].value_id, i);
     }
 
-    for (MirValueId id = 1; id < func->next_value_id; id++) {
-        bool is_param = false;
-        for (int i = 0; i < func->param_count; i++) {
-            if (func->params[i].value_id == id) {
-                is_param = true;
-                break;
-            }
-        }
-        if (!is_param) c_emit_decl_for_value(out, func, id);
-    }
+    for (MirBlock* block = func->block_list; block; block = block->next_block)
+        for (const MirInst* inst = block->first; inst; inst = inst->next)
+            defs[inst->result] = inst;
+
+    for (MirValueId id = 1; id < func->next_value_id; id++)
+        if (defs[id]) c_emit_decl_for_value(out, defs[id]);
+    free(defs);
 }
 
 static void c_emit_value(FILE* out, MirFunction* func, MirValueId id, MirType* expected_type) {

@@ -1,8 +1,6 @@
 /* Lowering of branches, loops and matches. */
 #include "mir_lower_internal.h"
 
-#include <assert.h>
-
 /* Continues in `block`, if anything branches to it. Otherwise it is taken back
  * and lowering stays in a finished block, so callers emit nothing more. */
 static bool continue_in(MirLowerCtx* ctx, MirBlock* block) {
@@ -45,6 +43,15 @@ void mir_lower_if(MirLowerCtx* ctx, Stmt* stmt) {
     (void)continue_in(ctx, merge_bb);
 }
 
+static void enter_loop(MirLowerCtx* ctx, MirLoop* loop, MirBlock* break_bb,
+                       MirBlock* continue_bb) {
+    loop->break_bb = break_bb;
+    loop->continue_bb = continue_bb;
+    loop->arc_depth = ctx->arc_scope_depth;
+    loop->outer = ctx->loop;
+    ctx->loop = loop;
+}
+
 void mir_lower_while(MirLowerCtx* ctx, Stmt* stmt) {
     WhileStmt* w = &stmt->as.while_stmt;
 
@@ -52,12 +59,8 @@ void mir_lower_while(MirLowerCtx* ctx, Stmt* stmt) {
     MirBlock* body_bb = mir_function_add_block(ctx->builder.func, "while.body");
     MirBlock* exit_bb = mir_function_add_block(ctx->builder.func, "while.exit");
 
-    /* Push loop targets */
-    assert(ctx->loop_depth < 32);
-    ctx->loop_stack[ctx->loop_depth].break_bb = exit_bb;
-    ctx->loop_stack[ctx->loop_depth].continue_bb = cond_bb;
-    ctx->loop_stack[ctx->loop_depth].arc_depth = ctx->arc_scope_depth;
-    ctx->loop_depth++;
+    MirLoop loop;
+    enter_loop(ctx, &loop, exit_bb, cond_bb);
 
     mir_build_br(&ctx->builder, cond_bb);
 
@@ -73,7 +76,7 @@ void mir_lower_while(MirLowerCtx* ctx, Stmt* stmt) {
         mir_build_br(&ctx->builder, cond_bb);
     }
 
-    ctx->loop_depth--;
+    ctx->loop = loop.outer;
     mir_builder_set_block(&ctx->builder, exit_bb);
 }
 
@@ -96,10 +99,8 @@ void mir_lower_for(MirLowerCtx* ctx, Stmt* stmt) {
     MirBlock* incr_bb = mir_function_add_block(ctx->builder.func, "for.incr");
     MirBlock* exit_bb = mir_function_add_block(ctx->builder.func, "for.exit");
 
-    ctx->loop_stack[ctx->loop_depth].break_bb = exit_bb;
-    ctx->loop_stack[ctx->loop_depth].continue_bb = incr_bb;
-    ctx->loop_stack[ctx->loop_depth].arc_depth = ctx->arc_scope_depth;
-    ctx->loop_depth++;
+    MirLoop loop;
+    enter_loop(ctx, &loop, exit_bb, incr_bb);
 
     mir_build_br(&ctx->builder, cond_bb);
 
@@ -125,7 +126,7 @@ void mir_lower_for(MirLowerCtx* ctx, Stmt* stmt) {
         mir_build_br(&ctx->builder, cond_bb);
     }
 
-    ctx->loop_depth--;
+    ctx->loop = loop.outer;
     (void)continue_in(ctx, exit_bb);
 }
 
@@ -196,10 +197,8 @@ static void lower_for_in_array(MirLowerCtx* ctx, ForInStmt* f) {
     MirBlock* body_bb = mir_function_add_block(ctx->builder.func, "foreach.body");
     MirBlock* incr_bb = mir_function_add_block(ctx->builder.func, "foreach.incr");
     MirBlock* exit_bb = mir_function_add_block(ctx->builder.func, "foreach.exit");
-    ctx->loop_stack[ctx->loop_depth].break_bb = exit_bb;
-    ctx->loop_stack[ctx->loop_depth].continue_bb = incr_bb;
-    ctx->loop_stack[ctx->loop_depth].arc_depth = ctx->arc_scope_depth;
-    ctx->loop_depth++;
+    MirLoop loop;
+    enter_loop(ctx, &loop, exit_bb, incr_bb);
     mir_build_br(&ctx->builder, cond_bb);
 
     mir_builder_set_block(&ctx->builder, cond_bb);
@@ -228,7 +227,7 @@ static void lower_for_in_array(MirLowerCtx* ctx, ForInStmt* f) {
         mir_build_br(&ctx->builder, cond_bb);
     }
 
-    ctx->loop_depth--;
+    ctx->loop = loop.outer;
     mir_builder_set_block(&ctx->builder, exit_bb);
     mir_lower_emit_arc_releases_from(ctx, outer_depth + 1);
     mir_lower_arc_scope_pop_to(ctx, outer_depth);
@@ -267,10 +266,8 @@ void mir_lower_for_in(MirLowerCtx* ctx, Stmt* stmt) {
     MirBlock* incr_bb = mir_function_add_block(ctx->builder.func, "range.incr");
     MirBlock* exit_bb = mir_function_add_block(ctx->builder.func, "range.exit");
 
-    ctx->loop_stack[ctx->loop_depth].break_bb = exit_bb;
-    ctx->loop_stack[ctx->loop_depth].continue_bb = incr_bb;
-    ctx->loop_stack[ctx->loop_depth].arc_depth = ctx->arc_scope_depth;
-    ctx->loop_depth++;
+    MirLoop loop;
+    enter_loop(ctx, &loop, exit_bb, incr_bb);
     mir_build_br(&ctx->builder, cond_bb);
 
     mir_builder_set_block(&ctx->builder, cond_bb);
@@ -297,7 +294,7 @@ void mir_lower_for_in(MirLowerCtx* ctx, Stmt* stmt) {
         mir_build_br(&ctx->builder, cond_bb);
     }
 
-    ctx->loop_depth--;
+    ctx->loop = loop.outer;
     mir_builder_set_block(&ctx->builder, exit_bb);
 }
 

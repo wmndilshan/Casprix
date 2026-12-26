@@ -554,6 +554,16 @@ void        mir_function_discard_block(MirFunction* func, MirBlock* block);
 MirValueId  mir_function_new_value(MirFunction* func, MirType* type);
 MirType*    mir_function_value_type(MirFunction* func, MirValueId id);
 
+/* Calls `visit` with every value an instruction reads. A slot may hold
+ * MIR_VALUE_NONE, and `visit` may change it. */
+typedef void (*MirOperandVisitor)(MirValueId* operand, void* data);
+void        mir_visit_operands(MirInst* inst, MirOperandVisitor visit, void* data);
+bool        mir_inst_uses(MirInst* inst, MirValueId value);
+/* Number of times each value of `func` is read, indexed by value. The caller
+ * frees it; mir_drop_uses takes the reads of a removed instruction back. */
+int*        mir_count_uses(MirFunction* func);
+void        mir_drop_uses(MirInst* inst, int* uses);
+
 /* ────────────────────────────────────────────────────────────
  * Block API
  * ──────────────────────────────────────────────────────────── */

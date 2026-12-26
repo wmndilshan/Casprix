@@ -804,7 +804,6 @@ static CvmReg cvm_exec_function(CvmState* vm, MirFunction* func,
     if (!cvm_function_supported(vm, func, "CVM")) return 0;
     /* Allocate register file */
     int reg_count = func->next_value_id > 0 ? (int)func->next_value_id : 1;
-    if (reg_count > CVM_MAX_REGS) reg_count = CVM_MAX_REGS;
 
     /* Keep register file cacheline-aligned to reduce split-line slot accesses. */
     CvmReg* regs = NULL;

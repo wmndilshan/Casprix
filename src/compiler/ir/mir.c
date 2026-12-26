@@ -1062,3 +1062,140 @@ int mir_check_ownership_function(MirFunction* func, FILE* diag) {
     }
     return errors;
 }
+
+/* ================================================================
+ * Operands
+ * ================================================================ */
+
+void mir_visit_operands(MirInst* inst, MirOperandVisitor visit, void* data) {
+    switch (inst->opcode) {
+        case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+        case MIR_FADD: case MIR_FSUB: case MIR_FMUL: case MIR_FDIV:
+        case MIR_BAND: case MIR_BOR: case MIR_BXOR: case MIR_SHL: case MIR_SHR:
+        case MIR_USHR:
+        case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT: case MIR_CMP_LE:
+        case MIR_CMP_GT: case MIR_CMP_GE:
+        case MIR_LOGIC_AND: case MIR_LOGIC_OR:
+            visit(&inst->as.binary.lhs, data);
+            visit(&inst->as.binary.rhs, data);
+            break;
+
+        case MIR_NEG: case MIR_FNEG: case MIR_BNOT: case MIR_LOGIC_NOT:
+        case MIR_CAST: case MIR_BITCAST: case MIR_TRUNC:
+        case MIR_ZEXT: case MIR_SEXT: case MIR_SITOFP: case MIR_FPTOSI:
+            visit(&inst->as.unary.operand, data);
+            break;
+
+        case MIR_LOAD:
+            visit(&inst->as.mem.ptr, data);
+            break;
+        case MIR_STORE:
+            visit(&inst->as.mem.ptr, data);
+            visit(&inst->as.mem.value, data);
+            break;
+        case MIR_METHOD_ADDR:
+        case MIR_GET_FIELD_PTR:
+        case MIR_GET_ELEM_PTR:
+            visit(&inst->as.gep.base, data);
+            visit(&inst->as.gep.index, data);
+            break;
+
+        case MIR_CONDBR:
+            visit(&inst->as.condbr.cond, data);
+            break;
+        case MIR_RET:
+            visit(&inst->as.ret.value, data);
+            break;
+        case MIR_SWITCH:
+            visit(&inst->as.sw.discriminant, data);
+            break;
+        case MIR_SUSPEND:
+            visit(&inst->as.suspend.future, data);
+            break;
+
+        case MIR_CALL:
+        case MIR_CALL_INDIRECT:
+            visit(&inst->as.call.callee, data);
+            for (int i = 0; i < inst->as.call.n_args; i++)
+                visit(&inst->as.call.args[i], data);
+            break;
+
+        case MIR_PHI:
+            for (int i = 0; i < inst->as.phi.n_edges; i++)
+                visit(&inst->as.phi.edges[i].value, data);
+            break;
+
+        case MIR_COPY: case MIR_BORROW: case MIR_BORROW_MUT: case MIR_MOVE:
+            visit(&inst->as.transfer.source, data);
+            break;
+
+        case MIR_ARC_RETAIN: case MIR_ARC_RELEASE: case MIR_DROP:
+            visit(&inst->as.refop.ptr, data);
+            break;
+
+        case MIR_STRUCT_INIT:
+            for (int i = 0; i < inst->as.struct_init.n_fields; i++)
+                visit(&inst->as.struct_init.fields[i], data);
+            break;
+        case MIR_EXTRACT:
+            visit(&inst->as.field_op.aggregate, data);
+            break;
+        case MIR_INSERT:
+            visit(&inst->as.field_op.aggregate, data);
+            visit(&inst->as.field_op.insert_val, data);
+            break;
+
+        case MIR_VEC_LOAD: case MIR_VEC_LOAD_UNALIGNED:
+        case MIR_VEC_STORE: case MIR_VEC_STORE_UNALIGNED:
+        case MIR_VEC_BROADCAST: case MIR_VEC_REDUCE_SUM:
+        case MIR_VEC_ADD: case MIR_VEC_SUB: case MIR_VEC_MUL: case MIR_VEC_DIV:
+        case MIR_VEC_MIN: case MIR_VEC_MAX:
+        case MIR_VEC_AND: case MIR_VEC_OR:  case MIR_VEC_XOR:
+        case MIR_VEC_FMA: case MIR_VEC_DOT:
+        case MIR_VEC_CMP_EQ: case MIR_VEC_CMP_LT: case MIR_VEC_CMP_GT:
+        case MIR_VEC_SELECT:
+            visit(&inst->as.vec.a, data);
+            visit(&inst->as.vec.b, data);
+            visit(&inst->as.vec.c, data);
+            break;
+
+        default:
+            break;
+    }
+}
+
+typedef struct {
+    MirValueId value;
+    bool       found;
+} OperandSearch;
+
+static void match_operand(MirValueId* operand, void* data) {
+    OperandSearch* search = (OperandSearch*)data;
+    if (*operand == search->value) search->found = true;
+}
+
+bool mir_inst_uses(MirInst* inst, MirValueId value) {
+    OperandSearch search = { value, false };
+    mir_visit_operands(inst, match_operand, &search);
+    return search.found;
+}
+
+static void add_use(MirValueId* operand, void* data) {
+    ((int*)data)[*operand]++;
+}
+
+static void drop_use(MirValueId* operand, void* data) {
+    ((int*)data)[*operand]--;
+}
+
+int* mir_count_uses(MirFunction* func) {
+    int* uses = (int*)calloc((size_t)func->next_value_id + 1, sizeof(*uses));
+    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block)
+        for (MirInst* inst = bb->first; inst; inst = inst->next)
+            mir_visit_operands(inst, add_use, uses);
+    return uses;
+}
+
+void mir_drop_uses(MirInst* inst, int* uses) {
+    mir_visit_operands(inst, drop_use, uses);
+}
