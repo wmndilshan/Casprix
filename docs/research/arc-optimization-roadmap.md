@@ -57,10 +57,10 @@ retain, looking at one block at a time (`mir_arc_report.c`):
 | `handover` | Made for a callee, and the object is not used again | 177 with `guard` | 9 | 598 with `guard` | 227 |
 | `guard` | Holds an object during a call that only looks at it | | 170 | | 297 |
 | `borrow` | Only read until the release, across stores or calls | 0 | 11 | 179 | 208 |
-| `kept` | Used in another way before the release | 17 | 9 | 2510 | 2605 |
-| `throwing` | As `handover`, but the block ends with an exception test | 0 | 0 | 2565 | 2907 |
-| `crossing` | Released in another block, or by somebody else | 62 | 43 | 9840 | 7440 |
-| All retains | | 256 | 242 | 16105 | 13704 |
+| `kept` | Used in another way before the release | 17 | 13 | 2510 | 3630 |
+| `throwing` | As `handover`, but the block ends with an exception test | 0 | 0 | 2565 | 2906 |
+| `crossing` | Released in another block, or by somebody else | 62 | 43 | 9840 | 7355 |
+| All retains | | 256 | 246 | 16105 | 14643 |
 
 Measured at `-O2`: the repository programs are `examples` and
 `tests/compiler/conformance`, the generated ones 120 files of the program fuzzer
@@ -88,8 +88,8 @@ belong to the direct backend now. They have to become a MIR analysis first.
 ### U3. Hand over the last reference
 
 `arc.retain x; call f(x); ...; arc.release x` with no use of `x` after the call
-becomes `call f(x)`. The same rule covers storing a dying variable into a field
-and returning it.
+becomes `call f(x)`. The same rule covers returning a dying variable, and storing
+one into a field if it cannot be part of a cycle.
 
 Done for calls and stores, in one block, and for calls that end with an exception
 test if each way out has its own cleanup block:
@@ -102,6 +102,11 @@ test if each way out has its own cleanup block:
 - `mir_pass_arc_elision` removes a pair if no count goes down between the two, or
   if after the first one that does nothing looks at memory any more. The second
   case is a dying variable stored into a field.
+- A pair stays if a reference was stored between the two and both objects could be
+  in a cycle. The release that is left out would have been the one that makes the
+  object a suspect (section 2), so `a.next = a` in a function would leak. An object
+  without managed fields and a string literal are safe. The first version of the
+  pass did not know this and saved 939 retains more in the generated programs.
 - `simplify_cfg` joins a block to its only predecessor, so that inlined bodies do
   not end the search.
 

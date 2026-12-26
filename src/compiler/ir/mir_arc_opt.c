@@ -6,6 +6,10 @@
  * object stays alive without that one, because then nobody can see the
  * difference: the language has no way to read a count.
  *
+ * A release has a second effect. When it leaves references, it tells the cycle
+ * collector that the rest may be a cycle. An object that moves from a variable
+ * into memory without such a release can be in a cycle that is never found.
+ *
  * docs/research/arc-optimization-roadmap.md has the plan these belong to.
  */
 #include "mir_opt.h"
@@ -47,6 +51,37 @@ static bool leaves_memory_alone(const MirInst* inst) {
            inst->opcode != MIR_METHOD_ADDR;
 }
 
+typedef struct {
+    MirInst**    defs;      /* by value */
+    MirFunction* func;
+} Origins;
+
+static bool find_origins(MirFunction* func, Origins* o) {
+    o->func = func;
+    o->defs = (MirInst**)calloc(func->next_value_id + 1, sizeof(MirInst*));
+    if (!o->defs) return false;
+    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block)
+        for (MirInst* inst = bb->first; inst; inst = inst->next)
+            if (inst->result != MIR_VALUE_NONE) o->defs[inst->result] = inst;
+    return true;
+}
+
+/* A value that holds no reference to anything, so it is in no cycle. */
+static bool refers_to_nothing(const Origins* o, MirValueId value) {
+    const MirInst* def = o->defs[value];
+    MirType* type = mir_function_value_type(o->func, value);
+    if (type && (type->kind == MIR_TYPE_BOOL || mir_type_is_integer(type) ||
+                 type->kind == MIR_TYPE_F32 || type->kind == MIR_TYPE_F64))
+        return true;
+    if (!def) return false;
+    return def->opcode == MIR_CONST_NULL || def->opcode == MIR_CONST_STRING ||
+           (def->opcode == MIR_OBJ_ALLOC &&
+            (def->as.obj_alloc.alloc_kind == MIR_ALLOC_CLASS ||
+             def->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY) &&
+            def->as.obj_alloc.managed_field_count == 0 &&
+            !def->as.obj_alloc.managed_elements);
+}
+
 /* ================================================================
  * A retain and a release with nothing between them that needs them
  *
@@ -55,12 +90,20 @@ static bool leaves_memory_alone(const MirInst* inst) {
  * or at a part of it any more. That is what storing a value into a field leaves
  * when the variable it came from dies: retain, store, release the old value,
  * release the variable.
+ *
+ * If a reference was stored in between, the release may be the only one that
+ * tells the collector about a new cycle. It stays unless one of the two objects
+ * cannot be in a cycle.
  * ================================================================ */
 
-static MirInst* matching_release(MirInst* retain) {
+static MirInst* matching_release(const Origins* o, MirInst* retain) {
     const MirValueId object = retain->as.refop.ptr;
+    const bool leaf = refers_to_nothing(o, object);
     MirInst* inst = retain->next;
-    while (inst && keeps_counts(inst)) inst = inst->next;
+    for (; inst && keeps_counts(inst); inst = inst->next)
+        if (inst->opcode == MIR_STORE && !leaf &&
+            !refers_to_nothing(o, inst->as.mem.value))
+            return NULL;
     for (; inst; inst = inst->next) {
         if (inst->opcode == MIR_ARC_RELEASE) {
             if (inst->as.refop.ptr == object) return inst;
@@ -73,17 +116,20 @@ static MirInst* matching_release(MirInst* retain) {
 
 int mir_pass_arc_elision(MirFunction* func) {
     int changes = 0;
+    Origins origins;
+    if (func->is_extern || !find_origins(func, &origins)) return 0;
     for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
         for (MirInst* retain = bb->first; retain; retain = retain->next) {
             MirInst* release;
             if (retain->opcode != MIR_ARC_RETAIN) continue;
-            release = matching_release(retain);
+            release = matching_release(&origins, retain);
             if (!release) continue;
             erase(retain);
             erase(release);
             changes++;
         }
     }
+    free(origins.defs);
     return changes;
 }
 
@@ -102,16 +148,12 @@ int mir_pass_arc_elision(MirFunction* func) {
  * - The callee sees `x` once, and nothing else that lives only as long as `x`:
  *   it may let go of `x` and go on using a borrowed part of it.
  * - After the call nothing is read or written until the release, because it
- *   could be a part of `x`.
+ *   could be a part of `x`. Nothing is stored either, so the callee's own
+ *   release is late enough to tell the collector about a cycle.
  *
  * The pass runs before inlining. Only then is a retain that lowering made for a
  * callee still followed by the call it was made for.
  * ================================================================ */
-
-typedef struct {
-    MirInst**    defs;      /* by value */
-    MirFunction* func;
-} Origins;
 
 static bool is_parameter(const MirFunction* func, MirValueId value) {
     for (int i = 0; i < func->param_count; i++)
@@ -225,13 +267,7 @@ static bool hand_over(const Origins* o, MirBlock* bb, MirInst* retain) {
 int mir_pass_arc_handover(MirFunction* func) {
     int changes = 0;
     Origins origins;
-    if (func->is_extern) return 0;
-    origins.func = func;
-    origins.defs = (MirInst**)calloc(func->next_value_id + 1, sizeof(MirInst*));
-    if (!origins.defs) return 0;
-    for (MirBlock* bb = func->block_list; bb; bb = bb->next_block)
-        for (MirInst* inst = bb->first; inst; inst = inst->next)
-            if (inst->result != MIR_VALUE_NONE) origins.defs[inst->result] = inst;
+    if (func->is_extern || !find_origins(func, &origins)) return 0;
     for (MirBlock* bb = func->block_list; bb; bb = bb->next_block)
         for (MirInst* inst = bb->first; inst; inst = inst->next)
             if (inst->opcode == MIR_ARC_RETAIN && inst->as.refop.for_callee &&

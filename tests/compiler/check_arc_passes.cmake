@@ -109,6 +109,55 @@ func main() -> int { mut t: int = 0
  return t }"
 6)
 
+# The variable's release is what tells the collector about the cycle. Nothing
+# may read the object after the store, or the release is needed anyway.
+managed_case(own_cycle
+"class Node { mut v: int
+ mut next: Node }
+func self(i: int) -> int { let a: Node = new Node()
+ a.v = i
+ a.next = a
+ return i }
+func main() -> int { mut t: int = 0
+ for i in 0..4 { t = t + self(i) }
+ return t }"
+6)
+
+managed_case(ring
+"class Node { mut v: int
+ mut next: Node }
+func ring(i: int) -> int { let a: Node = new Node()
+ let b: Node = new Node()
+ let c: Node = new Node()
+ a.next = b
+ b.next = c
+ c.v = i
+ c.next = a
+ return i }
+func main() -> int { mut t: int = 0
+ for i in 0..4 { t = t + ring(i) }
+ return t }"
+6)
+
+# The callee closes the cycle with the reference it was given.
+managed_case(closed_by_callee
+"class Node { mut v: int
+ mut next: Node }
+func tie(a: &mut Node, b: Node) -> int { a.next = b
+ return b.v }
+func same(n: Node) -> Node { return n }
+func turn(i: int) -> int { let a: Node = new Node()
+ let b: Node = new Node()
+ b.v = i
+ b.next = a
+ let c: Node = new Node()
+ c.next = same(c)
+ return tie(&mut a, b) }
+func main() -> int { mut t: int = 0
+ for i in 0..4 { t = t + turn(i) }
+ return t }"
+6)
+
 # A second variable holds the same object.
 managed_case(alias_var
 "class Box { mut v: int }
@@ -159,6 +208,21 @@ func middle(n: int) -> int { let b: Box = new Box()
  return see(b) }
 func main() -> int { try { return middle(3) } catch (e: E) { return 1 } }"
 CASPRIX_SKIP_PASSES=arc-elision)
+
+# An object that refers to nothing can move into a field; a Node cannot, because
+# it may be part of a cycle.
+left(moved_leaf 1 "ARC total: retains=0 " "class Box { mut v: int }
+class Holder { mut item: Box }
+func main() -> int { let h: Holder = new Holder()
+ let b: Box = new Box()
+ h.item = b
+ return 3 }")
+left(moved_node 1 "ARC total: retains=1 " "class Node { mut next: Node }
+class Holder { mut item: Node }
+func main() -> int { let h: Holder = new Holder()
+ let b: Node = new Node()
+ h.item = b
+ return 3 }")
 
 # The method replaces the variable that its own object came from.
 set(guarded "class Box { static mut shared: Box
