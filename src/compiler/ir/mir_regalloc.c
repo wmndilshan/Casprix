@@ -171,6 +171,9 @@ static bool build_intervals(MirFunction* func, const MirLiveness* live,
                 if (block_start > iv[v].end) iv[v].end = block_start;
             }
         }
+        /* What is live into a block starts before its first instruction. If that
+         * one is a call, the value has to survive it. */
+        pos++;
         for (MirInst* inst = bb->first; inst; inst = inst->next) {
             if (mir_regalloc_is_call(inst->opcode)) {
                 if (calls == call_cap) {
