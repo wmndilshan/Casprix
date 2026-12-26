@@ -64,8 +64,8 @@ static void check_capture_owned(const Expr* expr, const Symbol* symbol) {
     report_semantic_error(expr->line, expr->column, msg);
 }
 
-/* Module variables have one fixed address that every lambda can use, so the
- * legacy backend does not pass them as captures. */
+/* Module variables have one fixed address that every lambda can use, and they
+ * outlive every closure. A closure reads and writes the variable itself. */
 static void drop_module_captures(SemanticAnalyzer* analyzer, ClosureMeta* meta) {
     int kept = 0;
     for (int i = 0; i < meta->count; i++) {
@@ -98,7 +98,7 @@ static void add_receiver_capture(SemanticAnalyzer* analyzer, LambdaExpr* lambda)
 static void record_lambda_captures(SemanticAnalyzer* analyzer, Expr* expr) {
     LambdaExpr* lambda = &expr->as.lambda;
     ClosureMeta* meta = analyze_closure(lambda, analyzer->symbols);
-    if (!analyzer->mir_backend) drop_module_captures(analyzer, meta);
+    drop_module_captures(analyzer, meta);
 
     clear_lambda_captures(lambda);
     lambda->closure_id = meta->lambda_id;
