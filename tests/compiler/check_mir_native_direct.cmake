@@ -123,7 +123,7 @@ function(run_workload name expected mnemonic source)
 
         # Legacy AST codegen remains an independent native implementation.
         set(legacy_base "${OUTPUT_DIR}/${name}_legacy_o${level}")
-        execute_process(COMMAND "${CASPRIX_EXE}" --verbose --keep-asm ${opt_flag}
+        execute_process(COMMAND "${CASPRIX_EXE}" --legacy-backend --verbose --keep-asm ${opt_flag}
                                 -o "${legacy_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}"
             RESULT_VARIABLE legacy_rc OUTPUT_VARIABLE legacy_out ERROR_VARIABLE legacy_err TIMEOUT 180)

@@ -65,7 +65,7 @@ function(run_bool name mnemonic source)
         math(EXPR VALID_CELLS "${VALID_CELLS} + 1")
 
         set(legacy_base "${OUTPUT_DIR}/${name}_legacy_o${level}")
-        execute_process(COMMAND "${CASPRIX_EXE}" ${opt_flag} -o "${legacy_base}" "${input}"
+        execute_process(COMMAND "${CASPRIX_EXE}" --legacy-backend ${opt_flag} -o "${legacy_base}" "${input}"
             WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
             OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
         if(NOT rc EQUAL 0)
@@ -136,7 +136,7 @@ function(run_trap name trap_code message source)
                 endif()
                 set(run_cmd "${base}${EXE_SUFFIX}")
             elseif(backend STREQUAL "legacy")
-                execute_process(COMMAND "${CASPRIX_EXE}" ${opt_flag} -o "${base}" "${input}"
+                execute_process(COMMAND "${CASPRIX_EXE}" --legacy-backend ${opt_flag} -o "${base}" "${input}"
                     WORKING_DIRECTORY "${SOURCE_ROOT}" RESULT_VARIABLE rc
                     OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
                 if(NOT rc EQUAL 0)

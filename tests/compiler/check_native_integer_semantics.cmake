@@ -65,7 +65,7 @@ foreach(level IN ITEMS 0 2)
         set(base "${OUTPUT_BASE}_${backend}_o${level}")
         if(backend STREQUAL "legacy")
             execute_process(
-                COMMAND "${CASPRIX_EXE}" --opt-level=${level} -o "${base}" "${SOURCE_FILE}"
+                COMMAND "${CASPRIX_EXE}" --legacy-backend --opt-level=${level} -o "${base}" "${SOURCE_FILE}"
                 WORKING_DIRECTORY "${WORKING_DIRECTORY}"
                 RESULT_VARIABLE compile_result OUTPUT_VARIABLE compile_out ERROR_VARIABLE compile_err
                 TIMEOUT 30
@@ -227,7 +227,7 @@ func main() -> i64 { mut enter: bool = true; if enter { print(op(1i64, 0i64)) } 
         foreach(backend IN ITEMS legacy cvm generated_c mir_native)
             set(base "${OUTPUT_BASE}_invalid_${invalid_case}_${backend}_o${level}")
             if(backend STREQUAL "legacy")
-                execute_process(COMMAND "${CASPRIX_EXE}" --opt-level=${level} -o "${base}" "${invalid_source}"
+                execute_process(COMMAND "${CASPRIX_EXE}" --legacy-backend --opt-level=${level} -o "${base}" "${invalid_source}"
                     WORKING_DIRECTORY "${WORKING_DIRECTORY}" RESULT_VARIABLE compile_result
                     OUTPUT_VARIABLE compile_out ERROR_VARIABLE compile_err TIMEOUT 30)
                 if(NOT compile_result EQUAL 0)
