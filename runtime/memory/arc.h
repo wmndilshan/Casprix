@@ -103,7 +103,10 @@ typedef struct ArcHeader {
     ArcColor color;                // Color for cycle collection
     arc_destructor_fn destructor;  // Optional custom destructor
     arc_scan_fn scanner;           // Optional field scanner for cycle detection
-    arc_cycle_clear_fn cycle_clear; /* Optional white-set edge breaker */
+    union {
+        arc_cycle_clear_fn cycle_clear; /* Optional white-set edge breaker */
+        struct ArcHeader* next_dead;    /* Once dead: the next one to destroy */
+    };
 } ArcHeader;
 
 // Weak reference handle

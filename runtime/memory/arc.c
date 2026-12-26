@@ -180,12 +180,8 @@ static void arc_free_allocation(ArcHeader* header) {
     free(allocation_base);
 }
 
-static void arc_finalize_zero_strong(ArcHeader* header) {
+static void arc_destroy(ArcHeader* header) {
     int32_t old_weak;
-
-    if (!header) {
-        return;
-    }
 
     if ((header->flags & ARC_FLAG_HAS_DESTRUCTOR) && header->destructor) {
         header->destructor(header->user_data);
@@ -215,6 +211,33 @@ static void arc_finalize_zero_strong(ArcHeader* header) {
     }
 
     arc_zero_payload(header);
+}
+
+/* Destroying an object releases what it refers to, and that can be the last
+ * reference to an object that does the same. Objects that die on the way wait
+ * in a list instead of on the stack, which a list of some thousand nodes would
+ * overflow. Everything is gone when the outermost release returns. */
+static ArcHeader* g_dead;
+static bool g_destroying;
+
+static void arc_finalize_zero_strong(ArcHeader* header) {
+    if (!header) {
+        return;
+    }
+
+    header->next_dead = g_dead;
+    g_dead = header;
+    if (g_destroying) {
+        return;
+    }
+    g_destroying = true;
+    while (g_dead) {
+        ArcHeader* next = g_dead;
+        g_dead = next->next_dead;
+        next->cycle_clear = NULL;
+        arc_destroy(next);
+    }
+    g_destroying = false;
 }
 
 static bool arc_start_deallocation(ArcHeader* header) {

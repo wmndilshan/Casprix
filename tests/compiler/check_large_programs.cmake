@@ -87,6 +87,36 @@ endfunction()
 generate(steps 2500 "if t == @ { t = t + 1 }\n")
 interpreted(many_blocks "func main() -> int { mut t: int = 0\n${steps} return t - 2482 }" 18)
 
+# Releasing the first of many objects that hold one another must not recurse.
+managed_case(long_list
+"class Node { mut next: Node }
+class Pair { mut first: Node
+ mut all: Array<Node> }
+func main() -> int { mut head: Node = new Node()
+ for i in 0..60000 { let one: Node = new Node()
+ one.next = head
+ head = one }
+ let p: Pair = new Pair()
+ p.first = head
+ p.all = [head, head]
+ head = new Node()
+ return 7 }"
+7)
+
+managed_case(long_list_thrown
+"class E { mut held: Node }
+class Node { mut next: Node }
+func f() -> void { mut head: Node = new Node()
+ for i in 0..60000 { let one: Node = new Node()
+ one.next = head
+ head = one }
+ let e: E = new E()
+ e.held = head
+ throw e }
+func main() -> int { try { f() } catch (e: E) { return 8 }
+ return 1 }"
+8)
+
 # Every loop is left by its own break, and the outer ones run on.
 generate(open 60 "for it@ in 0..2 {\nif it@ == 1 { break }\n")
 interpreted(nested_for_loops "func main() -> int { mut t: int = 0\n${open} t = t + 18\n${close60} return t }" 18)
