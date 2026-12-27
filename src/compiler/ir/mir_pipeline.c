@@ -87,6 +87,14 @@ MirPipelineResult mir_pipeline_prepare(Stmt** statements, int stmt_count,
         result.allocas_promoted = m2r.allocas_promoted;
     }
 
+    if (opts->optimize && opts->opt_level >= 1 && mir_pass_enabled("arc-handover")) {
+        for (MirFunction* f = result.module->func_list; f; f = f->next_func) {
+            mir_pass_arc_handover(f);
+            mir_assert_ssa_valid(f, "arc_handover");
+            mir_assert_ownership_valid(f, "arc_handover");
+        }
+    }
+
     if (opts->optimize && opts->run_inline && opts->opt_level >= 2) {
         MirInlineStats inl = {0};
         mir_inline_module(result.module, opts->opt_level, &inl);

@@ -55,7 +55,14 @@ int mir_pass_copy_propagate(MirFunction* func);
 int mir_pass_dead_code_eliminate(MirFunction* func);
 int mir_pass_strength_reduce(MirFunction* func);
 int mir_pass_simplify_cfg(MirFunction* func);
+/* False if the environment variable CASPRIX_SKIP_PASSES, a list with commas,
+ * names the pass. For finding the pass behind a wrong result, and for measuring:
+ * join-blocks, arc-elision, arc-handover. */
+bool mir_pass_enabled(const char* name);
+
+/* mir_arc_opt.c. The second one needs the calls as lowering made them. */
 int mir_pass_arc_elision(MirFunction* func);
+int mir_pass_arc_handover(MirFunction* func);
 
 /* Async transformation pass */
 int mir_transform_async(MirFunction* func);

@@ -20,7 +20,10 @@ static void classify(const MirInst* retain, MirArcCandidates* count) {
     for (MirInst* inst = retain->next; inst; inst = inst->next) {
         if (inst->opcode == MIR_ARC_RELEASE && inst->as.refop.ptr == object) {
             if (calls_with_object == 0 && other_uses == 0 && barriers == 0) count->adjacent++;
-            else if (calls_with_object == 1 && other_uses == 0 && uses_after_call == 0) count->handover++;
+            else if (calls_with_object == 1 && other_uses == 0 && uses_after_call == 0) {
+                if (retain->as.refop.for_callee) count->handover++;
+                else count->guard++;
+            }
             else if (calls_with_object == 0 && other_uses == 0) count->borrow++;
             else count->kept++;
             return;
@@ -53,9 +56,9 @@ MirArcCandidates mir_arc_candidates(const MirFunction* func) {
 }
 
 static void print_line(FILE* out, const char* name, const MirArcCandidates* c) {
-    fprintf(out, "ARC %s: retains=%d releases=%d adjacent=%d handover=%d borrow=%d "
+    fprintf(out, "ARC %s: retains=%d releases=%d adjacent=%d handover=%d guard=%d borrow=%d "
                  "kept=%d throwing=%d crossing=%d\n",
-            name, c->retains, c->releases, c->adjacent, c->handover, c->borrow,
+            name, c->retains, c->releases, c->adjacent, c->handover, c->guard, c->borrow,
             c->kept, c->throwing, c->crossing);
 }
 
@@ -69,6 +72,7 @@ void mir_arc_report(const MirModule* module, FILE* out) {
         total.releases += one.releases;
         total.adjacent += one.adjacent;
         total.handover += one.handover;
+        total.guard += one.guard;
         total.borrow += one.borrow;
         total.kept += one.kept;
         total.throwing += one.throwing;
