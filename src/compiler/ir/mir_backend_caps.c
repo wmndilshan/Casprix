@@ -1435,8 +1435,12 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
             case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
             case MIR_BAND: case MIR_BOR: case MIR_BXOR:
             case MIR_SHL: case MIR_SHR: case MIR_USHR:
+                /* A shift count has its own width: emit_shift checks all of it. */
                 if (!lhs_type || !rhs_type || lhs_type->kind != result_type->kind ||
-                    rhs_type->kind != result_type->kind) {
+                    (rhs_type->kind != result_type->kind &&
+                     !(direct_type_is_integer(rhs_type) &&
+                       (inst->opcode == MIR_SHL || inst->opcode == MIR_SHR ||
+                        inst->opcode == MIR_USHR)))) {
                     free(defined);
                     return direct_fail(diag, inst, "binary integer operand type mismatch");
                 }

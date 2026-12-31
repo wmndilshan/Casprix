@@ -16,6 +16,10 @@
 
 bool had_error = false;
 bool had_runtime_error = false;
+static FileId current_file = 0;
+
+int report_file(void) { return current_file; }
+void report_set_file(int file) { current_file = (FileId)file; }
 
 int get_error_count(void) {
     return diag_engine_error_count(&g_diag);
@@ -30,13 +34,13 @@ void reset_error_count(void) {
 }
 
 void report_error(int line, int column, const char* message) {
-    SourceSpan span = span_from_pos(0, (uint32_t)line, (uint32_t)column);
+    SourceSpan span = span_from_pos(current_file, (uint32_t)line, (uint32_t)column);
     diag_error(&g_diag, STAGE_NONE, DIAG_CODE_NONE, span, "%s", message);
     had_error = true;
 }
 
 void report_error_at(int line, int column, const char* format, ...) {
-    SourceSpan span = span_from_pos(0, (uint32_t)line, (uint32_t)column);
+    SourceSpan span = span_from_pos(current_file, (uint32_t)line, (uint32_t)column);
 
     /* Format the message through the arena. */
     va_list args;
@@ -50,14 +54,14 @@ void report_error_at(int line, int column, const char* format, ...) {
 }
 
 void report_type_error(int line, int column, const char* message) {
-    SourceSpan span = span_from_pos(0, (uint32_t)line, (uint32_t)column);
+    SourceSpan span = span_from_pos(current_file, (uint32_t)line, (uint32_t)column);
     diag_error(&g_diag, STAGE_SEMA, E_TYPE_MISMATCH, span,
                "type error: %s", message);
     had_error = true;
 }
 
 void report_semantic_error(int line, int column, const char* message) {
-    SourceSpan span = span_from_pos(0, (uint32_t)line, (uint32_t)column);
+    SourceSpan span = span_from_pos(current_file, (uint32_t)line, (uint32_t)column);
     diag_error(&g_diag, STAGE_SEMA, DIAG_CODE_NONE, span,
                "semantic error: %s", message);
     had_error = true;

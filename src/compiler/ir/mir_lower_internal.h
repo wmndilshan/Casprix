@@ -40,7 +40,8 @@ bool mir_lower_is_enum(MirLowerCtx* ctx, const char* type_name);
 MirType* mir_lower_declaration_storage_type(MirLowerCtx* ctx,
                                             DeclarationStmt* decl,
                                             Symbol* symbol);
-MirValueId mir_lower_coerce_int_width(MirLowerCtx* ctx, MirValueId val,
+void mir_lower_common_type(MirLowerCtx* ctx, MirValueId* lhs, MirValueId* rhs);
+MirValueId mir_lower_coerce(MirLowerCtx* ctx, MirValueId val,
                                       MirType* target_ty);
 
 /* True for element types stored inline (packed) in heap arrays. */
@@ -83,6 +84,7 @@ typedef struct {
 } MirElement;
 
 bool mir_lower_index_uses_length_slot(DataType dt);
+MirType* mir_lower_elem_ptr_type(MirLowerCtx* ctx, DataType elem_dt, const char* class_name);
 bool mir_lower_expr_heap_array_elem_type(MirLowerCtx* ctx, Expr* expr, DataType* out_dt);
 MirType* mir_lower_heap_array_data_ptr_type(MirLowerCtx* ctx, Expr* arr_expr,
                                             DataType fallback_dt, const char* class_name);
@@ -198,10 +200,10 @@ void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
 /* Right after the call: handles an exception and releases the temporaries. */
 void mir_lower_finish_call(MirLowerCtx* ctx, const MirCallArgs* args);
 
-/* Same-signedness integer widening is an implicit language conversion that
- * canonical MIR has to carry. Narrowing and signedness changes are left
- * unchanged so the direct backend still rejects them. */
-MirValueId mir_lower_widen_integer(MirLowerCtx* ctx, MirValueId value,
+/* Integer widening of one signedness, integer to float and f32 to f64 are
+ * implicit language conversions that canonical MIR has to carry. Narrowing and
+ * signedness changes are left unchanged so the backends still reject them. */
+MirValueId mir_lower_implicit_convert(MirLowerCtx* ctx, MirValueId value,
                                    DataType from, DataType to);
 
 /* ── Ownership (mir_lower_ownership.c) ──────────────────────────────── */

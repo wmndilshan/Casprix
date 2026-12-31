@@ -73,7 +73,6 @@ static const char *stmt_decl_name(const Stmt *s) {
     switch (s->type) {
         case STMT_FUNCTION: return s->as.function.name;
         case STMT_CLASS:    return s->as.class_stmt.name;
-        case STMT_STRUCT:   return s->as.struct_stmt.name;
         case STMT_ENUM:     return s->as.enum_stmt.name;
         case STMT_UNION:    return s->as.union_stmt.name;
         case STMT_TRAIT:    return s->as.trait_stmt.name;

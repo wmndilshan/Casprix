@@ -372,7 +372,12 @@ static void analyze_index_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     if (index_expr->index->type == EXPR_BINARY &&
         (index_expr->index->as.binary.operator == TOKEN_RANGE ||
          index_expr->index->as.binary.operator == TOKEN_RANGE_INCLUSIVE)) {
+        const TypeInfo* element = sema_array_element_info(analyzer, index_expr->array);
         expr->data_type = TYPE_SLICE;
+        if (element && element->type_name) { /* the class of the elements */
+            free(expr->class_name);
+            expr->class_name = strdup(element->type_name);
+        }
         return;
     }
 

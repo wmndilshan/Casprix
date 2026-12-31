@@ -163,7 +163,7 @@ const ABORT_CODES = [3221226505, 3221225501, 'SIGABRT', 'SIGILL', 'SIGTRAP'];
 /* Null if the result is what the manifest asks for, otherwise what is wrong. */
 function problem(program, result) {
     const { backend, compile, diagnostic: why = '' } = result;
-    if (compile === 'timeout') return 'compiler timeout';
+    if (compile === 'timeout') return `compiler timeout after ${result.compileMs || COMPILE_LIMIT} ms`;
     if (program.class === 'gui' && compile === 74 && /has no GUI/.test(why)) return null;
     if (program.class === 'library') {
         /* Legacy accepts a file without an entry point. */

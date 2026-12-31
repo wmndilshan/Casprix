@@ -21,6 +21,7 @@ typedef struct {
     char* text;          /* what follows the type parameters */
     int line, column;    /* where `text` starts */
     int decl_line, decl_column;
+    int file; /* source map id */
 } GenericTemplate;
 
 typedef struct {

@@ -568,7 +568,7 @@ void mir_lower_leave_function(MirLowerCtx* ctx, MirValueId value, bool managed) 
     MirHandler* handler = pending_finally(ctx, NULL);
     MirType* type = ctx->builder.func->return_type;
     if (value != MIR_VALUE_NONE && type->kind != MIR_TYPE_VOID)
-        value = mir_lower_coerce_int_width(ctx, value, type);
+        value = mir_lower_coerce(ctx, value, type);
     if (handler) {
         if (value != MIR_VALUE_NONE && handler->result != MIR_VALUE_NONE) {
             mir_build_store(&ctx->builder, handler->result, value);

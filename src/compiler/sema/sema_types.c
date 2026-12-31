@@ -201,10 +201,10 @@ const TypeInfo* sema_array_element_info(SemanticAnalyzer* analyzer, const Expr* 
 static bool same_element_type(const TypeInfo* a, const TypeInfo* b) {
     DataType x = a ? a->base : TYPE_INT;
     DataType y = b ? b->base : TYPE_INT;
-    if (x != y) return type_int_rank(x) >= 0 && type_int_rank(x) == type_int_rank(y) &&
-                       type_is_unsigned(x) == type_is_unsigned(y);
     if (is_array_type(a) && is_array_type(b))
         return same_element_type(a->element_type, b->element_type);
+    if (x != y) return type_int_rank(x) >= 0 && type_int_rank(x) == type_int_rank(y) &&
+                       type_is_unsigned(x) == type_is_unsigned(y);
     if (x == TYPE_CLASS)
         return !a->type_name || !b->type_name || strcmp(a->type_name, b->type_name) == 0;
     return x != TYPE_FUNC || function_types_match(a, b);
@@ -239,8 +239,8 @@ bool sema_check_value_type(SemanticAnalyzer* analyzer, Expr* value, const TypeIn
     if (!value || value->data_type == TYPE_ERROR || !target) return true;
     if (target->base == TYPE_FUNC) return check_function_value(value, target);
 
-    if (is_array_type(target)) {
-        if (!is_array_value(value)) {
+    if (is_array_type(target) || (target->base == TYPE_SLICE && value->data_type == TYPE_SLICE)) {
+        if (target->base != TYPE_SLICE && !is_array_value(value)) {
             if (value->data_type != TYPE_CLASS || !value->class_name ||
                 !lookup_class(analyzer->symbols, value->class_name))
                 return true;
@@ -293,6 +293,8 @@ void sema_apply_element_to_symbol(SemanticAnalyzer* analyzer, Symbol* symbol,
         symbol->class_info = lookup_class(analyzer->symbols, element->type_name);
     else if (element->base == TYPE_FUNC)
         sema_apply_fn_signature_to_symbol(symbol, element);
+    if (is_array_type(element))
+        sema_declare_array_element(symbol, element->type_name, element);
 }
 
 /* TypeInfo describing the value of an analyzed expression. Caller frees. */
@@ -305,10 +307,11 @@ TypeInfo* sema_expression_type_info(const Expr* expr) {
     return create_type_info(expr->data_type);
 }
 
-/* A binding declared as an array holds the declared elements, or int. */
+/* A binding declared as an array or slice holds the declared elements, or int. */
 void sema_declare_array_element(Symbol* symbol, const char* class_name, const TypeInfo* type) {
-    const TypeInfo* element = array_type_element(type);
-    if (!element && symbol->type != TYPE_ARRAY &&
+    const TypeInfo* element = type && type->base == TYPE_SLICE ? type->element_type
+                                                               : array_type_element(type);
+    if (!element && symbol->type != TYPE_ARRAY && symbol->type != TYPE_SLICE &&
         !(symbol->type == TYPE_CLASS && class_name && strcmp(class_name, "Array") == 0))
         return;
     if (symbol->heap_elem_info) free_type_info(symbol->heap_elem_info);

@@ -852,10 +852,11 @@ if(BUILD_COMPILER AND TARGET casprix)
         file(TO_CMAKE_PATH "${CMAKE_BINARY_DIR}/ctest/mir_direct_cfg" _direct_cfg_out)
         file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/tests/compiler/own_observe.c" _direct_own_observe)
         file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/runtime" _direct_runtime_inc)
+        file(MAKE_DIRECTORY "${_direct_cfg_out}")
         file(WRITE "${CMAKE_BINARY_DIR}/mir_direct_cfg_paths.h"
             "#define NASM_EXE \"${_direct_cfg_nasm}\"\n"
             "#define CC_EXE \"${_direct_cfg_cc}\"\n"
-            "#define CFG_OUT_DIR \"${_direct_cfg_out}\"\n"
+            "#define CFG_OUT_BASE \"${_direct_cfg_out}\"\n"
             "#define OWN_OBSERVE \"${_direct_own_observe}\"\n"
             "#define RUNTIME_INC \"${_direct_runtime_inc}\"\n"
             "#define SANITIZER_FLAGS \"${CASPRIX_SANITIZER_FLAGS}\"\n")
@@ -974,7 +975,8 @@ if(BUILD_COMPILER AND TARGET casprix)
     add_managed_regression(ffi                check_ffi.cmake                4)
     add_managed_regression(entry_point        check_entry_point.cmake        4)
     add_managed_regression(generics           check_generics.cmake           7)
-    add_managed_regression(floats             check_floats.cmake             2)
+    add_managed_regression(floats             check_floats.cmake             3)
+    add_managed_regression(declarations       check_declarations.cmake       4)
     add_managed_regression(large_programs     check_large_programs.cmake     6)
     add_managed_regression(static_fields      check_static_fields.cmake      5)
     add_managed_regression(inheritance        check_inheritance.cmake        5)
@@ -1040,6 +1042,7 @@ if(BUILD_COMPILER AND TARGET casprix)
                 COMMAND ${CASPRIX_NODE} ${CMAKE_SOURCE_DIR}/tests/compat/capabilities.js
                     --compiler $<TARGET_FILE:casprix>)
             set_tests_properties(compiler_backend_capabilities PROPERTIES
+                PROCESSORS 4 # it runs four programs at a time
                 TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend")
             add_test(NAME compat_run_program
                 COMMAND ${CASPRIX_NODE} ${CMAKE_SOURCE_DIR}/tests/compat/test_run_program.js)
@@ -1049,6 +1052,7 @@ if(BUILD_COMPILER AND TARGET casprix)
                 COMMAND ${CASPRIX_NODE} ${CMAKE_SOURCE_DIR}/tests/compat/audit.js
                     --compiler $<TARGET_FILE:casprix>)
             set_tests_properties(compiler_program_compatibility PROPERTIES
+                PROCESSORS 4 # it runs four programs at a time
                 TIMEOUT 3600 LABELS "compiler;native;mir;cvm;backend;compat")
         endif()
 

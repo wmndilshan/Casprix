@@ -76,11 +76,14 @@ bool analyze_program(SemanticAnalyzer* analyzer, Stmt** statements, int count) {
         return false;
     }
 
+    sema_attach_impls(statements, count);
+
     /* Pass 1: Pre-register all declarations (extern functions, classes,
        top-level functions) so that forward references resolve correctly
        across imported modules. */
     for (int i = 0; i < count; i++) {
         if (!statements[i]) continue;
+        report_set_file(statements[i]->file);
         if (statements[i]->type == STMT_INCLUDE &&
             statements[i]->as.include.is_import &&
             statements[i]->as.include.alias) {
@@ -103,9 +106,6 @@ bool analyze_program(SemanticAnalyzer* analyzer, Stmt** statements, int count) {
                 break;
             case STMT_CLASS:
                 sema_register_class(analyzer, statements, count, i);
-                break;
-            case STMT_STRUCT:
-                sema_preregister_struct(analyzer, statements[i]);
                 break;
             case STMT_ENUM:
                 sema_preregister_enum(analyzer, statements[i]);
@@ -146,9 +146,11 @@ bool analyze_program(SemanticAnalyzer* analyzer, Stmt** statements, int count) {
         if (statements[i]) {
             /* Skip externs — already fully handled in pass 1 */
             if (statements[i]->type == STMT_EXTERN) continue;
+            report_set_file(statements[i]->file);
             sema_analyze_stmt(analyzer, statements[i]);
         }
     }
 
+    report_set_file(0);
     return !had_error;
 }

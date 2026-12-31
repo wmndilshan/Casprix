@@ -234,7 +234,6 @@ static void walk_stmt(CaptureWalk* w, const Stmt* stmt) {
         case STMT_INCLUDE:
         case STMT_CLASS:
         case STMT_EXTERN:
-        case STMT_STRUCT:
         case STMT_ENUM:
         case STMT_UNION:
         case STMT_TRAIT:

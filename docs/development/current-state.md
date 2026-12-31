@@ -140,7 +140,6 @@ What users notice when it changes:
 Part 6 of `docs/architecture/memory-management.md` and the tables of
 `docs/architecture/backend-capabilities.md`. Not listed there:
 
-- Methods of `impl Trait for Class` blocks cannot be called, on any backend.
 - `lib/math` keeps pointers in 32-bit integers.
 - Without a runtime archive beside the compiler, programs that need the full
   runtime (AI functions) do not link. The error names the missing functions.

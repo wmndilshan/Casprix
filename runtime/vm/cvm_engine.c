@@ -1633,7 +1633,7 @@ static CvmReg cvm_intrin_print_uint(CvmReg* args, int n) {
 
 static CvmReg cvm_intrin_print_float(CvmReg* args, int n) {
     double v = (n > 0) ? cvm_bits_to_f64(args[0]) : 0.0;
-    char buf[64];
+    char buf[CPX_FMT_F64_MAX + 1];
     CpxFmtBuffer out;
     cpx_fmt_init(&out, buf, sizeof(buf));
     cpx_fmt_append_f64_6(&out, v);

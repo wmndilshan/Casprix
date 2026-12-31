@@ -102,7 +102,6 @@ typedef struct {
     // For functions
     DataType* param_types;
     OwnershipMode* param_ownerships;
-    DataType* param_elem_types;
     int param_count;
     OwnershipMode param_ownership; /* For SYMBOL_PARAMETER: OWNED, BORROW, BORROW_MUT */
     DataType return_type;
@@ -178,6 +177,8 @@ bool add_method_to_class(ClassSymbol* class_sym, const char* name, DataType retu
                          int param_count, bool is_constructor, bool is_static, AccessModifier access);
 FieldSymbol* find_field(ClassSymbol* class_sym, const char* name);
 MethodSymbol* find_method(ClassSymbol* class_sym, const char* name);
+/* True if the class itself declares the method. */
+bool class_own_method(const ClassSymbol* class_sym, const char* name);
 /* Like find_method, and reports the class whose declaration was found. */
 MethodSymbol* find_method_owner(ClassSymbol* class_sym, const char* name, ClassSymbol** owner);
 /* Virtual slots of a class, inherited ones included. Slot numbers are

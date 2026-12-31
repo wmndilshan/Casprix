@@ -28,6 +28,9 @@ void module_registry_set_entry_path(ModuleRegistry* registry, const char* entry_
 /* Load a module from file (logger parameter deprecated - uses global) */
 Module* load_module(ModuleRegistry* registry, const char* module_name, void* unused);
 
+/* Loads what an include or import of the file `from` names, or reports an error. */
+Module* load_include(ModuleRegistry* registry, const Stmt* stmt, const char* from);
+
 /* Resolve module dependencies (logger parameter deprecated - uses global) */
 bool resolve_modules(ModuleRegistry* registry, Stmt** statements, int count, void* unused);
 

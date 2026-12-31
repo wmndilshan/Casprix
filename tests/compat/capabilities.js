@@ -58,12 +58,25 @@ func f(c: Col) -> int { match c { Col.Red => { return 1 }
  Col.Blue => { return 18 }
  Col.Green => { return 3 } } }
 func main() -> int { return f(Col.Blue) }` },
-    { name: 'Structs', expect: { legacy: 'broken' }, source: `struct P { x: int
+    { name: 'Structs', source: `struct P { x: int
  y: int }
 func main() -> int { let p: P = new P()
  p.x = 10
  p.y = 8
  return p.x + p.y }` },
+    { name: 'Methods in impl blocks', source: `trait Sum { func sum() -> int }
+struct P { x: int, y: int }
+impl Sum for P { func sum() -> int => this.x + this.y }
+impl P { func add(self: &mut P, n: int) -> void { self.x += n } }
+func main() -> int { let p: P = new P()
+ p.add(18)
+ return p.sum() }` },
+    { name: 'Field initializers', source: `class A { public mut v: int = 10
+ public mut s: string = "a" + "b" }
+class C extends A { public mut w: int = 8 }
+func main() -> int { let c: C = new C()
+ if c.s != "ab" { return 1 }
+ return c.v + c.w }` },
     { name: 'Classes', source: `${BOX}func main() -> int { let a: Box = box(18)
  a.next = box(3)
  return a.v }` },

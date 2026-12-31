@@ -103,7 +103,8 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
         if (decl->initializer->data_type != TYPE_ERROR &&
             decl->type != TYPE_ERROR &&
-            !types_compatible(decl->initializer->data_type, decl->type)) {
+            !types_compatible(decl->initializer->data_type, decl->type) &&
+            !(decl->initializer->data_type == TYPE_ARRAY && is_array_type(decl->type_info))) {
             char msg[256];
             snprintf(msg, sizeof(msg),
                      "Type mismatch in variable initialization (expected %s, got %s)",
@@ -1040,9 +1041,6 @@ void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         case STMT_EXTERN:
             sema_analyze_extern_stmt(analyzer, stmt);
             break;
-        case STMT_STRUCT:
-            sema_analyze_struct_stmt(analyzer, stmt);
-            break;
         case STMT_ENUM:
             sema_analyze_enum_stmt(analyzer, stmt);
             break;
@@ -1069,7 +1067,10 @@ void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             analyze_declaration_stmt(analyzer, stmt);
             break;
         case STMT_IMPL:
-            sema_analyze_impl_stmt(analyzer, stmt);
+            /* The methods of the others are in their types; see sema_attach_impls. */
+            if (stmt->as.impl_stmt.body)
+                report_semantic_error(stmt->line, stmt->column,
+                                      "'impl' is only allowed at the top level of a module");
             break;
     }
 }

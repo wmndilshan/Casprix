@@ -39,7 +39,7 @@ void nuwan_print_uint(uint64_t val) {
 }
 
 void nuwan_print_float(double val) {
-    char buf[64];
+    char buf[CPX_FMT_F64_MAX + 1];
     CpxFmtBuffer out;
     cpx_fmt_init(&out, buf, sizeof(buf));
     cpx_fmt_append_f64_6(&out, val);

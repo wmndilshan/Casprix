@@ -833,25 +833,6 @@ void free_stmt(Stmt* stmt) {
                 free(stmt->as.extern_stmt.class_name);
             }
             break;
-        case STMT_STRUCT:
-            free(stmt->as.struct_stmt.name);
-            for (int i = 0; i < stmt->as.struct_stmt.field_count; i++) {
-                free(stmt->as.struct_stmt.fields[i].name);
-                if (stmt->as.struct_stmt.fields[i].class_name) {
-                    free(stmt->as.struct_stmt.fields[i].class_name);
-                }
-                if (stmt->as.struct_stmt.fields[i].type_info) {
-                    free_type_info(stmt->as.struct_stmt.fields[i].type_info);
-                }
-            }
-            if (stmt->as.struct_stmt.fields) free(stmt->as.struct_stmt.fields);
-            for (int i = 0; i < stmt->as.struct_stmt.type_param_count; i++) {
-                free(stmt->as.struct_stmt.type_params[i].name);
-                free(stmt->as.struct_stmt.type_params[i].constraint);
-                free(stmt->as.struct_stmt.type_params[i].default_class);
-            }
-            free(stmt->as.struct_stmt.type_params);
-            break;
         case STMT_ENUM:
             free(stmt->as.enum_stmt.name);
             for (int i = 0; i < stmt->as.enum_stmt.variant_count; i++) {
@@ -993,20 +974,8 @@ void free_stmt(Stmt* stmt) {
             break;
 
         case STMT_IMPL:
-            if (stmt->as.impl_stmt.target_name) free(stmt->as.impl_stmt.target_name);
-            if (stmt->as.impl_stmt.trait_name) free(stmt->as.impl_stmt.trait_name);
-            for (int i = 0; i < stmt->as.impl_stmt.method_count; i++) {
-                free_stmt(stmt->as.impl_stmt.methods[i]);
-            }
-            if (stmt->as.impl_stmt.methods) free(stmt->as.impl_stmt.methods);
-            for (int i = 0; i < stmt->as.impl_stmt.type_param_count; i++) {
-                free(stmt->as.impl_stmt.type_params[i].name);
-                if (stmt->as.impl_stmt.type_params[i].constraint)
-                    free(stmt->as.impl_stmt.type_params[i].constraint);
-                if (stmt->as.impl_stmt.type_params[i].default_class)
-                    free(stmt->as.impl_stmt.type_params[i].default_class);
-            }
-            if (stmt->as.impl_stmt.type_params) free(stmt->as.impl_stmt.type_params);
+            free(stmt->as.impl_stmt.trait_name);
+            free_stmt(stmt->as.impl_stmt.body);
             break;
     }
 
@@ -1226,21 +1195,8 @@ const char* datatype_to_string(DataType type) {
 }
 
 // ============================================================================
-// Struct/Enum/Union statement creators
+// Enum/Union statement creators
 // ============================================================================
-
-Stmt* create_struct_stmt(char* name, StructField* fields, int field_count, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
-    stmt->type = STMT_STRUCT;
-    stmt->line = line;
-    stmt->column = col;
-    stmt->as.struct_stmt.name = name;
-    stmt->as.struct_stmt.fields = fields;
-    stmt->as.struct_stmt.field_count = field_count;
-    stmt->as.struct_stmt.type_params = NULL;
-    stmt->as.struct_stmt.type_param_count = 0;
-    return stmt;
-}
 
 Stmt* create_enum_stmt(char* name, EnumVariant* variants, int variant_count, int line, int col) {
     Stmt* stmt = ALLOCATE(Stmt, 1);

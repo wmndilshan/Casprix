@@ -20,6 +20,8 @@ if(NOT DEFINED CASPRIX_EXE OR NOT DEFINED SOURCE_ROOT OR
     message(FATAL_ERROR "missing managed regression arguments")
 endif()
 cmake_policy(SET CMP0057 NEW) # if(IN_LIST)
+include("${CMAKE_CURRENT_LIST_DIR}/test_step.cmake")
+set(WORKING_DIRECTORY "${SOURCE_ROOT}")
 # The legacy backend does not release every temporary and replaced array element
 # (docs/development/current-state.md). A sanitizer build still has to report its
 # memory errors, so only leak detection is turned off for these programs.
@@ -52,41 +54,36 @@ macro(managed_shard_gate)
     endif()
 endmacro()
 
-# Checks one finished run. `tag` names the statistics line of the runtime.
-function(managed_check_run cell tag rc expect errv)
-    if(NOT "${rc}" STREQUAL "${expect}")
-        message(FATAL_ERROR "${cell} returned ${rc}, expected ${expect}:\n${errv}")
+# Checks the run of the last test_step. `tag` names the statistics line of the runtime.
+function(managed_check_run cell tag expect)
+    if(NOT "${STEP_RESULT}" STREQUAL "${expect}")
+        message(FATAL_ERROR "${cell} did not return ${expect}\n${STEP_REPORT}")
     endif()
-    if(errv MATCHES "unreclaimed=[1-9]")
-        message(FATAL_ERROR "${cell} leaked managed objects:\n${errv}")
+    if(STEP_ERR MATCHES "unreclaimed=[1-9]")
+        message(FATAL_ERROR "${cell} leaked managed objects\n${STEP_REPORT}")
     endif()
     if(tag STREQUAL "CVM_ARC_STATS" AND
-       NOT errv MATCHES "CVM_ARC_STATS live_objects=0 .*unreclaimed=0")
-        message(FATAL_ERROR "${cell} reported no clean statistics:\n${errv}")
+       NOT STEP_ERR MATCHES "CVM_ARC_STATS live_objects=0 .*unreclaimed=0")
+        message(FATAL_ERROR "${cell} reported no clean statistics\n${STEP_REPORT}")
     endif()
-    if(errv MATCHES "LeakSanitizer|detected memory leaks|AddressSanitizer")
-        message(FATAL_ERROR "${cell} reported a sanitizer error:\n${errv}")
+    if(STEP_ERR MATCHES "LeakSanitizer|detected memory leaks|AddressSanitizer")
+        message(FATAL_ERROR "${cell} reported a sanitizer error\n${STEP_REPORT}")
     endif()
 endfunction()
 
 # Compiles with the given compiler flags (ARGN), runs, and checks one native cell.
 function(managed_native_cell cell base input expect spill)
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_DIRECT_SPILL_ALL=${spill}"
-            "${CASPRIX_EXE}" ${ARGN} -o "${base}" "${input}"
-        WORKING_DIRECTORY "${SOURCE_ROOT}"
-        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 180)
-    if(NOT rc EQUAL 0)
-        message(FATAL_ERROR "${cell} failed to compile (${rc}):\n${errv}\n${outv}")
+    test_step(180 "${CMAKE_COMMAND}" -E env "CASPRIX_DIRECT_SPILL_ALL=${spill}"
+        "${CASPRIX_EXE}" ${ARGN} -o "${base}" "${input}")
+    if(NOT "${STEP_RESULT}" STREQUAL "0")
+        message(FATAL_ERROR "${cell} failed to compile\n${STEP_REPORT}")
     endif()
     set(run_env "CASPRIX_NATIVE_ARC_STATS=1")
     if("--legacy-backend" IN_LIST ARGN)
         list(APPEND run_env "${LEGACY_RUN_ENV}")
     endif()
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${run_env}
-            "${base}${EXE_SUFFIX}"
-        WORKING_DIRECTORY "${SOURCE_ROOT}"
-        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
-    managed_check_run("${cell}" NATIVE_ARC_STATS "${rc}" "${expect}" "${errv}")
+    test_step(30 "${CMAKE_COMMAND}" -E env ${run_env} "${base}${EXE_SUFFIX}")
+    managed_check_run("${cell}" NATIVE_ARC_STATS "${expect}")
 endfunction()
 
 function(managed_case name source expect)
@@ -95,11 +92,9 @@ function(managed_case name source expect)
     file(WRITE "${input}" "${source}\n")
     foreach(level IN ITEMS 0 2)
         set(opt "--opt-level=${level}")
-        execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_CVM_ARC_STATS=1"
-                "${CASPRIX_EXE}" --execute ${opt} "${input}"
-            WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
-        managed_check_run("${name} CVM O${level}" CVM_ARC_STATS "${rc}" "${expect}" "${errv}")
+        test_step(60 "${CMAKE_COMMAND}" -E env "CASPRIX_CVM_ARC_STATS=1"
+            "${CASPRIX_EXE}" --execute ${opt} "${input}")
+        managed_check_run("${name} CVM O${level}" CVM_ARC_STATS "${expect}")
 
         set(base "${OUTPUT_DIR}/${name}_o${level}")
         managed_native_cell("${name} --native O${level}" "${base}_native" "${input}"
@@ -244,20 +239,22 @@ function(managed_trap name source expect_regex)
     execute_process(COMMAND "${CASPRIX_EXE}" --execute -O0 "${input}"
         WORKING_DIRECTORY "${SOURCE_ROOT}"
         RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
-    if(NOT errv MATCHES "${expect_regex}")
+    if(rc EQUAL 0 OR NOT "${outv}${errv}" MATCHES "${expect_regex}")
         message(FATAL_ERROR "${name} CVM did not report '${expect_regex}' (rc=${rc}):\n${errv}\n${outv}")
     endif()
-    set(base "${OUTPUT_DIR}/${name}_direct")
-    execute_process(COMMAND "${CASPRIX_EXE}" --mir-native-direct -O0 -o "${base}" "${input}"
-        WORKING_DIRECTORY "${SOURCE_ROOT}"
-        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 120)
-    if(NOT rc EQUAL 0)
-        message(FATAL_ERROR "${name} direct compile failed (${rc}):\n${errv}\n${outv}")
-    endif()
-    execute_process(COMMAND "${base}${EXE_SUFFIX}"
-        WORKING_DIRECTORY "${SOURCE_ROOT}"
-        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
-    if(rc EQUAL 0 OR NOT errv MATCHES "${expect_regex}")
-        message(FATAL_ERROR "${name} direct did not abort with '${expect_regex}' (rc=${rc}):\n${errv}\n${outv}")
-    endif()
+    foreach(mode IN ITEMS --native --mir-native-direct)
+        set(base "${OUTPUT_DIR}/${name}${mode}")
+        execute_process(COMMAND "${CASPRIX_EXE}" ${mode} -O0 -o "${base}" "${input}"
+            WORKING_DIRECTORY "${SOURCE_ROOT}"
+            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 120)
+        if(NOT rc EQUAL 0)
+            message(FATAL_ERROR "${name} ${mode} compile failed (${rc}):\n${errv}\n${outv}")
+        endif()
+        execute_process(COMMAND "${base}${EXE_SUFFIX}"
+            WORKING_DIRECTORY "${SOURCE_ROOT}"
+            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
+        if(rc EQUAL 0 OR NOT "${outv}${errv}" MATCHES "${expect_regex}")
+            message(FATAL_ERROR "${name} ${mode} did not abort with '${expect_regex}' (rc=${rc}):\n${errv}\n${outv}")
+        endif()
+    endforeach()
 endfunction()

@@ -121,6 +121,19 @@ static void constructor_label(char* buf, size_t buflen,
     }
 }
 
+/* Fields start as zero. Those with an initializer get it before the
+ * constructor runs, base classes first. */
+static void emit_field_defaults(AssemblyGenerator* gen, const ClassSymbol* class_sym, int object) {
+    int stack_adj = ABI_SHADOW_SPACE > 0 ? ABI_SHADOW_SPACE : 16;
+    if (!class_sym) return;
+    emit_field_defaults(gen, class_sym->parent, object);
+    if (!class_own_method(class_sym, FIELD_DEFAULTS_METHOD)) return;
+    emit_asm(gen, "    mov %s, [rbp - %d]\n", ABI_I_REGS[0], object);
+    emit_asm(gen, "    sub rsp, %d\n", stack_adj);
+    emit_asm(gen, "    call %s_%s\n", class_sym->name, FIELD_DEFAULTS_METHOD);
+    emit_asm(gen, "    add rsp, %d\n", stack_adj);
+}
+
 static MethodSymbol* find_constructor_symbol(ClassSymbol* class_sym) {
     if (!class_sym) return NULL;
 
@@ -883,7 +896,6 @@ static void collect_strings_from_stmt(AssemblyGenerator* gen, Stmt* stmt) {
         case STMT_EXTERN:
             // Extern declarations don't have Casprix expressions to collect strings from
             break;
-        case STMT_STRUCT:
         case STMT_ENUM:
         case STMT_UNION:
             // Type declarations don't have string literals to collect
@@ -929,10 +941,6 @@ static void collect_strings_from_stmt(AssemblyGenerator* gen, Stmt* stmt) {
             break;
 
         case STMT_IMPL:
-            /* Walk method bodies to collect strings */
-            for (int i = 0; i < stmt->as.impl_stmt.method_count; i++) {
-                collect_strings_from_stmt(gen, stmt->as.impl_stmt.methods[i]);
-            }
             break;
     }
 }
@@ -1838,7 +1846,6 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                 }
             }
 
-            // Fields are already zero-initialized by arc_alloc_full
 
             /* Save object pointer in a frame slot — avoids clobbering callee-saved
                registers (r14/r15) without a matching prologue push. */
@@ -1846,6 +1853,7 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
             snprintf(new_this_name, sizeof(new_this_name), "__cpx_new_this_%p", (void*)expr);
             int new_this_off = alloc_local(gen, new_this_name);
             emit_asm(gen, "    mov [rbp - %d], rax  ; save new object ptr\n", new_this_off);
+            emit_field_defaults(gen, class_sym, new_this_off);
 
             CallArea area = call_area_begin(gen, 1, new_expr->arg_count);
             call_area_args(gen, &area, 1, new_expr->arguments, new_expr->arg_count,
@@ -3155,7 +3163,6 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
         case STMT_EXTERN:
             // Extern declarations are handled in generate_assembly (extern emission)
             break;
-        case STMT_STRUCT:
         case STMT_ENUM:
         case STMT_UNION:
             // Type declarations are compile-time only, no runtime code generated
@@ -3340,10 +3347,6 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
             break;
 
         case STMT_IMPL:
-            /* Impl blocks: generate each method as a standalone function */
-            for (int i = 0; i < stmt->as.impl_stmt.method_count; i++) {
-                generate_asm_stmt(gen, stmt->as.impl_stmt.methods[i], symbols);
-            }
             break;
     }
 }

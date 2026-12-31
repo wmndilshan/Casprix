@@ -81,23 +81,28 @@ bool mir_lower_expr_heap_array_elem_type(MirLowerCtx* ctx, Expr* expr, DataType*
     return false;
 }
 
-MirType* mir_lower_heap_array_data_ptr_type(MirLowerCtx* ctx, Expr* arr_expr,
-                                            DataType fallback_dt, const char* class_name) {
-    DataType elem_dt = fallback_dt;
-    if (mir_lower_expr_heap_array_elem_type(ctx, arr_expr, &elem_dt) &&
-        mir_lower_scalar_elem_type(elem_dt)) {
+/* The type of a pointer to the elements of an array or slice, or NULL when the
+ * element type does not say how far apart they are. */
+MirType* mir_lower_elem_ptr_type(MirLowerCtx* ctx, DataType elem_dt, const char* class_name) {
+    if (mir_lower_scalar_elem_type(elem_dt))
         return mir_type_ptr(ctx->module, mir_lower_type(ctx, elem_dt));
-    }
     if (elem_dt == TYPE_CLASS && mir_lower_is_enum(ctx, class_name))
         return mir_type_ptr(ctx->module, mir_type_i64(ctx->module));
     /* Say that managed elements are pointers. The array may come from anywhere,
      * so a backend cannot find the stride by looking for its allocation. */
     if (mir_lower_type_is_arc_class(ctx, elem_dt, NULL))
         return mir_type_ptr(ctx->module, mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
-    if (mir_lower_scalar_elem_type(fallback_dt)) {
-        return mir_type_ptr(ctx->module, mir_lower_type(ctx, fallback_dt));
-    }
-    return mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
+    return NULL;
+}
+
+MirType* mir_lower_heap_array_data_ptr_type(MirLowerCtx* ctx, Expr* arr_expr,
+                                            DataType fallback_dt, const char* class_name) {
+    DataType elem_dt = fallback_dt;
+    MirType* type;
+    (void)mir_lower_expr_heap_array_elem_type(ctx, arr_expr, &elem_dt);
+    type = mir_lower_elem_ptr_type(ctx, elem_dt, class_name);
+    if (!type) type = mir_lower_elem_ptr_type(ctx, fallback_dt, class_name);
+    return type ? type : mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
 }
 
 static void emit_array_bounds_check(MirLowerCtx* ctx, MirValueId base, MirValueId index) {
@@ -394,7 +399,7 @@ MirValueId mir_lower_array_literal(MirLowerCtx* ctx, Expr* expr) {
             !mir_lower_expr_transfers_fresh_arc(ctx, elem)) {
             mir_build_arc_retain(&ctx->builder, val);
         } else if (!is_managed && mir_lower_scalar_elem_type(elem_dt)) {
-            val = mir_lower_coerce_int_width(ctx, val, elem_mir_ty);
+            val = mir_lower_coerce(ctx, val, elem_mir_ty);
         }
         mir_build_store(&ctx->builder, ptr, val);
     }
@@ -417,7 +422,7 @@ void mir_lower_static_array_store(MirLowerCtx* ctx, MirValueId slot,
                 mir_lower_error(ctx, "stack arrays of managed values are not supported");
                 return;
             }
-            MirValueId v = mir_lower_coerce_int_width(ctx, mir_lower_expr(ctx, elem), elem_ty);
+            MirValueId v = mir_lower_coerce(ctx, mir_lower_expr(ctx, elem), elem_ty);
             MirValueId at = mir_build_const_int(&ctx->builder, i, i64_ty);
             mir_build_store(&ctx->builder,
                             mir_build_get_elem_ptr(&ctx->builder, slot, at), v);

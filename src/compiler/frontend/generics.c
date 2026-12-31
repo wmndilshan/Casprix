@@ -1,4 +1,5 @@
 #include "compiler/frontend/generics.h"
+#include "support/error.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -111,6 +112,7 @@ void generics_add_template(const char* name, bool is_class, const TypeParam* par
     entry->column = first->column;
     entry->decl_line = line;
     entry->decl_column = column;
+    entry->file = report_file();
 }
 
 const GenericTemplate* generics_find_template(const char* name) {

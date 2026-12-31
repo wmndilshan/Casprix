@@ -51,8 +51,8 @@ This matrix defines parser/type-checker acceptance criteria for core syntax gove
 
 | Case | Sample | Class | Notes |
 |---|---|---|---|
-| Public decl | `public func f() -> void {}` | A | Canonical |
-| Private decl | `private func f() -> void {}` | A | Canonical |
+| Public decl | `public func f() -> void {}` | A | Canonical; the same as without `public` at the top level |
+| Private decl | `private func f() -> void {}` | A | Class members only; rejected at the top level |
 | Module import | `import "std/io";` | A | Canonical |
 | Alias import | `import "math/linear" as ml;` | A | Qualified imported function calls use the alias |
 | Internal visibility | `internal func f() {}` | C | Not in v1 core |
@@ -127,7 +127,7 @@ This matrix defines parser/type-checker acceptance criteria for core syntax gove
 | Case | Sample | Class | Notes |
 |---|---|---|---|
 | Built-in arithmetic | `a + b * c` | A | Canonical precedence |
-| Trait-based overload | `impl Add for Vec2 { ... }` | A | Canonical |
+| Trait-based overload | `impl Add for Vec2 { ... }` | C | The methods can be called by name; operators take built-in types only |
 | New operator token | `operator <=>` | C | Not in v1 |
 | Width-explicit literal | `42u64`, `1.0f32` | A | Canonical |
 

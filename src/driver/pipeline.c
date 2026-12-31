@@ -263,12 +263,10 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
                     IncludeStmt* incl = &ctx.statements[i]->as.include;
                     CPX_INFO("Found include/import: %s", incl->module_name);
                     native_link_needs_module(&g_link_needs, incl->module_name);
-                    Module* mod = load_module(&ctx.module_registry, incl->module_name, (void*)source_path);
+                    Module* mod = load_include(&ctx.module_registry, ctx.statements[i], source_path);
                     if (mod) {
                         modules_loaded++;
                         CPX_INFO("Successfully loaded module: %s", incl->module_name);
-                    } else if (!incl->is_import) {
-                        CPX_WARN("Module not found: %s", incl->module_name);
                     }
                 }
             }

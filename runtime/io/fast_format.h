@@ -20,6 +20,8 @@ void cpx_fmt_append_cstr(CpxFmtBuffer* b, const char* s);
 void cpx_fmt_append_u64(CpxFmtBuffer* b, uint64_t v);
 void cpx_fmt_append_i64(CpxFmtBuffer* b, int64_t v);
 void cpx_fmt_append_hex_u64(CpxFmtBuffer* b, uint64_t v, bool with_prefix);
+/* Room for any double with six decimals: sign, 309 digits, point, end. */
+#define CPX_FMT_F64_MAX 320
 void cpx_fmt_append_f64_6(CpxFmtBuffer* b, double v);
 
 /* Tiny formatter for diagnostics: supports %s %d %i %u %x %p %% */

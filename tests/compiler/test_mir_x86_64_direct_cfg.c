@@ -35,9 +35,9 @@
 #ifndef CC_EXE
 #define CC_EXE "gcc"
 #endif
-#ifndef CFG_OUT_DIR
-#define CFG_OUT_DIR "mir_direct_cfg"
-#endif
+#define CFG_OUT_DIR CFG_OUT_BASE "/cfg" /* the tests run at the same time */
+
+#include "test_process.h"
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -50,29 +50,6 @@
 
 static int passes;
 static int failures;
-
-#ifdef _WIN32
-static int win_run(const char* exe, char* cmdline) {
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    DWORD code = 1;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    if (!CreateProcessA(exe, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
-        return -1;
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    return (int)code;
-}
-#else
-static int command_status(const char* cmd) {
-    int rc = system(cmd);
-    if (rc < 0) return -1;
-    return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
-}
-#endif
 
 static char* capture(FILE* diag) {
     char* text;
@@ -110,31 +87,13 @@ static int execute_module(const char* name, MirModule* module, int expected) {
         return -1;
     }
     passes++;
-#ifdef _WIN32
     snprintf(cmd, sizeof(cmd), "\"%s\" -f %s \"%s\" -o \"%s\"",
              NASM_EXE, NASM_FORMAT, asm_path, obj_path);
-    rc = win_run(NASM_EXE, cmd);
-#else
-    snprintf(cmd, sizeof(cmd), "\"%s\" -f %s \"%s\" -o \"%s\"",
-             NASM_EXE, NASM_FORMAT, asm_path, obj_path);
-    rc = command_status(cmd);
-#endif
-    CHECK(rc == 0);
-#ifdef _WIN32
+    CHECK(run_tool(NASM_EXE, cmd) == 0);
     snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\" -o \"%s\"", CC_EXE, obj_path, exe_path);
-    rc = win_run(CC_EXE, cmd);
-#else
-    snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\" -o \"%s\"", CC_EXE, obj_path, exe_path);
-    rc = command_status(cmd);
-#endif
-    CHECK(rc == 0);
-#ifdef _WIN32
-    snprintf(cmd, sizeof(cmd), "\"%s\"", exe_path);
-    rc = win_run(exe_path, cmd);
-#else
-    snprintf(cmd, sizeof(cmd), "\"%s\"", exe_path);
-    rc = command_status(cmd);
-#endif
+    CHECK(run_tool(CC_EXE, cmd) == 0);
+    snprintf(cmd, sizeof(cmd), "%s/program.out", CFG_OUT_DIR);
+    rc = run_captured(exe_path, cmd, cmd);
     if (rc != expected) {
         fprintf(stderr, "FAIL %s returned %d, expected %d\n", name, rc, expected);
         failures++;
