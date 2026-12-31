@@ -37,9 +37,9 @@
 #ifndef CC_EXE
 #define CC_EXE "gcc"
 #endif
-#ifndef CFG_OUT_DIR
-#define CFG_OUT_DIR "mir_direct_cfg"
-#endif
+#define CFG_OUT_DIR CFG_OUT_BASE "/int" /* the tests run at the same time */
+
+#include "test_process.h"
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -54,117 +54,6 @@ static int passes;
 static int failures;
 static int value_cells;
 static int fail_cells;
-static char* read_text(const char* path);
-
-#ifdef _WIN32
-static int win_run(const char* exe, char* cmdline) {
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    SECURITY_ATTRIBUTES sa;
-    HANDLE ho, he;
-    DWORD code = 1;
-    DWORD wait;
-    char out_path[MAX_PATH];
-    char err_path[MAX_PATH];
-    char* err_text;
-    memset(&sa, 0, sizeof(sa));
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    snprintf(out_path, sizeof(out_path), "%s/win_run_%lu.out", CFG_OUT_DIR, (unsigned long)GetCurrentProcessId());
-    snprintf(err_path, sizeof(err_path), "%s/win_run_%lu.err", CFG_OUT_DIR, (unsigned long)GetCurrentProcessId());
-    ho = CreateFileA(out_path, GENERIC_WRITE, FILE_SHARE_READ, &sa,
-                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    he = CreateFileA(err_path, GENERIC_WRITE, FILE_SHARE_READ, &sa,
-                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    if (ho != INVALID_HANDLE_VALUE && he != INVALID_HANDLE_VALUE) {
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        si.hStdOutput = ho;
-        si.hStdError = he;
-    }
-    if (!CreateProcessA(exe, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-        DWORD create_error = GetLastError();
-        if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
-        if (he != INVALID_HANDLE_VALUE) CloseHandle(he);
-        fprintf(stderr, "win_run CreateProcess failed exe=%s error=%lu cmd=%s\n",
-                exe, (unsigned long)create_error, cmdline);
-        return -1;
-    }
-    wait = WaitForSingleObject(pi.hProcess, 30000);
-    if (wait == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 258);
-        WaitForSingleObject(pi.hProcess, 5000);
-        fprintf(stderr, "win_run timeout exe=%s cmd=%s\n", exe, cmdline);
-    }
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
-    if (he != INVALID_HANDLE_VALUE) CloseHandle(he);
-    if (code != 0) {
-        err_text = read_text(err_path);
-        fprintf(stderr, "win_run failed exe=%s rc=%lu wait=%lu cmd=%s stderr=%s\n",
-                exe, (unsigned long)code, (unsigned long)wait, cmdline,
-                err_text ? err_text : "");
-        free(err_text);
-    }
-    return (int)code;
-}
-
-static int run_captured(const char* exe, const char* out_path, const char* err_path) {
-    SECURITY_ATTRIBUTES sa;
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    HANDLE ho, he;
-    char cmd[1200];
-    DWORD code = 1;
-    memset(&sa, 0, sizeof(sa));
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    ho = CreateFileA(out_path, GENERIC_WRITE, FILE_SHARE_READ, &sa,
-                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    he = CreateFileA(err_path, GENERIC_WRITE, FILE_SHARE_READ, &sa,
-                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (ho == INVALID_HANDLE_VALUE || he == INVALID_HANDLE_VALUE) {
-        if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
-        if (he != INVALID_HANDLE_VALUE) CloseHandle(he);
-        return -1;
-    }
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = ho;
-    si.hStdError = he;
-    snprintf(cmd, sizeof(cmd), "\"%s\"", exe);
-    if (!CreateProcessA(exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-        CloseHandle(ho);
-        CloseHandle(he);
-        return -1;
-    }
-    WaitForSingleObject(pi.hProcess, 30000);
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    CloseHandle(ho);
-    CloseHandle(he);
-    return (int)code;
-}
-#else
-static int command_status(const char* cmd) {
-    int rc = system(cmd);
-    if (rc < 0) return -1;
-    if (WIFSIGNALED(rc)) return 128 + WTERMSIG(rc);
-    return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
-}
-static int run_captured(const char* exe, const char* out_path, const char* err_path) {
-    char cmd[1600];
-    snprintf(cmd, sizeof(cmd), "\"%s\" > \"%s\" 2> \"%s\"", exe, out_path, err_path);
-    return command_status(cmd);
-}
-#endif
 
 static char* read_text(const char* path) {
     FILE* file = fopen(path, "rb");
@@ -191,11 +80,7 @@ static int assemble(const char* asm_path, const char* obj_path) {
     char cmd[1600];
     snprintf(cmd, sizeof(cmd), "\"%s\" -f %s \"%s\" -o \"%s\"",
              NASM_EXE, NASM_FORMAT, asm_path, obj_path);
-#ifdef _WIN32
-    return win_run(NASM_EXE, cmd);
-#else
-    return command_status(cmd);
-#endif
+    return run_tool(NASM_EXE, cmd);
 }
 
 static int link_objs(const char* obj, const char* extra, const char* exe_path) {
@@ -205,11 +90,7 @@ static int link_objs(const char* obj, const char* extra, const char* exe_path) {
      * PC-relative extern calls in that helper. */
     snprintf(cmd, sizeof(cmd), "\"%s\" -no-pie %s\"%s\" -o \"%s\"",
              CC_EXE, extra ? extra : "", obj, exe_path);
-#ifdef _WIN32
-    return win_run(CC_EXE, cmd);
-#else
-    return command_status(cmd);
-#endif
+    return run_tool(CC_EXE, cmd);
 }
 
 static uint64_t canon(uint64_t bits, unsigned width, int is_signed) {

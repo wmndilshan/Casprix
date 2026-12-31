@@ -38,7 +38,7 @@ MirValueId mir_lower_strbuf_constructor(MirLowerCtx* ctx, Expr* expr) {
         return strbuf_call(ctx, "casprix_native_strbuf_new", ptr, NULL, 0);
     arg = mir_lower_expr(ctx, call->arguments[0]);
     if (strcmp(name, "strbuf_with_cap") == 0) {
-        arg = mir_lower_widen_integer(ctx, arg, call->arguments[0]->data_type, TYPE_I64);
+        arg = mir_lower_implicit_convert(ctx, arg, call->arguments[0]->data_type, TYPE_I64);
         return strbuf_call(ctx, "casprix_native_strbuf_with_cap", ptr, &arg, 1);
     }
     result = strbuf_call(ctx, "casprix_native_strbuf_from_cstr", ptr, &arg, 1);

@@ -15,4 +15,10 @@ void sema_register_class(SemanticAnalyzer* analyzer, Stmt** statements, int coun
  * caller can use. Reports every method that does not. */
 void sema_check_overrides(SymbolTable* symbols, ClassSymbol* class_sym, const Stmt* stmt);
 
+/* Moves the methods and the trait of each impl block into its class. */
+void sema_attach_impls(Stmt** statements, int count);
+
+/* The class must have the methods of the traits that it implements. */
+void sema_check_traits(SymbolTable* symbols, ClassSymbol* class_sym, const Stmt* stmt);
+
 #endif

@@ -258,9 +258,9 @@ void mir_lower_for_in(MirLowerCtx* ctx, Stmt* stmt) {
     MirValueId var_ptr = mir_build_alloca(&ctx->builder, var_type);
     MirValueId end_ptr = mir_build_alloca(&ctx->builder, int_type);
     mir_build_store(&ctx->builder, counter_ptr,
-        mir_lower_coerce_int_width(ctx, mir_lower_expr(ctx, range->left), int_type));
+        mir_lower_coerce(ctx, mir_lower_expr(ctx, range->left), int_type));
     mir_build_store(&ctx->builder, end_ptr,
-        mir_lower_coerce_int_width(ctx, mir_lower_expr(ctx, range->right), int_type));
+        mir_lower_coerce(ctx, mir_lower_expr(ctx, range->right), int_type));
 
     MirBlock* cond_bb = mir_function_add_block(ctx->builder.func, "range.cond");
     MirBlock* body_bb = mir_function_add_block(ctx->builder.func, "range.body");
@@ -280,7 +280,7 @@ void mir_lower_for_in(MirLowerCtx* ctx, Stmt* stmt) {
     mir_build_condbr(&ctx->builder, cond, body_bb, exit_bb);
 
     mir_builder_set_block(&ctx->builder, body_bb);
-    mir_build_store(&ctx->builder, var_ptr, mir_lower_coerce_int_width(ctx, current, var_type));
+    mir_build_store(&ctx->builder, var_ptr, mir_lower_coerce(ctx, current, var_type));
     mir_lower_var_set(ctx, f->var_name, var_ptr, var_type);
     mir_lower_stmt(ctx, f->body);
     ctx->var_map_count = outer_vars;
@@ -324,20 +324,26 @@ void mir_lower_match(MirLowerCtx* ctx, Stmt* stmt) {
                 (arm->pattern->as.binary.operator == TOKEN_RANGE ||
                  arm->pattern->as.binary.operator == TOKEN_RANGE_INCLUSIVE)) {
                 BinaryExpr* range = &arm->pattern->as.binary;
+                MirValueId value = subject;
                 MirValueId lower = mir_lower_expr(ctx, range->left);
-                MirValueId above_lower = mir_build_cmp_ge(&ctx->builder, subject, lower);
+                mir_lower_common_type(ctx, &value, &lower);
+                MirValueId above_lower = mir_build_cmp_ge(&ctx->builder, value, lower);
                 MirBlock* upper_test = mir_function_add_block(
                     ctx->builder.func, "match.range.upper");
                 mir_build_condbr(&ctx->builder, above_lower, upper_test, next_test);
                 mir_builder_set_block(&ctx->builder, upper_test);
                 MirValueId upper = mir_lower_expr(ctx, range->right);
+                value = subject;
+                mir_lower_common_type(ctx, &value, &upper);
                 MirValueId below_upper = range->operator == TOKEN_RANGE_INCLUSIVE
-                    ? mir_build_cmp_le(&ctx->builder, subject, upper)
-                    : mir_build_cmp_lt(&ctx->builder, subject, upper);
+                    ? mir_build_cmp_le(&ctx->builder, value, upper)
+                    : mir_build_cmp_lt(&ctx->builder, value, upper);
                 mir_build_condbr(&ctx->builder, below_upper, arm_bb, next_test);
             } else {
                 MirValueId pat_val = mir_lower_expr(ctx, arm->pattern);
-                MirValueId cond = mir_build_cmp_eq(&ctx->builder, subject, pat_val);
+                MirValueId value = subject;
+                mir_lower_common_type(ctx, &value, &pat_val);
+                MirValueId cond = mir_build_cmp_eq(&ctx->builder, value, pat_val);
                 mir_build_condbr(&ctx->builder, cond, arm_bb, next_test);
             }
         }

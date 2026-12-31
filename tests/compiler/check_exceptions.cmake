@@ -6,11 +6,10 @@
 include("${CMAKE_CURRENT_LIST_DIR}/managed_harness.cmake")
 
 function(exception_run cell tag expect output error)
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${ARGN}
-        WORKING_DIRECTORY "${SOURCE_ROOT}"
-        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
-    managed_check_run("${cell}" ${tag} "${rc}" "${expect}" "${errv}")
-    string(REPLACE "\r" "" outv "${outv}")
+    test_step(60 "${CMAKE_COMMAND}" -E env ${ARGN})
+    managed_check_run("${cell}" ${tag} "${expect}")
+    set(errv "${STEP_ERR}")
+    string(REPLACE "\r" "" outv "${STEP_OUT}")
     string(REGEX REPLACE "  Prepared MIR:[^\n]*\n" "" outv "${outv}")
     string(REPLACE "\n" "," outv "${outv}")
     string(REGEX REPLACE ",$" "" outv "${outv}")

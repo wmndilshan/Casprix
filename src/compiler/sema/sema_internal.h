@@ -118,14 +118,11 @@ bool sema_declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param);
 void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_extern_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
-void sema_preregister_struct(SemanticAnalyzer* analyzer, Stmt* stmt);
-void sema_analyze_struct_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_preregister_enum(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_enum_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_preregister_union(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_union_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_preregister_trait(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_trait_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
-void sema_analyze_impl_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 
 #endif

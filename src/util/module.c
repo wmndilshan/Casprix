@@ -6,6 +6,7 @@
 #include "compiler/frontend/parser.h"
 #include "compiler/frontend/lexer.h"
 #include "compiler/sema/semantic.h"
+#include "support/diagnostic.h"
 #include "support/error.h"
 #include "support/log.h"
 #include <string.h>
@@ -271,6 +272,18 @@ static char* resolve_module_path(const char* module_name, const char* anchor_pat
     return NULL;
 }
 
+Module* load_include(ModuleRegistry* registry, const Stmt* stmt, const char* from) {
+    const char* name = stmt->as.include.module_name;
+    Module* mod = name ? load_module(registry, name, (void*)from) : NULL;
+    if (!mod && !had_error) {
+        const int file = report_file();
+        report_set_file(stmt->file);
+        report_error_at(stmt->line, stmt->column, "Cannot find module '%s'", name ? name : "");
+        report_set_file(file);
+    }
+    return mod;
+}
+
 Module* load_module(ModuleRegistry* registry, const char* module_name, void* unused) {
     (void)unused;  // Deprecated parameter
 
@@ -316,6 +329,9 @@ Module* load_module(ModuleRegistry* registry, const char* module_name, void* unu
     }
 
     // Parse module
+    const int importing_file = report_file();
+    report_set_file(source_map_add_file(&g_diag.source_map, module_path, source,
+                                        (uint32_t)strlen(source)));
     Lexer lexer;
     init_lexer(&lexer, source);
 
@@ -325,6 +341,7 @@ Module* load_module(ModuleRegistry* registry, const char* module_name, void* unu
     int stmt_count;
     Stmt** statements = parse(&parser, &stmt_count);
     parser_destroy(&parser);
+    report_set_file(importing_file);
 
     if (had_error) {
         CPX_LOG(CPX_LOG_ERROR, CPX_LOG_CAT_PARSER, "Failed to parse module: %s", module_name);
@@ -360,10 +377,7 @@ Module* load_module(ModuleRegistry* registry, const char* module_name, void* unu
     char* import_anchor = cpx_strdup(mod->path);
     for (int i = 0; i < stmt_count; i++) {
         if (statements[i] && statements[i]->type == STMT_INCLUDE) {
-            IncludeStmt* incl = &statements[i]->as.include;
-            if (incl->module_name) {
-                load_module(registry, incl->module_name, import_anchor);
-            }
+            load_include(registry, statements[i], import_anchor);
         }
     }
     free(import_anchor);

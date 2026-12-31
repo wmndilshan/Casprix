@@ -379,7 +379,7 @@ static void c_emit_integer_binary(CBackendData* data, MirInst* inst, char op) {
     unsigned width = c_integer_width(inst->type);
     bool is_signed = c_integer_is_signed(inst->type);
     bool arithmetic_signed = is_signed && inst->opcode != MIR_USHR;
-    bool count_signed = c_integer_is_signed(rhs_type);
+    const char* helper = op == '<' || op == '>' ? "cpx_int_shift" : "cpx_int_binary";
     char suffix[32];
     if (is_signed) snprintf(suffix, sizeof(suffix), ", %u)", width);
     else suffix[0] = '\0';
@@ -393,14 +393,13 @@ static void c_emit_integer_binary(CBackendData* data, MirInst* inst, char op) {
         fprintf(data->out, "));\n");
         return;
     }
-    if (is_signed) fprintf(data->out, "(%s)cpx_int_signed_value(cpx_int_binary((uint64_t)(", type_buf);
-    else fprintf(data->out, "(%s)cpx_int_binary((uint64_t)(", type_buf);
+    if (is_signed) fprintf(data->out, "(%s)cpx_int_signed_value(%s((uint64_t)(", type_buf, helper);
+    else fprintf(data->out, "(%s)%s((uint64_t)(", type_buf, helper);
     c_emit_value(data->out, data->current_func, inst->as.binary.lhs, lhs_type);
     fprintf(data->out, "), (uint64_t)(");
     c_emit_value(data->out, data->current_func, inst->as.binary.rhs, rhs_type);
-    fprintf(data->out, "), %u, %s, %s, '%c')%s;\n",
-            width, arithmetic_signed ? "true" : "false",
-            count_signed ? "true" : "false", op, suffix);
+    fprintf(data->out, "), %u, %s, '%c')%s;\n",
+            width, arithmetic_signed ? "true" : "false", op, suffix);
 }
 
 static void c_emit_integer_unary(CBackendData* data, MirInst* inst, char op) {
@@ -504,7 +503,7 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
     fprintf(data->out,
         "static void cpx_arithmetic_fail(const char* why) { fprintf(stderr, \"Casprix arithmetic failure: %%s\\n\", why); abort(); }\n"
         "static uint64_t cpx_int_mask(unsigned w) { return w == 64 ? UINT64_MAX : ((UINT64_C(1) << w) - 1); }\n"
-        "static uint64_t cpx_int_binary(uint64_t a, uint64_t b, unsigned w, bool s, bool cs, char op) {\n"
+        "static uint64_t cpx_int_binary(uint64_t a, uint64_t b, unsigned w, bool s, char op) {\n"
         "    uint64_t m = cpx_int_mask(w), sign = UINT64_C(1) << (w - 1); a &= m; b &= m;\n"
         "    switch (op) {\n"
         "    case '/': case '%%': {\n"
@@ -515,15 +514,15 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
         "        uint64_t am = an ? (UINT64_C(0) - a) & m : a, bm = bn ? (UINT64_C(0) - b) & m : b;\n"
         "        uint64_t q = op == '/' ? am / bm : am %% bm; bool neg = op == '/' ? (an != bn) : an;\n"
         "        return (neg ? UINT64_C(0) - q : q) & m; }\n"
-        "    case '<': case '>': {\n"
-        "        if (op == '<') {\n"
-        "            if ((b & (cs ? (UINT64_C(1) << 63) : 0)) || b >= w) cpx_arithmetic_fail(\"invalid shift count\");\n"
-        "            return (a << (unsigned)b) & m;\n"
-        "        }\n"
-        "        if ((b & (cs ? (UINT64_C(1) << 63) : 0)) || b >= w) cpx_arithmetic_fail(\"invalid shift count\");\n"
-        "        if (!s || !(a & sign) || b == 0) return a >> (unsigned)b;\n"
-        "        return ((a >> (unsigned)b) | (m ^ (m >> (unsigned)b))) & m; }\n"
         "    default: cpx_arithmetic_fail(\"unsupported integer operation\"); return 0; }\n"
+        "}\n"
+        /* The count has its own width, so all of it is checked. */
+        "static uint64_t cpx_int_shift(uint64_t a, uint64_t b, unsigned w, bool s, char op) {\n"
+        "    uint64_t m = cpx_int_mask(w); a &= m;\n"
+        "    if (b >= w) cpx_arithmetic_fail(\"invalid shift count\");\n"
+        "    if (op == '<') return (a << (unsigned)b) & m;\n"
+        "    if (!s || !(a >> (w - 1)) || b == 0) return a >> (unsigned)b;\n"
+        "    return (a >> (unsigned)b) | (m ^ (m >> (unsigned)b));\n"
         "}\n"
         "static int64_t cpx_int_signed_value(uint64_t a, unsigned w) { uint64_t m = cpx_int_mask(w), sign = UINT64_C(1) << (w - 1); a &= m; return (a & sign) ? -1 - (int64_t)(m - a) : (int64_t)a; }\n"
         "\n");

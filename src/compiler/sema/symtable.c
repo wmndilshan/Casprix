@@ -22,9 +22,6 @@ void free_symbol_table(SymbolTable* table) {
         if (table->symbols[i]->param_ownerships) {
             free(table->symbols[i]->param_ownerships);
         }
-        if (table->symbols[i]->param_elem_types) {
-            free(table->symbols[i]->param_elem_types);
-        }
         if (table->symbols[i]->closure_capture_types) {
             free(table->symbols[i]->closure_capture_types);
         }
@@ -118,7 +115,6 @@ bool add_symbol(SymbolTable* table, const char* name, SymbolKind kind,
     symbol->array_len = 0;
     symbol->param_types = NULL;
     symbol->param_ownerships = NULL;
-    symbol->param_elem_types = NULL;
     symbol->param_count = 0;
     symbol->param_ownership = OWNERSHIP_OWNED;
     symbol->return_type = TYPE_ERROR;
@@ -207,9 +203,6 @@ void exit_scope(SymbolTable* table, int* scope_depth) {
         }
         if (symbol->param_ownerships) {
             free(symbol->param_ownerships);
-        }
-        if (symbol->param_elem_types) {
-            free(symbol->param_elem_types);
         }
         if (symbol->closure_capture_types) {
             free(symbol->closure_capture_types);
@@ -456,6 +449,12 @@ MethodSymbol* find_method_owner(ClassSymbol* class_sym, const char* name, ClassS
         }
     }
     return NULL;
+}
+
+bool class_own_method(const ClassSymbol* class_sym, const char* name) {
+    for (int i = 0; i < class_sym->method_count; i++)
+        if (strcmp(class_sym->methods[i].name, name) == 0) return true;
+    return false;
 }
 
 MethodSymbol* find_method(ClassSymbol* class_sym, const char* name) {

@@ -58,3 +58,35 @@ func main() -> int { mut n: int = 0
  if nan >= 1.0 { n += 16 }
  return n }"
 5 LEGACY NO_DIRECT)
+
+managed_case(mixed_operands
+"func mul(a: int, b: f64) -> f64 { return a * b }
+func widen(a: int) -> f64 { return a }
+class P { public mut v: f64
+ func set(v: f64) -> void { this.v = v } }
+func main() -> int { mut n: int = 0
+ mut t: f64 = 0.0
+ for i in 0..4 { t += i }
+ if t == 6.0 { n += 1 }
+ if mul(3, 1.5) == 4.5 { n += 2 }
+ if widen(7) == 7 { n += 4 }
+ let p: P = new P()
+ p.set(2)
+ if p.v / 4 == 0.5 { n += 8 }
+ let f: f32 = 0.5f32
+ if f * 3 == 1.5f32 { n += 16 }
+ if 1 < p.v { n += 32 }
+ let u: u64 = 18446744073709551615u64
+ let d: f64 = u
+ if d > 18446744073709549568.0 { n += 64 }
+ return n }"
+127 NO_DIRECT)
+
+managed_print(wide_floats
+"func main() -> int { mut a: f64 = 1000000000000.0
+ print(a * a)
+ for i in 0..10 { a = a * a }
+ print(a)
+ print(0.0 - a)
+ return 0 }"
+"999999999999999983222784.000000\ninf\n-inf\n" NO_DIRECT)

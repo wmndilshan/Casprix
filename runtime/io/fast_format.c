@@ -1,6 +1,8 @@
 #include "fast_format.h"
 
+#include <float.h>
 #include <limits.h>
+#include <stdio.h>
 #include <string.h>
 
 static const char kDigits2[201] =
@@ -111,6 +113,16 @@ void cpx_fmt_append_f64_6(CpxFmtBuffer* b, double v) {
     if (v < 0.0) {
         cpx_fmt_putc(b, '-');
         v = -v;
+    }
+    if (!(v < 18446744073709551616.0)) { /* 2^64, infinity and NaN do not fit below */
+        char wide[CPX_FMT_F64_MAX];
+        if (v != v) cpx_fmt_append_cstr(b, "nan");
+        else if (v > DBL_MAX) cpx_fmt_append_cstr(b, "inf");
+        else {
+            snprintf(wide, sizeof(wide), "%.6f", v);
+            cpx_fmt_append_cstr(b, wide);
+        }
+        return;
     }
     uint64_t ip = (uint64_t)v;
     double frac = v - (double)ip;

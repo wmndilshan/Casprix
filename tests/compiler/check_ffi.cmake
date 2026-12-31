@@ -20,11 +20,9 @@ function(ffi_case name source expect expect_out)
                 set(spill 1)
             endif()
             set(base "${OUTPUT_DIR}/${name}_${cell}${level}")
-            execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_DIRECT_SPILL_ALL=${spill}"
-                    "${CASPRIX_EXE}" ${mode} --opt-level=${level} -o "${base}" "${input}"
-                WORKING_DIRECTORY "${SOURCE_ROOT}"
-                RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
-            managed_check_run("${name} ${cell} O${level} compile" "" "${rc}" 0 "${errv}${outv}")
+            test_step(180 "${CMAKE_COMMAND}" -E env "CASPRIX_DIRECT_SPILL_ALL=${spill}"
+                "${CASPRIX_EXE}" ${mode} --opt-level=${level} -o "${base}" "${input}")
+            managed_check_run("${name} ${cell} O${level} compile" "" 0)
             execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CASPRIX_NATIVE_ARC_STATS=1"
                     "${base}${EXE_SUFFIX}"
                 RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)

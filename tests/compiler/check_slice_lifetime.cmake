@@ -288,3 +288,56 @@ func main() -> int { return 0 }"
 "Cannot return")
 
 message("slice lifetime safety regression passed")
+
+# A loop reads elements of the declared type, at their own distance.
+managed_case(element_types
+"class P { public mut v: int
+ func P(v: int) -> void { this.v = v } }
+func wide(a: [i64]) -> int { mut n: int = 0
+ for x in a { if x == 4294967296i64 { n += 1 } }
+ return n }
+func bytes(a: [u8]) -> int { mut n: int = 0
+ for x in a { if x == 200u8 { n += 2 } }
+ return n }
+func text(a: [string]) -> int { mut n: int = 0
+ for x in a { if x == \"ab\" { n += 4 } }
+ return n }
+func objects(a: [P]) -> int { mut n: int = a[1].v
+ for x in a { n += x.v }
+ return n }
+func rows(a: [Array<i64>]) -> int { mut n: int = 0
+ for r in a { for x in r { if x == 4i64 { n += 64 } } }
+ return n }
+func main() -> int { let w: Array<i64> = [1i64, 4294967296i64]
+ let b: Array<u8> = [200u8, 7u8]
+ let t: Array<string> = [\"x\", \"a\" + \"b\"]
+ let p: Array<P> = [new P(8), new P(16)]
+ let r: Array<Array<i64>> = [[1i64, 2i64], [3i64, 4i64]]
+ return wide(w[0..2]) + bytes(b[0..2]) + text(t[0..2]) + objects(p[0..2]) + rows(r[0..2]) }"
+111)
+
+managed_case(element_types_float
+"func sum(a: [f64]) -> f64 { mut t: f64 = 0.0
+ for x in a { t += x }
+ return t }
+func main() -> int { let a: Array<f64> = [1.0, 2.0, 4.0]
+ if sum(a[1..3]) == 6.0 { return 1 }
+ return 0 }"
+1 NO_DIRECT)
+
+managed_reject(element_type_mismatch
+"func first(a: [i64]) -> i64 { return a[0] }
+func main() -> int { let a: Array<int> = [1, 2]
+ if first(a[0..2]) == 1i64 { return 1 }
+ return 0 }"
+"element type mismatch")
+
+managed_case(element_types_enum
+"enum C { Red, Green }
+func greens(a: [C]) -> int { mut n: int = 0
+ for x in a { if x == C.Green { n += 1 } }
+ if a[0] == C.Red { n += 4 }
+ return n }
+func main() -> int { let a: Array<C> = [C.Red, C.Green, C.Green]
+ return greens(a[0..3]) }"
+6)

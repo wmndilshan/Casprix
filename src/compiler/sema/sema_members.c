@@ -558,8 +558,9 @@ static ClassSymbol* resolve_member_target_class(SemanticAnalyzer* analyzer, Expr
 
 static bool is_constructor_field_initialization(SemanticAnalyzer* analyzer, Expr* target,
                                                 ClassSymbol* owner_class) {
-    if (!analyzer->current_method || !analyzer->current_method->is_constructor ||
-        !analyzer->current_class || !owner_class) {
+    if (!analyzer->current_method || !analyzer->current_class || !owner_class ||
+        !(analyzer->current_method->is_constructor ||
+          strcmp(analyzer->current_method->name, FIELD_DEFAULTS_METHOD) == 0)) {
         return false;
     }
 

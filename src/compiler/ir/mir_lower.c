@@ -375,9 +375,9 @@ static bool mir_int_unsigned(MirTypeKind k) {
            k == MIR_TYPE_U32 || k == MIR_TYPE_U64;
 }
 
-/* Integer width conversion at a typed destination. MIR stores, returns and
- * binary operands need exactly matching widths. */
-MirValueId mir_lower_coerce_int_width(MirLowerCtx* ctx, MirValueId val,
+/* Implicit numeric conversion at a typed destination. MIR stores, returns and
+ * binary operands need exactly matching types. */
+MirValueId mir_lower_coerce(MirLowerCtx* ctx, MirValueId val,
                                       MirType* target_ty) {
     MirType* src_ty = mir_function_value_type(ctx->builder.func, val);
     if (!src_ty || !target_ty || src_ty->kind == target_ty->kind) return val;
@@ -391,7 +391,24 @@ MirValueId mir_lower_coerce_int_width(MirLowerCtx* ctx, MirValueId val,
                 : mir_build_sext(&ctx->builder, val, target_ty);
         }
     }
+    if (mir_type_is_float(target_ty) && (sb > 0 || mir_type_is_float(src_ty)))
+        return mir_build_cast(&ctx->builder, val, target_ty);
     return val;
+}
+
+/* Mixed operands compute and compare at the wider type, a float when either
+ * is one. */
+void mir_lower_common_type(MirLowerCtx* ctx, MirValueId* lhs, MirValueId* rhs) {
+    MirType* a = mir_function_value_type(ctx->builder.func, *lhs);
+    MirType* b = mir_function_value_type(ctx->builder.func, *rhs);
+    MirType* type;
+    if (!a || !b) return;
+    if (mir_type_is_float(a) || mir_type_is_float(b))
+        type = a->kind != MIR_TYPE_F64 && mir_type_is_float(b) ? b : a;
+    else
+        type = mir_int_bits(b->kind) > mir_int_bits(a->kind) ? b : a;
+    *lhs = mir_lower_coerce(ctx, *lhs, type);
+    *rhs = mir_lower_coerce(ctx, *rhs, type);
 }
 
 /* The right operand of && and || runs only when the left one does not already
@@ -457,16 +474,9 @@ static MirValueId lower_binary(MirLowerCtx* ctx, Expr* expr) {
                     bin->left->data_type == TYPE_F32 || bin->left->data_type == TYPE_F64 ||
                     bin->right->data_type == TYPE_F32 || bin->right->data_type == TYPE_F64;
 
-    /* Mixed-width integers compute at the wider width. A shift keeps the width
-     * of its left operand. */
-    if (lhs_type && rhs_type && bin->operator != TOKEN_LSHIFT && bin->operator != TOKEN_RSHIFT) {
-        int lhs_bits = mir_int_bits(lhs_type->kind);
-        int rhs_bits = mir_int_bits(rhs_type->kind);
-        if (lhs_bits > 0 && rhs_bits > lhs_bits)
-            lhs = mir_lower_coerce_int_width(ctx, lhs, rhs_type);
-        else if (rhs_bits > 0 && lhs_bits > rhs_bits)
-            rhs = mir_lower_coerce_int_width(ctx, rhs, lhs_type);
-    }
+    /* A shift keeps the width of its left operand. */
+    if (bin->operator != TOKEN_LSHIFT && bin->operator != TOKEN_RSHIFT)
+        mir_lower_common_type(ctx, &lhs, &rhs);
 
     switch (bin->operator) {
         case TOKEN_PLUS:  return is_float ? mir_build_fadd(&ctx->builder, lhs, rhs)
@@ -890,6 +900,25 @@ static const MirClass* class_type(MirLowerCtx* ctx, const char* name) {
     return type;
 }
 
+/* Fields start as zero. Those with an initializer get it before the constructor
+ * runs, base classes first. */
+static void lower_field_defaults(MirLowerCtx* ctx, const ClassSymbol* cls, MirValueId obj) {
+    MirCallSig sig = method_signature(NULL);
+    MirCallArgs args;
+    int mark;
+    if (!cls) return;
+    lower_field_defaults(ctx, cls->parent, obj);
+    if (!class_own_method(cls, FIELD_DEFAULTS_METHOD)) return;
+    mark = mir_lower_temp_mark(ctx);
+    mir_lower_temp_push(ctx, obj);
+    mir_lower_call_args(ctx, NULL, 0, &sig, 1, &args);
+    args.args[0] = obj;
+    mir_build_call(&ctx->builder, method_symbol(ctx, cls->name, FIELD_DEFAULTS_METHOD),
+                   args.args, args.count, mir_type_void(ctx->module));
+    mir_lower_finish_call(ctx, &args);
+    mir_lower_temp_pop_to(ctx, mark);
+}
+
 static MirValueId lower_new(MirLowerCtx* ctx, Expr* expr) {
     NewExpr* ne = &expr->as.new_expr;
 
@@ -901,6 +930,7 @@ static MirValueId lower_new(MirLowerCtx* ctx, Expr* expr) {
                                     mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
     }
     obj = mir_build_new(&ctx->builder, type);
+    lower_field_defaults(ctx, lookup_class(ctx->symtable, ne->class_name), obj);
     const char* ctor_method_name = find_constructor_method_name(ctx, ne->class_name);
 
     /* Call constructor if args present */
@@ -997,9 +1027,11 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
     DataType init_array_elem_dt = TYPE_VOID;
     bool has_init_array_elem_dt = decl->initializer &&
         mir_lower_expr_heap_array_elem_type(ctx, decl->initializer, &init_array_elem_dt);
-    if (decl->type == TYPE_SLICE && has_init_array_elem_dt &&
-        mir_lower_scalar_elem_type(init_array_elem_dt)) {
-        var_type = mir_type_ptr(ctx->module, mir_lower_type(ctx, init_array_elem_dt));
+    if (decl->type == TYPE_SLICE && has_init_array_elem_dt) {
+        const TypeInfo* element = decl->type_info ? decl->type_info->element_type : NULL;
+        MirType* elem_ptr = mir_lower_elem_ptr_type(ctx, init_array_elem_dt,
+                                                    element ? element->type_name : NULL);
+        if (elem_ptr) var_type = elem_ptr;
     }
 
     if (ctx->lowering_toplevel && ctx->arc_scope_depth == 0) {
@@ -1017,7 +1049,7 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
                 return;
             }
             mir_build_store(&ctx->builder, global_ptr,
-                            mir_lower_coerce_int_width(ctx, init_val, var_type));
+                            mir_lower_coerce(ctx, init_val, var_type));
         }
         return;
     }
@@ -1050,7 +1082,7 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
                 mir_build_store(&ctx->builder, alloca_id, init_val);
             } else {
                 mir_build_store(&ctx->builder, alloca_id,
-                                mir_lower_coerce_int_width(ctx, init_val, var_type));
+                                mir_lower_coerce(ctx, init_val, var_type));
             }
         } else if (arc) {
             /* Conditional init: start as null so path-agnostic releases are safe. */
@@ -1104,7 +1136,7 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
                                           mir_lower_expr_transfers_fresh_arc(ctx, assign->value));
             } else {
                 mir_build_store(&ctx->builder, alloca_id,
-                                mir_lower_coerce_int_width(ctx, value, var_type));
+                                mir_lower_coerce(ctx, value, var_type));
             }
             DataType rhs_elem_dt = TYPE_VOID;
             if (assign->value &&
@@ -1125,7 +1157,7 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
                         mir_lower_expr_transfers_fresh_arc(ctx, assign->value));
                 } else {
                     mir_build_store(&ctx->builder, global_ptr,
-                                    mir_lower_coerce_int_width(ctx, value, global_type));
+                                    mir_lower_coerce(ctx, value, global_type));
                 }
             }
         }
@@ -1151,7 +1183,7 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
             mir_lower_store_arc_owned(ctx, field_ptr, value, value_owned);
         } else {
             mir_build_store(&ctx->builder, field_ptr,
-                            mir_lower_coerce_int_width(ctx, value,
+                            mir_lower_coerce(ctx, value,
                                 mir_lower_named_type(ctx, field_dt, field_class)));
         }
         /* An owner that is a temporary dies with the statement. */
@@ -1177,9 +1209,9 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
             if (mir_lower_index_uses_length_slot(arr_expr->data_type) &&
                 mir_lower_expr_heap_array_elem_type(ctx, arr_expr, &resolved_dt) &&
                 mir_lower_scalar_elem_type(resolved_dt)) {
-                value = mir_lower_coerce_int_width(ctx, value, mir_lower_type(ctx, resolved_dt));
+                value = mir_lower_coerce(ctx, value, mir_lower_type(ctx, resolved_dt));
             } else {
-                value = mir_lower_coerce_int_width(ctx, value,
+                value = mir_lower_coerce(ctx, value,
                                                    mir_lower_named_type(ctx, elem_dt, elem_class));
             }
             mir_build_store(&ctx->builder, elem_ptr, value);
@@ -1195,7 +1227,7 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
             mir_lower_store_arc_owned(ctx, slot, value,
                                       mir_lower_expr_transfers_fresh_arc(ctx, assign->value));
         else
-            mir_build_store(&ctx->builder, slot, mir_lower_coerce_int_width(ctx, value, type));
+            mir_build_store(&ctx->builder, slot, mir_lower_coerce(ctx, value, type));
     } else {
         mir_lower_error(ctx, "assignment to this expression is not supported by the MIR backends");
     }
@@ -1257,8 +1289,8 @@ static void lower_print(MirLowerCtx* ctx, Stmt* stmt) {
         param = mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
     } else if (type_is_unsigned(dt)) {
         print_fn = "nuwan_print_uint";
-        val = mir_lower_widen_integer(ctx, val, dt, TYPE_U64);
         param = mir_lower_type(ctx, TYPE_U64);
+        val = mir_lower_coerce(ctx, val, param);
     } else if (type_is_integer(dt) || dt == TYPE_CLASS) { /* TYPE_CLASS: an enum value */
         print_fn = "nuwan_print_int";
         val = mir_lower_cast_to_i64(ctx, val);
@@ -1349,7 +1381,6 @@ void mir_lower_stmt(MirLowerCtx* ctx, Stmt* stmt) {
         case STMT_INCLUDE:
         case STMT_CLASS:
         case STMT_EXTERN:
-        case STMT_STRUCT:
         case STMT_ENUM:
         case STMT_UNION:
         case STMT_TRAIT:
@@ -1489,25 +1520,6 @@ static void lower_class(MirLowerCtx* ctx, Stmt* stmt) {
     }
 }
 
-static void lower_impl(MirLowerCtx* ctx, Stmt* stmt) {
-    ImplStmt* impl = &stmt->as.impl_stmt;
-
-    for (int i = 0; i < impl->method_count; i++) {
-        if (impl->methods[i] && impl->methods[i]->type == STMT_FUNCTION) {
-            FunctionStmt* m = &impl->methods[i]->as.function;
-
-            char mangled[256];
-            snprintf(mangled, sizeof(mangled), "%s_%s", impl->target_name, m->name);
-
-            /* Temporarily rename the function for lowering */
-            char* original_name = m->name;
-            m->name = mangled;
-            mir_lower_function(ctx, impl->methods[i]);
-            m->name = original_name;
-        }
-    }
-}
-
 static void lower_extern(MirLowerCtx* ctx, Stmt* stmt) {
     ExternStmt* ext = &stmt->as.extern_stmt;
     MirType* ret_type = mir_lower_named_type(ctx, ext->return_type, ext->class_name);
@@ -1549,27 +1561,13 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
 
     mir_lower_begin_exceptions(&ctx);
 
-    /* First pass: collect externs and type declarations */
+    /* First pass: collect externs */
     for (int i = 0; i < stmt_count; i++) {
         if (!statements[i]) continue;
         switch (statements[i]->type) {
             case STMT_EXTERN:
                 lower_extern(&ctx, statements[i]);
                 break;
-            case STMT_STRUCT: {
-                /* Register struct as MIR type */
-                StructStmt* s = &statements[i]->as.struct_stmt;
-                MirType** fields = NULL;
-                if (s->field_count > 0) {
-                    fields = (MirType**)mir_arena_alloc(module->arena,
-                              s->field_count * sizeof(MirType*));
-                    for (int j = 0; j < s->field_count; j++) {
-                        fields[j] = mir_lower_type(&ctx, s->fields[j].type);
-                    }
-                }
-                mir_type_struct(module, s->name, fields, s->field_count);
-                break;
-            }
             default:
                 break;
         }
@@ -1591,7 +1589,7 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
         }
     }
 
-    /* Third pass: lower functions, classes, impls */
+    /* Third pass: lower functions and classes */
     for (int i = 0; i < stmt_count; i++) {
         if (!statements[i]) continue;
         switch (statements[i]->type) {
@@ -1604,9 +1602,6 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
             case STMT_CLASS:
                 if (statements[i]->as.class_stmt.type_param_count > 0) break;
                 lower_class(&ctx, statements[i]);
-                break;
-            case STMT_IMPL:
-                lower_impl(&ctx, statements[i]);
                 break;
             default:
                 break; /* Handled below as top-level code */
@@ -1625,7 +1620,7 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
             if (!statements[i]) continue;
             switch (statements[i]->type) {
                 case STMT_FUNCTION: case STMT_CLASS: case STMT_IMPL:
-                case STMT_EXTERN: case STMT_STRUCT: case STMT_ENUM:
+                case STMT_EXTERN: case STMT_ENUM:
                 case STMT_UNION: case STMT_TRAIT: case STMT_INCLUDE:
                     break;
                 default:
@@ -1656,7 +1651,7 @@ MirModule* mir_lower_program(Stmt** statements, int stmt_count,
                 if (!statements[i]) continue;
                 switch (statements[i]->type) {
                     case STMT_FUNCTION: case STMT_CLASS: case STMT_IMPL:
-                    case STMT_EXTERN: case STMT_STRUCT: case STMT_ENUM:
+                    case STMT_EXTERN: case STMT_ENUM:
                     case STMT_UNION: case STMT_TRAIT: case STMT_INCLUDE:
                         break;   /* already handled */
                     default:

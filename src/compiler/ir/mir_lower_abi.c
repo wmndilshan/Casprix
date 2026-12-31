@@ -47,15 +47,16 @@ void mir_lower_fill_params(MirLowerCtx* ctx, const Parameter* params, int count,
             continue;
         }
         {
-            DataType et = slice_param_elem_type(p);
-            bool scalar = mir_lower_scalar_elem_type(et);
+            MirType* elem_ptr = mir_lower_elem_ptr_type(ctx, slice_param_elem_type(p),
+                p->type_info && p->type_info->element_type
+                    ? p->type_info->element_type->type_name : NULL);
             char len_name[160];
             snprintf(len_name, sizeof(len_name), "%s__len", p->name ? p->name : "slice");
-            out[slot].type = mir_type_ptr(ctx->module, scalar
-                ? mir_lower_type(ctx, et) : mir_type_i8(ctx->module));
+            out[slot].type = elem_ptr ? elem_ptr
+                : mir_type_ptr(ctx->module, mir_type_i8(ctx->module));
             /* The interpreter needs to know that this pointer has a packed
              * element stride; an untyped ptr i8 means 8-byte slots. */
-            out[slot++].is_typed_ptr = scalar;
+            out[slot++].is_typed_ptr = elem_ptr != NULL;
             out[slot].name = mir_arena_strdup(ctx->module->arena, len_name);
             out[slot].type = mir_type_i64(ctx->module);
             out[slot++].value_id = MIR_VALUE_NONE;
@@ -92,23 +93,12 @@ void mir_lower_bind_params(MirLowerCtx* ctx, const Parameter* params, int count,
 
 /* ── Caller side ─────────────────────────────────────────────────────── */
 
-MirValueId mir_lower_widen_integer(MirLowerCtx* ctx, MirValueId value,
-                                   DataType from, DataType to) {
-    int from_rank;
-    int to_rank;
-    if (value == MIR_VALUE_NONE || from == to)
+MirValueId mir_lower_implicit_convert(MirLowerCtx* ctx, MirValueId value,
+                                      DataType from, DataType to) {
+    if (value == MIR_VALUE_NONE || type_conversion_kind(from, to) != TYPE_CONV_IMPLICIT ||
+        !(type_is_integer(to) || type_is_float(to)))
         return value;
-    if (type_conversion_kind(from, to) != TYPE_CONV_IMPLICIT)
-        return value;
-    from_rank = type_int_rank(from);
-    to_rank = type_int_rank(to);
-    if (from_rank < 0 || to_rank <= from_rank)
-        return value;
-    if (type_is_unsigned(from))
-        return mir_build_zext(&ctx->builder, value, mir_lower_type(ctx, to));
-    if (type_is_signed(from) || from == TYPE_CHAR)
-        return mir_build_sext(&ctx->builder, value, mir_lower_type(ctx, to));
-    return value;
+    return mir_lower_coerce(ctx, value, mir_lower_type(ctx, to));
 }
 
 /* Lends a slice for the call. `*held` is the array object to release after it,
@@ -190,7 +180,7 @@ void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
                 mir_lower_temp_push(ctx, value);
             }
         }
-        if (typed) value = mir_lower_widen_integer(ctx, value, arg->data_type, expected);
+        if (typed) value = mir_lower_implicit_convert(ctx, value, arg->data_type, expected);
         out->args[n++] = value;
     }
     out->count = n;

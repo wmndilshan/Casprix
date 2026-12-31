@@ -395,7 +395,6 @@ typedef enum {
     STMT_INCLUDE,
     STMT_CLASS,           // Class declaration
     STMT_EXTERN,          // External function declaration
-    STMT_STRUCT,          // Struct declaration
     STMT_ENUM,            // Enum declaration
     STMT_UNION,           // Union declaration
     STMT_TRY,             // try/catch/finally
@@ -530,6 +529,9 @@ typedef struct {
     AccessModifier access;     // Access modifier (default: PUBLIC)
 } MethodDecl;
 
+// Assigns the initializers of the instance fields. No program can spell it.
+#define FIELD_DEFAULTS_METHOD "__casprix_fields"
+
 typedef struct {
     char* name;
     char* parent_name;         // NULL if no inheritance
@@ -545,23 +547,6 @@ typedef struct {
     char** implements;         // List of trait names this class implements
     int implements_count;
 } ClassStmt;
-
-// Struct field (value type, no methods by default)
-typedef struct {
-    char* name;
-    DataType type;
-    char* class_name;          // For TYPE_CLASS fields
-    TypeInfo* type_info;       // Extended type info
-} StructField;
-
-// Struct declaration: struct Name { field: type, ... }
-typedef struct {
-    char* name;
-    StructField* fields;
-    int field_count;
-    TypeParam* type_params;    // Generic type parameters
-    int type_param_count;
-} StructStmt;
 
 // Enum variant
 typedef struct {
@@ -664,20 +649,18 @@ typedef struct {
 } TraitStmt;
 
 // Impl block: impl Type { func method(self: &T) -> R { } }
-// Also used for trait implementations: impl Type : TraitName { ... }
+// Also used for trait implementations: impl TraitName for Type { ... }
+// Semantic analysis moves the methods into the type before anything else.
 typedef struct {
-    char* target_name;         // Type being extended (e.g., "Vec2")
     char* trait_name;          // NULL for inherent impl, trait name for trait impl
-    Stmt** methods;            // Full function declaration statements
-    int method_count;
-    TypeParam* type_params;    // Generic type parameters
-    int type_param_count;
+    Stmt* body;                // STMT_CLASS with the name of the type and the methods
 } ImplStmt;
 
 struct Stmt {
     StmtType type;
     int line;
     int column;
+    int file; /* source map id, set for top-level statements only */
 
     union {
         DeclarationStmt declaration;
@@ -696,7 +679,6 @@ struct Stmt {
         IncludeStmt include;
         ClassStmt class_stmt;
         ExternStmt extern_stmt;
-        StructStmt struct_stmt;
         EnumStmt enum_stmt;
         UnionStmt union_stmt;
         TryStmt try_stmt;
@@ -742,7 +724,6 @@ Stmt* create_class_stmt(char* name, char* parent_name, FieldDecl* fields, int fi
                         MethodDecl* methods, int method_count, int line, int col);
 Stmt* create_extern_stmt(char* name, Parameter* params, int param_count,
                          DataType ret_type, char* class_name, int line, int col);
-Stmt* create_struct_stmt(char* name, StructField* fields, int field_count, int line, int col);
 Stmt* create_enum_stmt(char* name, EnumVariant* variants, int variant_count, int line, int col);
 Stmt* create_union_stmt(char* name, UnionField* fields, int field_count, int line, int col);
 

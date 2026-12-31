@@ -11,6 +11,7 @@ typedef struct {
     Token previous;
     bool had_error;
     bool panic_mode;
+    bool self_is_this;  // In a method that declares its receiver as `self`
     const char* source; // Keep reference to source for manual extraction if needed
 } Parser;
 

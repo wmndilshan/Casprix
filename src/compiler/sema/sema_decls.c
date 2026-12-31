@@ -17,11 +17,6 @@ bool sema_declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param) 
     symbol->is_initialized = true;
     symbol->param_ownership = param->ownership;
     if (param->ownership == OWNERSHIP_BORROW) symbol->is_mutable = false;
-    if (param->type == TYPE_SLICE) {
-        symbol->has_heap_array_elem_type = true;
-        symbol->heap_array_elem_type = param->type_info && param->type_info->element_type
-            ? param->type_info->element_type->base : TYPE_INT;
-    }
     sema_declare_array_element(symbol, param->class_name, param->type_info);
     if (param->type == TYPE_CLASS && param->class_name)
         symbol->class_info = lookup_class(analyzer->symbols, param->class_name);
@@ -92,18 +87,6 @@ void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         Symbol* fn_sym = lookup_symbol(analyzer->symbols, func->name);
         if (fn_sym && fn_sym->kind == SYMBOL_FUNCTION) {
             sema_record_function_signature(fn_sym, func);
-            if (func->param_count > 0 && !fn_sym->param_elem_types) {
-                fn_sym->param_elem_types = ALLOCATE(DataType, func->param_count);
-                for (int i = 0; i < func->param_count; i++) {
-                    DataType et = TYPE_INT;
-                    if (func->parameters[i].type == TYPE_SLICE &&
-                        func->parameters[i].type_info &&
-                        func->parameters[i].type_info->element_type) {
-                        et = func->parameters[i].type_info->element_type->base;
-                    }
-                    fn_sym->param_elem_types[i] = et;
-                }
-            }
         }
     }
 
@@ -226,10 +209,19 @@ void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
     if (!class_sym || class_sym->decl != stmt) return; /* already reported */
     sema_check_overrides(analyzer->symbols, class_sym, stmt);
+    sema_check_traits(analyzer->symbols, class_sym, stmt);
 
     // Analyze default values for fields
     for (int i = 0; i < class_stmt->field_count; i++) {
         FieldDecl* field = &class_stmt->fields[i];
+        if (field->type == TYPE_CLASS && field->class_name &&
+            strcmp(field->class_name, "Array") != 0 &&
+            !lookup_class(analyzer->symbols, field->class_name)) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Undefined type '%s' for field '%s' in '%s'",
+                     field->class_name, field->name, class_stmt->name);
+            report_semantic_error(stmt->line, stmt->column, msg);
+        }
         if (field->is_static && !field->is_mutable && !field->default_value) {
             char msg[256];
             snprintf(msg, sizeof(msg),
@@ -392,89 +384,7 @@ void sema_analyze_extern_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     if (param_types) free(param_types);
 }
 
-/* Pre-register a struct as a named type (pass 1), mirroring preregister_class
- * minus methods/inheritance/traits/generics. Structs share the ClassSymbol
- * namespace via add_class so the rest of the compiler can resolve a struct
- * name as a type (params, `new`, member access) through lookup_class. */
-void sema_preregister_struct(SemanticAnalyzer* analyzer, Stmt* stmt) {
-    StructStmt* struct_stmt = &stmt->as.struct_stmt;
-
-    if (!add_class(analyzer->symbols, struct_stmt->name, NULL, analyzer->scope_depth)) {
-        /* The name is already claimed by another type (class or struct) in
-         * this scope. Report here — pass 1 processes declarations in source
-         * order, so the first declaration wins and this one is the conflict. */
-        char msg[256];
-        snprintf(msg, sizeof(msg), "Struct '%s' already declared", struct_stmt->name);
-        report_type_error(stmt->line, stmt->column, msg);
-        return;
-    }
-
-    ClassSymbol* struct_sym = lookup_class(analyzer->symbols, struct_stmt->name);
-    if (!struct_sym) return;
-
-    for (int i = 0; i < struct_stmt->field_count; i++) {
-        StructField* field = &struct_stmt->fields[i];
-        add_field_to_class(struct_sym, field->name, field->type,
-                           field->class_name, /*is_static*/ false, ACCESS_PUBLIC,
-                           /*is_const*/ false, /*is_mutable*/ true);
-    }
-}
-
-void sema_analyze_struct_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
-    StructStmt* struct_stmt = &stmt->as.struct_stmt;
-    bool unsupported_type = false;
-    for (int i = 0; i < struct_stmt->field_count; ++i)
-        unsupported_type |= sema_reject_unsupported_integer_type(struct_stmt->fields[i].type, stmt->line, stmt->column) ||
-                            sema_reject_unsupported_type_info(struct_stmt->fields[i].type_info, stmt->line, stmt->column);
-    if (unsupported_type) return;
-
-    /* Struct name conflicts (with a class or another struct) are detected and
-     * reported during pre-registration; bail out here so we don't validate
-     * this struct's fields against the unrelated symbol that owns the name. */
-    ClassSymbol* struct_sym = lookup_class(analyzer->symbols, struct_stmt->name);
-    if (!struct_sym) {
-        if (lookup_symbol(analyzer->symbols, struct_stmt->name)) {
-            return; /* name taken by another symbol — already reported in pass 1 */
-        }
-        if (!add_class(analyzer->symbols, struct_stmt->name, NULL, analyzer->scope_depth)) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "Struct '%s' already declared", struct_stmt->name);
-            report_type_error(stmt->line, stmt->column, msg);
-            return;
-        }
-        struct_sym = lookup_class(analyzer->symbols, struct_stmt->name);
-        if (!struct_sym) return;
-    }
-
-    for (int i = 0; i < struct_stmt->field_count; i++) {
-        StructField* field = &struct_stmt->fields[i];
-
-        /* Duplicate field name within this struct */
-        for (int j = 0; j < i; j++) {
-            if (strcmp(struct_stmt->fields[j].name, field->name) == 0) {
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                         "Duplicate field '%s' in struct '%s'",
-                         field->name, struct_stmt->name);
-                report_semantic_error(stmt->line, stmt->column, msg);
-                break;
-            }
-        }
-
-        /* Field type validation: a named (class/struct) type must resolve */
-        if (field->type == TYPE_CLASS && field->class_name) {
-            if (!lookup_class(analyzer->symbols, field->class_name)) {
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                         "Undefined type '%s' for field '%s' in struct '%s'",
-                         field->class_name, field->name, struct_stmt->name);
-                report_semantic_error(stmt->line, stmt->column, msg);
-            }
-        }
-    }
-}
-
-/* Pre-register an enum as a named type (pass 1), mirroring preregister_struct.
+/* Pre-register an enum as a named type (pass 1).
  * Enums share the ClassSymbol namespace via add_class so a name collision with
  * a class/struct/enum is caught here regardless of declaration order. Variants
  * (and any data-carrying payloads) are validated in analyze_enum_stmt. */
@@ -747,110 +657,6 @@ void sema_analyze_trait_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
             analyzer->in_function = prev_in_function;
             analyzer->current_function_return_type = prev_return_type;
-        }
-    }
-}
-
-void sema_analyze_impl_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
-    ImplStmt* impl = &stmt->as.impl_stmt;
-
-    /* Target type must exist (class/struct/enum/union all live in the class
-     * namespace). */
-    if (impl->target_name && !lookup_class(analyzer->symbols, impl->target_name)) {
-        char msg[256];
-        snprintf(msg, sizeof(msg),
-                 "impl target type '%s' is not defined", impl->target_name);
-        report_semantic_error(stmt->line, stmt->column, msg);
-    }
-
-    /* Trait-impl compliance checking. */
-    if (impl->trait_name) {
-        TraitSymbol* trait_sym = lookup_trait(analyzer->symbols, impl->trait_name);
-        if (!trait_sym) {
-            char msg[256];
-            snprintf(msg, sizeof(msg),
-                     "Unknown trait '%s' in impl for '%s'",
-                     impl->trait_name, impl->target_name ? impl->target_name : "?");
-            report_semantic_error(stmt->line, stmt->column, msg);
-        } else {
-            /* Completeness: every required method must be provided unless it
-             * has a default implementation. */
-            for (int i = 0; i < trait_sym->method_count; i++) {
-                TraitMethodSymbol* req = &trait_sym->methods[i];
-                if (req->has_default) continue;
-
-                bool found = false;
-                for (int j = 0; j < impl->method_count; j++) {
-                    Stmt* ms = impl->methods[j];
-                    if (ms && ms->type == STMT_FUNCTION &&
-                        ms->as.function.name &&
-                        strcmp(ms->as.function.name, req->name) == 0) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    char msg[256];
-                    snprintf(msg, sizeof(msg),
-                             "impl of trait '%s' for '%s' is missing method '%s'",
-                             impl->trait_name,
-                             impl->target_name ? impl->target_name : "?", req->name);
-                    report_type_error(stmt->line, stmt->column, msg);
-                }
-            }
-
-            /* Signature compliance for each impl method that matches a trait
-             * method by name. Extra methods not in the trait are allowed. */
-            for (int j = 0; j < impl->method_count; j++) {
-                Stmt* ms = impl->methods[j];
-                if (!ms || ms->type != STMT_FUNCTION || !ms->as.function.name) continue;
-                FunctionStmt* fn = &ms->as.function;
-
-                TraitMethodSymbol* req = find_trait_method(trait_sym, fn->name);
-                if (!req) continue;
-
-                if (fn->param_count != req->param_count) {
-                    char msg[256];
-                    snprintf(msg, sizeof(msg),
-                             "method '%s' in impl of trait '%s' for '%s': expected %d parameter(s), found %d",
-                             fn->name, impl->trait_name,
-                             impl->target_name ? impl->target_name : "?",
-                             req->param_count, fn->param_count);
-                    report_type_error(stmt->line, stmt->column, msg);
-                } else {
-                    for (int k = 0; k < fn->param_count; k++) {
-                        DataType have = fn->parameters[k].type;
-                        DataType want = req->param_types ? req->param_types[k] : TYPE_VOID;
-                        if (!types_compatible(have, want)) {
-                            char msg[256];
-                            snprintf(msg, sizeof(msg),
-                                     "method '%s' in impl of trait '%s' for '%s': parameter %d expected %s, found %s",
-                                     fn->name, impl->trait_name,
-                                     impl->target_name ? impl->target_name : "?",
-                                     k + 1, datatype_to_string(want), datatype_to_string(have));
-                            report_type_error(stmt->line, stmt->column, msg);
-                        }
-                    }
-                }
-
-                if (!types_compatible(fn->return_type, req->return_type)) {
-                    char msg[256];
-                    snprintf(msg, sizeof(msg),
-                             "method '%s' in impl of trait '%s' for '%s': return type expected %s, found %s",
-                             fn->name, impl->trait_name,
-                             impl->target_name ? impl->target_name : "?",
-                             datatype_to_string(req->return_type),
-                             datatype_to_string(fn->return_type));
-                    report_type_error(stmt->line, stmt->column, msg);
-                }
-            }
-        }
-    }
-
-    /* Analyze each method body (unchanged behaviour). */
-    for (int i = 0; i < impl->method_count; i++) {
-        if (impl->methods[i]) {
-            sema_analyze_stmt(analyzer, impl->methods[i]);
         }
     }
 }

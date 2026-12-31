@@ -395,23 +395,6 @@ void escape_analyze_stmt(EscapeAnalyzer* ea, Stmt* stmt,
         break;
     }
 
-    case STMT_IMPL: {
-        /* Walk method bodies inside the impl block */
-        for (int i = 0; i < stmt->as.impl_stmt.method_count; i++) {
-            Stmt* method = stmt->as.impl_stmt.methods[i];
-            if (method && method->type == STMT_FUNCTION && method->as.function.body) {
-                escape_enter_scope(ea);
-                for (int j = 0; j < method->as.function.param_count; j++) {
-                    escape_register_var(ea, method->as.function.parameters[j].name, true);
-                }
-                escape_analyze_stmt(ea, method->as.function.body,
-                                     method->as.function.name);
-                escape_exit_scope(ea);
-            }
-        }
-        break;
-    }
-
     default:
         break;
     }

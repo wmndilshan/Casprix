@@ -33,6 +33,7 @@ void init_parser(Parser* parser, Lexer* lexer) {
     parser->lexer = lexer;
     parser->had_error = false;
     parser->panic_mode = false;
+    parser->self_is_this = false;
     // Store source pointer for manual extraction if needed
     parser->source = lexer->start; // lexer->start points to source start
     advance(parser);
@@ -335,6 +336,10 @@ static Expr* parse_name_expression(Parser* parser, char* name, int line, int col
         free(name);
         name = instance;
     }
+    if (parser->self_is_this && strcmp(name, "self") == 0) {
+        free(name);
+        return create_this_expr(NULL, line, col);
+    }
     return create_variable_expr(name, line, col);
 }
 
@@ -548,6 +553,26 @@ static DataType parameterized_type_base(CpxTokenType token) {
     }
 }
 
+/* After '[': a slice [T] or a stack array [T; N]. */
+static DataType parse_bracket_type(Parser* parser) {
+    char* class_name = NULL;
+    DataType base = parse_type_with_class(parser, &class_name);
+    TypeInfo* element = take_pending_fn_type_info();
+    if (!element) element = create_type_info(base);
+    if (class_name && !element->type_name) element->type_name = class_name;
+    else free(class_name);
+    if (match(parser, TOKEN_RBRACKET)) {
+        g_pending_fn_type_info = create_parameterized_type(TYPE_SLICE, element);
+        return TYPE_SLICE;
+    }
+    consume(parser, TOKEN_SEMICOLON, "Expected ';' or ']' in array type");
+    consume(parser, TOKEN_INTEGER, "Expected array size");
+    int static_size = (int)parser->previous.literal.int_value;
+    consume(parser, TOKEN_RBRACKET, "Expected ']' after array type");
+    g_pending_fn_type_info = create_static_array_type(element, static_size);
+    return TYPE_STATIC_ARRAY;
+}
+
 static DataType parse_type(Parser* parser) {
     drop_pending_fn_type_info();  /* only some branches below set this */
     // Borrow types: &T (immutable borrow), &mut T (mutable borrow)
@@ -592,25 +617,7 @@ static DataType parse_type(Parser* parser) {
         return parameterized_type_base(param_token);
     }
 
-    // Static array: [T; N], or slice: [T]
-    if (match(parser, TOKEN_LBRACKET)) {
-        // Parse element type
-        DataType elem = parse_type(parser);
-        (void)elem;
-        if (match(parser, TOKEN_RBRACKET)) {
-            g_pending_fn_type_info = create_parameterized_type(
-                TYPE_SLICE, create_type_info(elem));
-            return TYPE_SLICE;
-        }
-        consume(parser, TOKEN_SEMICOLON, "Expected ';' or ']' in array type");
-        // Parse size
-        consume(parser, TOKEN_INTEGER, "Expected array size");
-        int static_size = (int)parser->previous.literal.int_value;
-        consume(parser, TOKEN_RBRACKET, "Expected ']' after array type");
-        g_pending_fn_type_info = create_static_array_type(
-            create_type_info(elem), static_size);
-        return TYPE_STATIC_ARRAY;
-    }
+    if (match(parser, TOKEN_LBRACKET)) return parse_bracket_type(parser);
 
     // Check for SIMD vector/matrix types (vec2, vec4, mat3, etc. as identifiers)
     if (check(parser, TOKEN_IDENTIFIER)) {
@@ -749,23 +756,7 @@ static DataType parse_type_with_class(Parser* parser, char** out_class_name) {
         return parameterized_type_base(param_token);
     }
 
-    // Static array: [T; N], or slice: [T]
-    if (match(parser, TOKEN_LBRACKET)) {
-        DataType elem = parse_type(parser);
-        (void)elem;
-        if (match(parser, TOKEN_RBRACKET)) {
-            g_pending_fn_type_info = create_parameterized_type(
-                TYPE_SLICE, create_type_info(elem));
-            return TYPE_SLICE;
-        }
-        consume(parser, TOKEN_SEMICOLON, "Expected ';' or ']' in array type");
-        consume(parser, TOKEN_INTEGER, "Expected array size");
-        int static_size = (int)parser->previous.literal.int_value;
-        consume(parser, TOKEN_RBRACKET, "Expected ']' after array type");
-        g_pending_fn_type_info = create_static_array_type(
-            create_type_info(elem), static_size);
-        return TYPE_STATIC_ARRAY;
-    }
+    if (match(parser, TOKEN_LBRACKET)) return parse_bracket_type(parser);
 
     // Check for SIMD vector/matrix types as identifiers
     if (check(parser, TOKEN_IDENTIFIER)) {
@@ -916,6 +907,18 @@ static TypeParam* parse_type_params(Parser* parser, int* out_count) {
     *out_count = count;
     generics_set_open_params(params, count);
     return params;
+}
+
+/* `self: T` as the first parameter of a method names the receiver, which is
+ * passed anyway. */
+static bool is_receiver(const Parameter* param) {
+    return param->name && strcmp(param->name, "self") == 0;
+}
+
+static void free_receiver(Parameter* param) {
+    free(param->name);
+    free(param->class_name);
+    if (param->type_info) free_type_info(param->type_info);
 }
 
 static char** parse_implements_list(Parser* parser, int* out_count) {
@@ -2225,6 +2228,18 @@ static Stmt* function_declaration(Parser* parser) {
     return function_rest(parser, name, line, col);
 }
 
+/* Expression-bodied function:
+ *     func add(a: int, b: int) -> int => a + b;
+ * Desugar it immediately to the same one-return block used by the
+ * normal semantic analysis and lowering paths. */
+static Stmt* expression_body(Parser* parser, int line, int col) {
+    Expr* result = expression(parser);
+    Stmt** statements = ALLOCATE(Stmt*, 1);
+    statements[0] = create_return_stmt(result, line, col);
+    match(parser, TOKEN_SEMICOLON);
+    return create_block_stmt(statements, 1, line, col);
+}
+
 /* Everything after the name and the type parameters. */
 static Stmt* function_rest(Parser* parser, char* name, int line, int col) {
     consume(parser, TOKEN_LPAREN, "Expected '(' after function name");
@@ -2279,16 +2294,7 @@ static Stmt* function_rest(Parser* parser, char* name, int line, int col) {
     if (match(parser, TOKEN_LBRACE)) {
         body = block_statement(parser);
     } else if (match(parser, TOKEN_FAT_ARROW)) {
-        /* Expression-bodied function:
-         *     func add(a: int, b: int) -> int => a + b;
-         * Desugar it immediately to the same one-return block used by the
-         * normal semantic analysis and lowering paths. */
-        Expr* result = expression(parser);
-        Stmt* ret = create_return_stmt(result, line, col);
-        Stmt** statements = ALLOCATE(Stmt*, 1);
-        statements[0] = ret;
-        body = create_block_stmt(statements, 1, line, col);
-        match(parser, TOKEN_SEMICOLON);
+        body = expression_body(parser, line, col);
     } else {
         body = implicit_block_statement(parser, line, col);
     }
@@ -2298,6 +2304,35 @@ static Stmt* function_rest(Parser* parser, char* name, int line, int col) {
     stmt->as.function.type_params = NULL;
     stmt->as.function.type_param_count = 0;
     return stmt;
+}
+
+/* The initializers of instance fields become a method that assigns them. `new`
+ * calls it before the constructor. Returns false if there are none. */
+static bool field_defaults_method(FieldDecl* fields, int field_count, MethodDecl* method,
+                                  int line, int col) {
+    Stmt** body = ALLOCATE(Stmt*, field_count + 1);
+    int count = 0;
+    for (int i = 0; i < field_count; i++) {
+        Expr* value = fields[i].default_value;
+        Expr* target;
+        if (fields[i].is_static || !value) continue;
+        target = create_member_access_expr(create_this_expr(NULL, value->line, value->column),
+                                           strdup(fields[i].name), false, NULL, 0,
+                                           value->line, value->column);
+        body[count++] = create_assignment_stmt(target, value, value->line, value->column);
+        fields[i].default_value = NULL;
+    }
+    if (count == 0) {
+        free(body);
+        return false;
+    }
+    memset(method, 0, sizeof(*method));
+    method->name = strdup(FIELD_DEFAULTS_METHOD);
+    method->parameters = ALLOCATE(Parameter, 1);
+    method->return_type = TYPE_VOID;
+    method->access = ACCESS_PUBLIC;
+    method->body = create_block_stmt(body, count, line, col);
+    return true;
 }
 
 static Stmt* class_rest(Parser* parser, char* class_name, const char* constructor_name,
@@ -2495,6 +2530,7 @@ static Stmt* class_rest(Parser* parser, char* class_name, const char* constructo
             int param_capacity = 8;
             int param_count = 0;
             Parameter* params = ALLOCATE(Parameter, param_capacity);
+            bool has_self = false;
 
             if (!check(parser, TOKEN_RPAREN)) {
                 do {
@@ -2513,6 +2549,16 @@ static Stmt* class_rest(Parser* parser, char* class_name, const char* constructo
                     params[param_count].class_name = param_class_name;
                     params[param_count].type_info = take_pending_fn_type_info();
 
+                    if (param_count == 0 && !has_self && !is_static &&
+                        is_receiver(&params[0])) {
+                        if (!param_class_name || (strcmp(param_class_name, class_name) != 0 &&
+                                                  strcmp(param_class_name, constructor_name) != 0))
+                            error_at(parser, &parser->previous,
+                                     "'self' must have the type that the method belongs to");
+                        has_self = true;
+                        free_receiver(&params[0]);
+                        continue;
+                    }
                     param_count++;
                 } while (match(parser, TOKEN_COMMA));
             }
@@ -2539,8 +2585,16 @@ static Stmt* class_rest(Parser* parser, char* class_name, const char* constructo
                 methods[method_count].body = NULL;
                 match(parser, TOKEN_SEMICOLON);
             } else {
-                consume(parser, TOKEN_LBRACE, "Expected '{' before method body");
-                methods[method_count].body = block_statement(parser);
+                const bool outer_self = parser->self_is_this;
+                parser->self_is_this = has_self;
+                if (match(parser, TOKEN_FAT_ARROW)) {
+                    methods[method_count].body = expression_body(
+                        parser, method_name_token.line, method_name_token.column);
+                } else {
+                    consume(parser, TOKEN_LBRACE, "Expected '{' before method body");
+                    methods[method_count].body = block_statement(parser);
+                }
+                parser->self_is_this = outer_self;
             }
 
             method_count++;
@@ -2564,7 +2618,8 @@ static Stmt* class_rest(Parser* parser, char* class_name, const char* constructo
             }
 
             match(parser, TOKEN_SEMICOLON);
-        } else if (check(parser, TOKEN_IDENTIFIER) && token_text_equals(&parser->current, "field")) {
+        } else if (check(parser, TOKEN_IDENTIFIER) && token_text_equals(&parser->current, "field") &&
+                   peek_next_token(parser).type != TOKEN_COLON) {
             if (is_abstract_method) {
                 error_at_current(parser, "'abstract' can only be used on methods");
             }
@@ -2608,7 +2663,8 @@ static Stmt* class_rest(Parser* parser, char* class_name, const char* constructo
 
                 // Trailing semicolon is optional, matching the 'field'-keyword
                 // and modern 'let'/'mut'/'const' member paths above.
-                match(parser, TOKEN_SEMICOLON);
+                // Struct fields may be separated by commas.
+                if (!match(parser, TOKEN_SEMICOLON)) match(parser, TOKEN_COMMA);
             } else {
                 error_at_current(parser, "Expected ':' after field name or 'func' for method");
             }
@@ -2623,6 +2679,11 @@ static Stmt* class_rest(Parser* parser, char* class_name, const char* constructo
     }
 
     consume(parser, TOKEN_RBRACE, "Expected '}' after class body");
+
+    if (method_count >= method_capacity)
+        methods = GROW_ARRAY(MethodDecl, methods, method_count, method_count + 1);
+    if (field_defaults_method(fields, field_count, &methods[method_count], line, col))
+        method_count++;
 
     Stmt* stmt = create_class_stmt(class_name, parent_name, fields, field_count,
                                    methods, method_count, line, col);
@@ -2730,7 +2791,24 @@ static Stmt* mut_declaration(Parser* parser);
 static Stmt* const_declaration(Parser* parser);
 static Stmt* impl_declaration(Parser* parser);
 
+static bool starts_type_or_function(CpxTokenType type) {
+    return type == TOKEN_FUNC || type == TOKEN_ASYNC || type == TOKEN_CLASS ||
+           type == TOKEN_ABSTRACT || type == TOKEN_STRUCT || type == TOKEN_ENUM_KW ||
+           type == TOKEN_UNION_KW || type == TOKEN_TRAIT || type == TOKEN_EXTERN;
+}
+
 static Stmt* declaration(Parser* parser) {
+    if (check(parser, TOKEN_PRIVATE)) {
+        report_unsupported_surface(parser, parser->current,
+            "'private' is only supported for class members; an importing file sees every declaration");
+        parser->panic_mode = false; /* the declaration after it is whole */
+    }
+    /* Every top-level declaration is public already. */
+    if (match(parser, TOKEN_PUBLIC) && !starts_type_or_function(parser->current.type)) {
+        error_at_current(parser, "Expected a function or type declaration after 'public'");
+        return NULL;
+    }
+
     /* Abstract keyword can precede Class */
     bool is_abstract_class = false;
     if (check(parser, TOKEN_ABSTRACT)) {
@@ -2994,6 +3072,10 @@ static Stmt* trait_statement(Parser* parser) {
                         &params[pcnt].ownership);
                     params[pcnt].type_info = take_pending_fn_type_info();
                 }
+                if (pcnt == 0 && is_receiver(&params[0])) {
+                    free_receiver(&params[0]); /* as in the methods of a class */
+                    continue;
+                }
                 pcnt++;
             } while (match(parser, TOKEN_COMMA));
         }
@@ -3054,48 +3136,14 @@ static Stmt* trait_statement(Parser* parser) {
 }
 
 // Parse struct declaration: struct Name { field: type, ... }
+// A struct is a class whose members are public.
 static Stmt* struct_declaration(Parser* parser) {
     int line = parser->previous.line;
     int col = parser->previous.column;
 
     consume(parser, TOKEN_IDENTIFIER, "Expected struct name after 'struct'");
     char* name = copy_identifier(&parser->previous);
-
-    consume(parser, TOKEN_LBRACE, "Expected '{' after struct name");
-
-    int field_capacity = 8;
-    int field_count = 0;
-    StructField* fields = ALLOCATE(StructField, field_capacity);
-
-    while (!check(parser, TOKEN_RBRACE) && !check(parser, TOKEN_EOF)) {
-        if (field_count >= field_capacity) {
-            field_capacity = GROW_CAPACITY(field_capacity);
-            fields = GROW_ARRAY(StructField, fields, field_count, field_capacity);
-        }
-
-        consume(parser, TOKEN_IDENTIFIER, "Expected field name");
-        fields[field_count].name = copy_identifier(&parser->previous);
-
-        consume(parser, TOKEN_COLON, "Expected ':' after field name");
-        char* field_class = NULL;
-        fields[field_count].type = parse_type_with_class(parser, &field_class);
-        fields[field_count].class_name = field_class;
-        fields[field_count].type_info = NULL;
-
-        field_count++;
-
-        // Allow comma or newline between fields
-        match(parser, TOKEN_COMMA);
-        match(parser, TOKEN_SEMICOLON);
-
-        if (parser->panic_mode) {
-            synchronize_block(parser);
-        }
-    }
-
-    consume(parser, TOKEN_RBRACE, "Expected '}' after struct body");
-
-    return create_struct_stmt(name, fields, field_count, line, col);
+    return class_rest(parser, name, name, line, col);
 }
 
 // Parse enum declaration: enum Name { Variant1, Variant2(type), ... }
@@ -3251,58 +3299,31 @@ static Stmt* impl_declaration(Parser* parser) {
     consume(parser, TOKEN_IDENTIFIER, "Expected type name after 'impl'");
     char* target_name = copy_identifier(&parser->previous);
 
-    // Optional generic type params: impl<T> List<T> { ... }
-    TypeParam* type_params = NULL;
-    int type_param_count = 0;
-    if (match(parser, TOKEN_LESS)) {
-        type_params = parse_type_params(parser, &type_param_count);
-    }
-
     // Optional trait implementation: impl Printable for MyType { ... }
     char* trait_name = NULL;
     if (match(parser, TOKEN_FOR)) {
-        // "impl TraitName for TypeName" — swap the names
         trait_name = target_name;
         consume(parser, TOKEN_IDENTIFIER, "Expected type name after 'for'");
         target_name = copy_identifier(&parser->previous);
     }
 
-    consume(parser, TOKEN_LBRACE, "Expected '{' after impl target");
-
-    // Parse method definitions (full function bodies)
-    int method_capacity = 8;
-    int method_count = 0;
-    Stmt** methods = ALLOCATE(Stmt*, method_capacity);
-
-    while (!check(parser, TOKEN_RBRACE) && !check(parser, TOKEN_EOF)) {
-        if (method_count >= method_capacity) {
-            method_capacity = GROW_CAPACITY(method_capacity);
-            methods = GROW_ARRAY(Stmt*, methods, method_count, method_capacity);
-        }
-
-        // Each item inside impl must be a function
-        consume(parser, TOKEN_FUNC, "Expected 'func' in impl block");
-        methods[method_count] = function_declaration(parser);
-        method_count++;
-
-        if (parser->panic_mode) {
-            synchronize_block(parser);
-        }
+    if (!check(parser, TOKEN_LBRACE)) {
+        error_at_current(parser, check(parser, TOKEN_LESS)
+            ? "'impl' for a generic class is not supported; declare the methods in the class"
+            : "Expected '{' after impl target");
+        free(trait_name);
+        free(target_name);
+        return NULL;
     }
-
-    consume(parser, TOKEN_RBRACE, "Expected '}' after impl body");
 
     Stmt* stmt = ALLOCATE(Stmt, 1);
     stmt->type = STMT_IMPL;
     stmt->line = line;
     stmt->column = col;
-    stmt->as.impl_stmt.target_name = target_name;
     stmt->as.impl_stmt.trait_name = trait_name;
-    stmt->as.impl_stmt.methods = methods;
-    stmt->as.impl_stmt.method_count = method_count;
-    stmt->as.impl_stmt.type_params = type_params;
-    stmt->as.impl_stmt.type_param_count = type_param_count;
-    generics_set_open_params(NULL, 0);
+    stmt->as.impl_stmt.body = class_rest(parser, target_name, target_name, line, col);
+    if (stmt->as.impl_stmt.body->as.class_stmt.field_count > 0)
+        error_at(parser, &parser->previous, "An 'impl' block can only declare methods");
     return stmt;
 }
 
@@ -3384,8 +3405,10 @@ Stmt** parse(Parser* parser, int* stmt_count) {
             statements = GROW_ARRAY(Stmt*, statements, count, capacity);
         }
         
-        statements[count++] = declaration(parser);
-        
+        statements[count] = declaration(parser);
+        if (statements[count]) statements[count]->file = report_file();
+        count++;
+
         if (parser->panic_mode) {
             synchronize(parser);
         }
@@ -3405,11 +3428,14 @@ static Stmt* parse_instance(const GenericInstance* instance, const GenericTempla
     init_lexer(&lexer, from->text);
     lexer.line = from->line;
     lexer.column = from->column;
+    report_set_file(from->file);
     init_parser(&parser, &lexer);
     stmt = from->is_class
         ? class_rest(&parser, name, from->name, from->decl_line, from->decl_column)
         : function_rest(&parser, name, from->decl_line, from->decl_column);
     parser_destroy(&parser);
+    if (stmt) stmt->file = from->file;
+    report_set_file(0);
     return stmt;
 }
 

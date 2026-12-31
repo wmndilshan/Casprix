@@ -137,7 +137,6 @@ static void handle_did_close(const cJSON *params, FILE *out) {
 static int stmt_symbol_kind(const Stmt *s) {
     switch (s->type) {
         case STMT_CLASS:    return 5;   /* Class     */
-        case STMT_STRUCT:   return 23;  /* Struct    */
         case STMT_ENUM:     return 10;  /* Enum      */
         case STMT_UNION:    return 23;  /* Struct-ish */
         case STMT_TRAIT:    return 11;  /* Interface */
@@ -148,7 +147,6 @@ static int stmt_symbol_kind(const Stmt *s) {
 static const char *stmt_symbol_name(const Stmt *s) {
     switch (s->type) {
         case STMT_CLASS:    return s->as.class_stmt.name;
-        case STMT_STRUCT:   return s->as.struct_stmt.name;
         case STMT_ENUM:     return s->as.enum_stmt.name;
         case STMT_UNION:    return s->as.union_stmt.name;
         case STMT_TRAIT:    return s->as.trait_stmt.name;

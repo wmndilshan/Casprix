@@ -99,7 +99,7 @@ void mir_lower_initialize_static_fields(MirLowerCtx* ctx, const Stmt* stmt) {
             mir_lower_store_arc_owned(ctx, slot, value,
                 mir_lower_expr_transfers_fresh_arc(ctx, field->default_value));
         else
-            mir_build_store(&ctx->builder, slot, mir_lower_coerce_int_width(ctx, value, type));
+            mir_build_store(&ctx->builder, slot, mir_lower_coerce(ctx, value, type));
     }
 }
 
