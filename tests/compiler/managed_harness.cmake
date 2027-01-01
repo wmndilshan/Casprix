@@ -237,25 +237,33 @@ function(managed_trap name source expect_regex)
     managed_shard_gate()
     set(input "${OUTPUT_DIR}/${name}.cpx")
     file(WRITE "${input}" "${source}\n")
-    execute_process(COMMAND "${CASPRIX_EXE}" --execute -O0 "${input}"
-        WORKING_DIRECTORY "${SOURCE_ROOT}"
-        RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
-    if(rc EQUAL 0 OR NOT "${outv}${errv}" MATCHES "${expect_regex}")
-        message(FATAL_ERROR "${name} CVM did not report '${expect_regex}' (rc=${rc}):\n${errv}\n${outv}")
-    endif()
-    foreach(mode IN ITEMS --native --mir-native-direct)
-        set(base "${OUTPUT_DIR}/${name}${mode}")
-        execute_process(COMMAND "${CASPRIX_EXE}" ${mode} -O0 -o "${base}" "${input}"
-            WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 120)
-        if(NOT rc EQUAL 0)
-            message(FATAL_ERROR "${name} ${mode} compile failed (${rc}):\n${errv}\n${outv}")
-        endif()
-        execute_process(COMMAND "${base}${EXE_SUFFIX}"
-            WORKING_DIRECTORY "${SOURCE_ROOT}"
-            RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 30)
-        if(rc EQUAL 0 OR NOT "${outv}${errv}" MATCHES "${expect_regex}")
-            message(FATAL_ERROR "${name} ${mode} did not abort with '${expect_regex}' (rc=${rc}):\n${errv}\n${outv}")
-        endif()
+    foreach(level IN ITEMS 0 2)
+        foreach(mode IN ITEMS --execute --native --mir-native-direct)
+            set(cell "${name} ${mode} O${level}")
+            set(command "${CASPRIX_EXE}" --execute --opt-level=${level} "${input}")
+            if(NOT mode STREQUAL "--execute")
+                set(base "${OUTPUT_DIR}/${name}_o${level}${mode}")
+                execute_process(COMMAND "${CASPRIX_EXE}" ${mode} --opt-level=${level}
+                        -o "${base}" "${input}"
+                    WORKING_DIRECTORY "${SOURCE_ROOT}"
+                    RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 120)
+                if(NOT rc EQUAL 0)
+                    message(FATAL_ERROR "${cell} compile failed (${rc}):\n${errv}\n${outv}")
+                endif()
+                set(command "${base}${EXE_SUFFIX}")
+            endif()
+            execute_process(COMMAND ${command}
+                WORKING_DIRECTORY "${SOURCE_ROOT}"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE outv ERROR_VARIABLE errv TIMEOUT 60)
+            if(rc EQUAL 0 OR NOT "${outv}${errv}" MATCHES "${expect_regex}")
+                message(FATAL_ERROR "${cell} did not stop with '${expect_regex}' (rc=${rc}):\n${errv}\n${outv}")
+            endif()
+            # The interpreter cleans up after the message and returns 70. A crash
+            # or a leak in the cleanup must not pass for the expected stop.
+            if("${outv}${errv}" MATCHES "Sanitizer:" OR
+               (mode STREQUAL "--execute" AND NOT "${rc}" STREQUAL "70"))
+                message(FATAL_ERROR "${cell} did not stop cleanly (rc=${rc}):\n${errv}\n${outv}")
+            endif()
+        endforeach()
     endforeach()
 endfunction()

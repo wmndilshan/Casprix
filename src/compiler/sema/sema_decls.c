@@ -7,7 +7,8 @@
 
 /* Binds a declared parameter in the current scope with everything calls and
  * member accesses through it need. Returns false for a duplicate name. */
-bool sema_declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param) {
+bool sema_declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param,
+                            int line, int column) {
     Symbol* symbol;
     if (!param->name) return true;
     if (!add_symbol(analyzer->symbols, param->name, SYMBOL_PARAMETER, param->type,
@@ -18,7 +19,8 @@ bool sema_declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param) 
     symbol->param_ownership = param->ownership;
     if (param->ownership == OWNERSHIP_BORROW) symbol->is_mutable = false;
     sema_declare_array_element(symbol, param->class_name, param->type_info);
-    if (param->type == TYPE_CLASS && param->class_name)
+    if (param->type == TYPE_CLASS &&
+        sema_check_type_name(analyzer, param->class_name, line, column) && param->class_name)
         symbol->class_info = lookup_class(analyzer->symbols, param->class_name);
     if (param->type == TYPE_FUNC && param->type_info)
         sema_apply_fn_signature_to_symbol(symbol, param->type_info);
@@ -45,6 +47,10 @@ void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     bool unsupported_type = sema_reject_unsupported_integer_type(func->return_type, stmt->line, stmt->column);
     unsupported_type |= sema_reject_unsupported_type_info(func->return_type_info, stmt->line, stmt->column);
+    if (func->return_type == TYPE_CLASS)
+        unsupported_type |= !sema_check_type_name(analyzer,
+            func->return_type_info ? func->return_type_info->type_name : NULL,
+            stmt->line, stmt->column);
     for (int i = 0; i < func->param_count; ++i)
         unsupported_type |= sema_reject_unsupported_integer_type(func->parameters[i].type, stmt->line, stmt->column) ||
                             sema_reject_unsupported_type_info(func->parameters[i].type_info, stmt->line, stmt->column);
@@ -95,7 +101,7 @@ void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     // Add parameters to symbol table
     for (int i = 0; i < func->param_count; i++) {
-        if (!sema_declare_parameter(analyzer, &func->parameters[i])) {
+        if (!sema_declare_parameter(analyzer, &func->parameters[i], stmt->line, stmt->column)) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Duplicate parameter name '%s'", func->parameters[i].name);
             report_semantic_error(stmt->line, stmt->column, msg);
@@ -108,7 +114,12 @@ void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     bool prev_in_async = analyzer->in_async_function;
 
     const TypeInfo* prev_return_info = analyzer->current_return_type_info;
+    const struct SemaMemory outer = *analyzer->memory;
 
+    analyzer->memory->loop = NULL;
+    analyzer->memory->construction = NULL;
+    analyzer->memory->lambda_scope = 0;
+    analyzer->memory->in_main = strcmp(func->name, "main") == 0;
     analyzer->current_function_return_type = func->return_type;
     analyzer->current_return_type_info = func->return_type_info;
     analyzer->in_function = true;
@@ -142,6 +153,8 @@ void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 
     sema_require_return(func->name, func->return_type, func->body, stmt->line, stmt->column);
+    if (!sema_branch_diverges(func->body))
+        sema_check_module_moves(analyzer, stmt->line, stmt->column);
     if (func->name && strcmp(func->name, "main") == 0) check_main_signature(func, stmt);
 
     /* ── Memory model: run escape analysis on function body ── */
@@ -181,6 +194,10 @@ void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     analyzer->current_return_type_info = prev_return_info;
     analyzer->in_function = prev_in_function;
     analyzer->in_async_function = prev_in_async;
+    analyzer->memory->loop = outer.loop;
+    analyzer->memory->construction = outer.construction;
+    analyzer->memory->lambda_scope = outer.lambda_scope;
+    analyzer->memory->in_main = outer.in_main;
 
     exit_scope(analyzer->symbols, &analyzer->scope_depth);
 }
@@ -194,6 +211,9 @@ void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     for (int i = 0; i < class_stmt->method_count; ++i) {
         MethodDecl* method = &class_stmt->methods[i];
         unsupported_type |= sema_reject_unsupported_integer_type(method->return_type, stmt->line, stmt->column);
+        if (method->return_type == TYPE_CLASS)
+            unsupported_type |= !sema_check_type_name(analyzer, method->return_class_name,
+                                                      stmt->line, stmt->column);
         for (int j = 0; j < method->param_count; ++j)
             unsupported_type |= sema_reject_unsupported_integer_type(method->parameters[j].type, stmt->line, stmt->column) ||
                                 sema_reject_unsupported_type_info(method->parameters[j].type_info, stmt->line, stmt->column);
@@ -228,6 +248,16 @@ void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                      "Immutable static field '%s' must have an initializer",
                      field->name);
             report_semantic_error(stmt->line, stmt->column, msg);
+        }
+
+        if (field->is_static && field->is_mutable && !field->default_value) {
+            const FieldSymbol* symbol = find_field(class_sym, field->name);
+            if (symbol && sema_field_needs_value(analyzer, symbol)) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "Static field '%s' must have an initializer: "
+                         "an enum has no empty value", field->name);
+                report_semantic_error(stmt->line, stmt->column, msg);
+            }
         }
 
         if (field->default_value) {
@@ -302,7 +332,7 @@ void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
         // Add parameters to scope
         for (int j = 0; j < method->param_count; j++) {
-            if (!sema_declare_parameter(analyzer, &method->parameters[j])) {
+            if (!sema_declare_parameter(analyzer, &method->parameters[j], stmt->line, stmt->column)) {
                 char msg[256];
                 snprintf(msg, sizeof(msg), "Duplicate parameter '%s' in method '%s'",
                         method->parameters[j].name, method->name);
@@ -310,14 +340,32 @@ void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             }
         }
 
+        const struct SemaMemory outer = *analyzer->memory;
+        SemaConstruction construction;
+        analyzer->memory->loop = NULL;
+        analyzer->memory->lambda_scope = 0;
+        analyzer->memory->in_main = false;
+        sema_construction_begin(analyzer, &construction, method_sym);
+
         // Analyze method body
         if (method->body) {
             sema_analyze_stmt(analyzer, method->body);
+            if (!sema_branch_diverges(method->body)) {
+                sema_check_module_moves(analyzer, stmt->line, stmt->column);
+                if (!construction.defaults_only)
+                    sema_require_constructed(analyzer, method->body->line, method->body->column,
+                                             "when the constructor ends");
+            }
             if (!method->is_constructor)
                 sema_require_return(method->name, method->return_type, method->body,
                                     stmt->line, stmt->column);
         }
 
+        sema_construction_free(&construction);
+        analyzer->memory->loop = outer.loop;
+        analyzer->memory->construction = outer.construction;
+        analyzer->memory->lambda_scope = outer.lambda_scope;
+        analyzer->memory->in_main = outer.in_main;
         exit_scope(analyzer->symbols, &analyzer->scope_depth);
 
         // Restore context

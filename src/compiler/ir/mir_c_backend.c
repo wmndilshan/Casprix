@@ -509,6 +509,8 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
     fprintf(data->out, "#include <string.h>\n");
     fprintf(data->out, "#include <math.h>\n\n");
     fprintf(data->out,
+        "static void cpx_fail(const char* why) { fflush(stdout); fprintf(stderr, \"Casprix runtime failure: %%s\\n\", why); abort(); }\n"
+        "static uint8_t* cpx_object(void* p) { if (!p) cpx_fail(\"" MIR_NULL_MESSAGE "\"); return (uint8_t*)p; }\n"
         "static void cpx_arithmetic_fail(const char* why) { fprintf(stderr, \"Casprix arithmetic failure: %%s\\n\", why); abort(); }\n"
         "static uint64_t cpx_int_mask(unsigned w) { return w == 64 ? UINT64_MAX : ((UINT64_C(1) << w) - 1); }\n"
         "static uint64_t cpx_int_binary(uint64_t a, uint64_t b, unsigned w, bool s, char op) {\n"
@@ -908,9 +910,10 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
                     if (sz > 0) cursor += sz;
                 }
             }
-            fprintf(data->out, "    cpx_v%u = (void*)((uint8_t*)", inst->result);
+            fprintf(data->out, "    cpx_v%u = (void*)(%s(", inst->result,
+                    inst->as.gep.checked ? "cpx_object" : "(uint8_t*)");
             c_emit_value(data->out, func, inst->as.gep.base, NULL);
-            fprintf(data->out, " + %d);\n", off);
+            fprintf(data->out, ") + %d);\n", off);
             break;
         }
         case MIR_GET_ELEM_PTR: {
@@ -1150,7 +1153,7 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             fprintf(data->out, c_is_main(func) ? "    return 0;\n" : "    return;\n");
             break;
         case MIR_UNREACHABLE:
-            fprintf(data->out, "    abort();\n");
+            fprintf(data->out, "    cpx_fail(\"%s\");\n", mir_trap_message(inst->as.trap));
             break;
         default:
             fprintf(data->out, "    /* unsupported MIR opcode %d */\n", inst->opcode);

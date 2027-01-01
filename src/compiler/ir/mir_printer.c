@@ -200,7 +200,7 @@ void mir_print_inst(MirInst* inst, FILE* out) {
             print_value(inst->as.mem.value, out);
             break;
         case MIR_GET_FIELD_PTR:
-            fprintf(out, "gep.field ");
+            fprintf(out, inst->as.gep.checked ? "gep.field.checked " : "gep.field ");
             print_value(inst->as.gep.base, out);
             fprintf(out, ", %d", inst->as.gep.field_index);
             break;
@@ -241,7 +241,7 @@ void mir_print_inst(MirInst* inst, FILE* out) {
             fprintf(out, "ret void");
             break;
         case MIR_UNREACHABLE:
-            fprintf(out, "unreachable");
+            fprintf(out, "unreachable \"%s\"", mir_trap_message(inst->as.trap));
             break;
 
         /* Calls */

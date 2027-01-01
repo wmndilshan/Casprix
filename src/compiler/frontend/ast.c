@@ -186,7 +186,7 @@ Expr* create_array_literal_expr(Expr** elements, int count, int line, int col) {
 
 // Statement creators
 Stmt* create_declaration_stmt(char* name, DataType type, Expr* init, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_DECLARATION;
     stmt->line = line;
     stmt->column = col;
@@ -202,7 +202,7 @@ Stmt* create_declaration_stmt(char* name, DataType type, Expr* init, int line, i
 }
 
 Stmt* create_assignment_stmt(Expr* target, Expr* value, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_ASSIGNMENT;
     stmt->line = line;
     stmt->column = col;
@@ -212,7 +212,7 @@ Stmt* create_assignment_stmt(Expr* target, Expr* value, int line, int col) {
 }
 
 Stmt* create_print_stmt(Expr* expr, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_PRINT;
     stmt->line = line;
     stmt->column = col;
@@ -221,7 +221,7 @@ Stmt* create_print_stmt(Expr* expr, int line, int col) {
 }
 
 Stmt* create_if_stmt(Expr* cond, Stmt* then_br, Stmt* else_br, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_IF;
     stmt->line = line;
     stmt->column = col;
@@ -233,7 +233,7 @@ Stmt* create_if_stmt(Expr* cond, Stmt* then_br, Stmt* else_br, int line, int col
 
 Stmt* create_for_stmt(char* var, DataType type, Expr* init, Expr* cond,
                       Stmt* incr, Stmt* body, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_FOR;
     stmt->line = line;
     stmt->column = col;
@@ -247,7 +247,7 @@ Stmt* create_for_stmt(char* var, DataType type, Expr* init, Expr* cond,
 }
 
 Stmt* create_while_stmt(Expr* cond, Stmt* body, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_WHILE;
     stmt->line = line;
     stmt->column = col;
@@ -258,7 +258,7 @@ Stmt* create_while_stmt(Expr* cond, Stmt* body, int line, int col) {
 
 Stmt* create_function_stmt(char* name, Parameter* params, int param_count,
                            DataType ret_type, Stmt* body, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_FUNCTION;
     stmt->line = line;
     stmt->column = col;
@@ -275,7 +275,7 @@ Stmt* create_function_stmt(char* name, Parameter* params, int param_count,
 }
 
 Stmt* create_return_stmt(Expr* value, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_RETURN;
     stmt->line = line;
     stmt->column = col;
@@ -284,7 +284,7 @@ Stmt* create_return_stmt(Expr* value, int line, int col) {
 }
 
 Stmt* create_expr_stmt(Expr* expr, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_EXPR;
     stmt->line = line;
     stmt->column = col;
@@ -293,7 +293,7 @@ Stmt* create_expr_stmt(Expr* expr, int line, int col) {
 }
 
 Stmt* create_block_stmt(Stmt** stmts, int count, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_BLOCK;
     stmt->line = line;
     stmt->column = col;
@@ -304,7 +304,7 @@ Stmt* create_block_stmt(Stmt** stmts, int count, int line, int col) {
 }
 
 Stmt* create_include_stmt(char* module_name, char* alias, bool is_import, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_INCLUDE;
     stmt->line = line;
     stmt->column = col;
@@ -315,7 +315,7 @@ Stmt* create_include_stmt(char* module_name, char* alias, bool is_import, int li
 }
 
 Stmt* create_break_stmt(int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_BREAK;
     stmt->line = line;
     stmt->column = col;
@@ -323,7 +323,7 @@ Stmt* create_break_stmt(int line, int col) {
 }
 
 Stmt* create_continue_stmt(int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_CONTINUE;
     stmt->line = line;
     stmt->column = col;
@@ -332,7 +332,7 @@ Stmt* create_continue_stmt(int line, int col) {
 
 Stmt* create_class_stmt(char* name, char* parent_name, FieldDecl* fields, int field_count,
                         MethodDecl* methods, int method_count, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_CLASS;
     stmt->line = line;
     stmt->column = col;
@@ -352,7 +352,7 @@ Stmt* create_class_stmt(char* name, char* parent_name, FieldDecl* fields, int fi
 
 Stmt* create_extern_stmt(char* name, Parameter* params, int param_count,
                          DataType ret_type, char* class_name, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_EXTERN;
     stmt->line = line;
     stmt->column = col;
@@ -1215,7 +1215,7 @@ const char* datatype_to_string(DataType type) {
 // ============================================================================
 
 Stmt* create_enum_stmt(char* name, EnumVariant* variants, int variant_count, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_ENUM;
     stmt->line = line;
     stmt->column = col;
@@ -1229,7 +1229,7 @@ Stmt* create_enum_stmt(char* name, EnumVariant* variants, int variant_count, int
 }
 
 Stmt* create_union_stmt(char* name, UnionField* fields, int field_count, int line, int col) {
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_UNION;
     stmt->line = line;
     stmt->column = col;

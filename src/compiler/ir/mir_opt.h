@@ -59,6 +59,8 @@ int mir_pass_simplify_cfg(MirFunction* func);
  * names the pass. For finding the pass behind a wrong result, and for measuring:
  * join-blocks, arc-elision, arc-handover. */
 bool mir_pass_enabled(const char* name);
+/* Removes null checks that cannot fail; returns how many. */
+int mir_pass_null_checks(MirFunction* func);
 
 /* mir_arc_opt.c. The second one needs the calls as lowering made them. */
 int mir_pass_arc_elision(MirFunction* func);

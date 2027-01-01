@@ -22,6 +22,20 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - Added security, support, community conduct, and formatting policies.
 
 ### Fixed
+- Using a reference that was never assigned crashed the program. It stops with a
+  message now, with every backend except the legacy one:
+  `docs/architecture/memory-safety.md`.
+- A constructor could leave an enum field without a value, which crashed the first
+  `match`. Every path has to assign it.
+- Moves in loops: a move before `break` or `continue` or in the condition was
+  forgotten, and `--safe-mode` refused objects made and moved in each round.
+- A closure could move a variable of the function around it, and a module variable
+  could stay moved after its function returned. Both are errors.
+- An unused generic function that mentions a generic class was refused with
+  "Undefined class". Generic names without type arguments and unknown type names in
+  signatures were accepted.
+- The last arm of a `match` ran for an enum object that is none of its variants.
+- The interpreter needed quadratic time to release many objects.
 - An index outside a fixed array stops the program. `--native` and
   `--mir-native-direct` read or wrote memory beside the array.
 - A `match` arm that can never run, a value of another enum, a method that returns

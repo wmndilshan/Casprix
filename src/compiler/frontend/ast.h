@@ -667,6 +667,7 @@ struct Stmt {
     int line;
     int column;
     int file; /* source map id, set for top-level statements only */
+    bool instantiated; /* a template whose instances are checked in its place */
 
     union {
         DeclarationStmt declaration;

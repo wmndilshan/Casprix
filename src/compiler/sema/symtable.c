@@ -106,6 +106,7 @@ bool add_symbol(SymbolTable* table, const char* name, SymbolKind kind,
     symbol->kind = kind;
     symbol->type = type;
     symbol->scope_depth = scope_depth;
+    symbol->is_template = false;
     symbol->is_initialized = false;
     symbol->is_mutable = true;
     symbol->is_const = false;
@@ -261,6 +262,7 @@ bool add_class(SymbolTable* table, const char* name, const char* parent_name, in
     cls->has_payloads = false;
     cls->is_variant = false;
     cls->variant_index = 0;
+    cls->is_template = false;
     cls->template_name = NULL;
     cls->enum_variants = NULL;
     cls->enum_variant_count = 0;

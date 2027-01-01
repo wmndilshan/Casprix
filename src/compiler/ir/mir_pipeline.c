@@ -107,6 +107,9 @@ MirPipelineResult mir_pipeline_prepare(Stmt** statements, int stmt_count,
 
     if (opts->optimize) {
         MirOptStats opt = {0};
+        if (opts->opt_level >= 1 && mir_pass_enabled("null-checks"))
+            for (MirFunction* f = result.module->func_list; f; f = f->next_func)
+                mir_pass_null_checks(f);
         mir_optimize_module(result.module, (MirOptLevel)opts->opt_level, &opt);
     }
 

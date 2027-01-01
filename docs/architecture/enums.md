@@ -46,9 +46,8 @@ from left to right. An enum value does not change after that; a variable of the
 type can be given another one.
 
 **Fields.** `new C()` is an error if `C` has a field of an enum with values, no
-initial value for it and no constructor. A constructor has to assign the field:
-that is not checked, and like every object that was never assigned, a `match` on it
-stops the program.
+initial value for it and no constructor. A constructor has to assign the field on
+every path; see [initialization](memory-safety.md#constructors).
 
 **Generic enums.** Each list of arguments makes a type of its own.
 `Option<int>` and `Option<f64>` do not mix. In patterns the arguments are left out:
@@ -125,14 +124,15 @@ among its own values, so releasing an object or looking for cycles never touches
 values of another variant; there is no place where they could be.
 
 - The compiler sets the tag when it makes the object, and nothing can assign it.
-  Reading a value is only possible in an arm, after the tag was compared. The last
-  arm of a `match` that covers everything is entered without another comparison.
+  Reading a value is only possible in an arm, after the tag was compared. This
+  includes the last arm of a `match` that covers everything: an object that is none
+  of the variants stops the program.
 - Sizes and offsets are those of class fields, with the same limits
   ([sema_classes.c](../../src/compiler/sema/sema_classes.c)). The MIR verifier
   refuses an object whose references lie outside it, and the direct backend
   checks it again.
-- Matching adds no MIR instruction. It is loads, comparisons and branches, which
-  every pass and backend already knows.
+- Matching has no MIR instruction of its own. It is checked loads, comparisons,
+  branches and a trap, which every pass and backend knows.
 
 Each value of an enum with values is one allocation, also `None`.
 

@@ -207,6 +207,7 @@ set(SEMA_SOURCES
     src/compiler/sema/sema_stmts.c
     src/compiler/sema/sema_types.c
     src/compiler/sema/sema_closures.c
+    src/compiler/sema/sema_construct.c
     src/compiler/sema/sema_strbuf.c
     src/compiler/sema/symtable.c
     src/compiler/sema/ownership_check.c
@@ -242,6 +243,7 @@ set(MIR_SOURCES
     src/compiler/ir/mir_extern.c
     src/compiler/ir/mir_opt.c
     src/compiler/ir/mir_arc_opt.c
+    src/compiler/ir/mir_null_checks.c
     src/compiler/ir/mir_arc_report.c
     src/compiler/ir/mir_consteval.c
     src/compiler/ir/mir_borrow.c

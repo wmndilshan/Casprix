@@ -327,6 +327,11 @@ static void analyze_variable_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     }
 
     if (symbol->kind == SYMBOL_FUNCTION) {
+        if (symbol->is_template &&
+            sema_report_template(analyzer, symbol->name, expr->line, expr->column)) {
+            expr->data_type = TYPE_ERROR;
+            return;
+        }
         expr->data_type = TYPE_FUNC;
         if (expr->type_info) {
             free_type_info(expr->type_info);
@@ -610,6 +615,8 @@ void sema_analyze_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             break;
         case EXPR_THIS:
             sema_analyze_this_expr(analyzer, expr);
+            sema_require_constructed(analyzer, expr->line, expr->column,
+                                     "when the object is used as a whole");
             break;
         case EXPR_SUPER:
             sema_analyze_super_expr(analyzer, expr);

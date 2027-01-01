@@ -266,6 +266,12 @@ typedef enum {
     MIR_DEBUGLOC,           /* source location annotation          */
 } MirOpcode;
 
+/* Why control can reach a MIR_UNREACHABLE. */
+typedef enum {
+    MIR_TRAP_UNREACHABLE, /* only if the compiler is wrong */
+    MIR_TRAP_ENUM         /* an enum value that is none of the variants */
+} MirTrap;
+
 /* Number of logical lanes carried by a VEC_* instruction. A value of 0
  * means "use the native lane count for the selected SIMD target". */
 typedef struct {
@@ -312,7 +318,11 @@ struct MirInst {
         struct { MirValueId ptr; MirValueId value; /* value only for store */ } mem;
 
         /* Memory: get field/elem ptr */
-        struct { MirValueId base; int field_index; MirValueId index; } gep;
+        struct { MirValueId base; int field_index; MirValueId index;
+                 bool checked; /* field pointer: stops the program if base is null */ } gep;
+
+        /* Control flow: unreachable */
+        MirTrap trap;
 
         /* Control flow: branch */
         struct { MirBlock* target; } br;
@@ -646,6 +656,8 @@ MirValueId mir_build_alloca(MirBuilder* b, MirType* type);
 MirValueId mir_build_load(MirBuilder* b, MirValueId ptr, MirType* type);
 void       mir_build_store(MirBuilder* b, MirValueId ptr, MirValueId value);
 MirValueId mir_build_get_field_ptr(MirBuilder* b, MirValueId base, int field_idx);
+/* Makes the field pointer that was just built refuse a null object. */
+MirValueId mir_build_checked(MirBuilder* b, MirValueId field_ptr);
 MirValueId mir_build_get_field_ptr_typed(MirBuilder* b, MirValueId base,
                                           int field_idx, MirType* result_type);
 MirValueId mir_build_get_elem_ptr(MirBuilder* b, MirValueId base, MirValueId idx);
@@ -659,6 +671,11 @@ void       mir_build_condbr(MirBuilder* b, MirValueId cond,
                              MirBlock* true_bb, MirBlock* false_bb);
 void       mir_build_ret(MirBuilder* b, MirValueId value);
 void       mir_build_ret_void(MirBuilder* b);
+/* Ends the program with the message of `trap`. */
+void       mir_build_unreachable(MirBuilder* b, MirTrap trap);
+/* What a program that stops this way says, the same with every backend. */
+#define MIR_NULL_MESSAGE "use of an empty reference (null)"
+const char* mir_trap_message(MirTrap trap);
 MirValueId mir_build_suspend(MirBuilder* b, MirBlock* resume_bb, MirValueId future);
 
 /* Calls */

@@ -307,7 +307,15 @@ MirValueId mir_build_get_field_ptr_typed(MirBuilder* b, MirValueId base,
     inst->as.gep.base = base;
     inst->as.gep.field_index = field_idx;
     inst->as.gep.index = MIR_VALUE_NONE;
+    inst->as.gep.checked = false;
     return emit(b, inst);
+}
+
+MirValueId mir_build_checked(MirBuilder* b, MirValueId field_ptr) {
+    MirInst* last = b->current_block->last;
+    assert(last && last->opcode == MIR_GET_FIELD_PTR && last->result == field_ptr);
+    last->as.gep.checked = true;
+    return field_ptr;
 }
 
 MirValueId mir_build_get_field_ptr(MirBuilder* b, MirValueId base, int field_idx) {
@@ -359,6 +367,16 @@ void mir_build_ret(MirBuilder* b, MirValueId value) {
 void mir_build_ret_void(MirBuilder* b) {
     MirInst* inst = alloc_inst(b, MIR_RET_VOID, mir_type_void(b->module));
     emit_void(b, inst);
+}
+
+void mir_build_unreachable(MirBuilder* b, MirTrap trap) {
+    MirInst* inst = alloc_inst(b, MIR_UNREACHABLE, mir_type_void(b->module));
+    inst->as.trap = trap;
+    emit_void(b, inst);
+}
+
+const char* mir_trap_message(MirTrap trap) {
+    return trap == MIR_TRAP_ENUM ? "invalid enum value" : "unreachable code was reached";
 }
 
 MirValueId mir_build_suspend(MirBuilder* b, MirBlock* resume_bb, MirValueId future) {

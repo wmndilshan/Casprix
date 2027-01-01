@@ -666,7 +666,7 @@ void sema_analyze_propagation(SemanticAnalyzer* analyzer, Expr* expr, ClassSymbo
     arms[1].body = create_return_stmt(variant_use(target, target_failure,
                                                   failure->field_count ? "__error" : NULL, expr),
                                       expr->line, expr->column);
-    match = ALLOCATE(Stmt, 1);
+    match = (Stmt*)calloc(1, sizeof(Stmt));
     memset(match, 0, sizeof(*match));
     match->type = STMT_MATCH;
     match->line = expr->line;

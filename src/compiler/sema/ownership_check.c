@@ -3,7 +3,7 @@
  */
 
 #include "ownership_check.h"
-#include "compiler/sema/symtable.h"
+#include "compiler/sema/sema_internal.h"
 #include "support/log.h"
 #include "support/error.h"
 #include <string.h>
@@ -404,6 +404,17 @@ void mark_moved(OwnershipChecker* checker, const char* var_name, int line) {
 
     Symbol* sym = lookup_symbol(checker->analyzer->symbols, var_name);
     if (!sym) return;
+
+    /* The body can run again, and would then find an empty place. */
+    if (sym->scope_depth < checker->analyzer->memory->lambda_scope) {
+        if (!checker->suppress_diagnostics) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Cannot move '%s' out of a closure: it belongs to the "
+                     "surroundings, and the closure can be called again", var_name);
+            report_semantic_error(line, 0, msg);
+        }
+        return;
+    }
 
     OwnershipInfo* info = get_ownership_info(sym);
 

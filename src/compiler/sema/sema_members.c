@@ -163,8 +163,13 @@ void sema_analyze_super_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             return;
         }
 
+        if (!method->is_constructor)
+            sema_require_constructed(analyzer, expr->line, expr->column,
+                                     "when a method of the object is called");
         sema_analyze_method_call(analyzer, expr, parent_class, method, super_expr->arguments,
                                  super_expr->arg_count);
+        if (method->is_constructor && !analyzer->memory->lambda_scope)
+            sema_parent_constructed(analyzer, parent_class);
     } else {
         // Look for field in parent class
         FieldSymbol* field = find_field(parent_class, super_expr->member_name);
@@ -178,6 +183,7 @@ void sema_analyze_super_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         }
 
         set_field_type(analyzer, expr, parent_class, field);
+        if (!sema_check_field_read(analyzer, expr, field)) expr->data_type = TYPE_ERROR;
     }
 }
 
@@ -265,7 +271,11 @@ void sema_analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     {
         bool saved_lvalue = analyzer->in_lvalue;
         analyzer->in_lvalue = false;
-        sema_analyze_expr(analyzer, member->object);
+        /* Reaching a field through `this` does not use the object as a whole. */
+        if (member->object->type == EXPR_THIS && !analyzer->memory->lambda_scope)
+            sema_analyze_this_expr(analyzer, member->object);
+        else
+            sema_analyze_expr(analyzer, member->object);
         analyzer->in_lvalue = saved_lvalue;
     }
 
@@ -380,6 +390,9 @@ void sema_analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
 
         sema_analyze_method_call(analyzer, expr, class_sym, method, member->arguments,
                                  member->arg_count);
+        if (member->object->type == EXPR_THIS)
+            sema_require_constructed(analyzer, expr->line, expr->column,
+                                     "when a method of the object is called");
     } else {
         // Field access
         FieldSymbol* field = find_field(class_sym, member->member_name);
@@ -402,6 +415,8 @@ void sema_analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         }
 
         set_field_type(analyzer, expr, class_sym, field);
+        if (member->object->type == EXPR_THIS && !sema_check_field_read(analyzer, expr, field))
+            expr->data_type = TYPE_ERROR;
     }
 }
 

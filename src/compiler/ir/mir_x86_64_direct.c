@@ -11,19 +11,34 @@
 #if defined(_WIN32)
 #define DIRECT_ARG0 "rcx"
 #define DIRECT_ARG0_ZERO "xor ecx, ecx"
+#define DIRECT_ARG1 "rdx"
+#define DIRECT_ARG2 "r8"
+#define DIRECT_WRITE "_write"
 #else
 #define DIRECT_ARG0 "rdi"
 #define DIRECT_ARG0_ZERO "xor edi, edi"
+#define DIRECT_ARG1 "rsi"
+#define DIRECT_ARG2 "rdx"
+#define DIRECT_WRITE "write"
 #endif
+
+/* Where a program goes that cannot continue, and what it says. */
+enum { FAIL_ENUM, FAIL_UNREACHABLE, FAIL_NULL, FAIL_COUNT = 7 };
+static const struct { const char* label; const char* message; } fail_kinds[FAIL_COUNT] = {
+    [FAIL_ENUM] = { "__casprix_fail_enum", NULL },
+    [FAIL_UNREACHABLE] = { "__casprix_fail_unreachable", NULL },
+    [FAIL_NULL] = { "__casprix_fail_null", "Casprix runtime failure: " MIR_NULL_MESSAGE },
+    { "__casprix_fail_divzero", "Casprix arithmetic failure: division by zero" },
+    { "__casprix_fail_modzero", "Casprix arithmetic failure: remainder by zero" },
+    { "__casprix_fail_divoverflow", "Casprix arithmetic failure: signed division overflow" },
+    { "__casprix_fail_shift", "Casprix arithmetic failure: invalid shift count" },
+};
 
 typedef struct DirectEmit {
     FILE* out;
     MirModule* module;
     unsigned seq;
-    bool fail_div0;
-    bool fail_mod0;
-    bool fail_overflow;
-    bool fail_shift;
+    bool fails[FAIL_COUNT]; /* which failure messages the program needs */
     const char* externs[64];
     int n_externs;
     size_t* alloca_disp;
@@ -239,10 +254,8 @@ static bool emit_jump_to_edge(FILE* out, MirFunction* func, MirBlock* pred, MirB
 }
 
 static bool emit_fail(DirectEmit* em, const char* label) {
-    if (strcmp(label, "__casprix_fail_divzero") == 0) em->fail_div0 = true;
-    else if (strcmp(label, "__casprix_fail_modzero") == 0) em->fail_mod0 = true;
-    else if (strcmp(label, "__casprix_fail_divoverflow") == 0) em->fail_overflow = true;
-    else em->fail_shift = true;
+    for (int i = 0; i < FAIL_COUNT; i++)
+        if (strcmp(label, fail_kinds[i].label) == 0) em->fails[i] = true;
     return fprintf(em->out, "    jmp %s\n", label) >= 0;
 }
 
@@ -531,6 +544,9 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             if (fprintf(em->out, "    xor eax, eax\n") < 0) return false;
             if (!emit_restore_saved(em->out, em->alloc)) return false;
             return fprintf(em->out, "    mov rsp, rbp\n    pop rbp\n    ret\n") >= 0;
+        case MIR_UNREACHABLE:
+            return emit_fail(em, fail_kinds[inst->as.trap == MIR_TRAP_ENUM ? FAIL_ENUM
+                                                                          : FAIL_UNREACHABLE].label);
         case MIR_CALL:
         case MIR_CALL_INDIRECT:
             return emit_call(em, func, inst);
@@ -694,6 +710,12 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
                 return false;
             }
             if (!emit_load(em->out, "rax", inst->as.gep.base)) return false;
+            if (inst->as.gep.checked) {
+                const unsigned id = em->seq++;
+                if (fprintf(em->out, "    test rax, rax\n    jnz .object_%u\n", id) < 0 ||
+                    !emit_fail(em, fail_kinds[FAIL_NULL].label) ||
+                    fprintf(em->out, ".object_%u:\n", id) < 0) return false;
+            }
             if (offset != 0 &&
                 fprintf(em->out, "    add rax, %" PRIu64 "\n", (uint64_t)offset) < 0)
                 return false;
@@ -878,57 +900,44 @@ static bool emit_terminator(DirectEmit* em, MirFunction* func, MirBlock* block, 
     return emit_instruction(em, func, inst);
 }
 
-static bool emit_fail_stub(FILE* out, const char* label, const char* symbol) {
-    return fprintf(out,
-                   "%s:\n"
-                   "    lea %s, [rel %s]\n"
-                   "    call __casprix_arithmetic_failure\n"
-                   "    ud2\n",
-                   label, DIRECT_ARG0, symbol) >= 0;
-}
-
+/* The message goes to stderr, after everything the program has printed. */
 static bool emit_failure_runtime(FILE* out, const DirectEmit* em) {
-    if (!em->fail_div0 && !em->fail_mod0 && !em->fail_overflow && !em->fail_shift)
-        return true;
-    if (fprintf(out, "\nsection .data\n") < 0) return false;
-    if (em->fail_div0 &&
-        fprintf(out, "__casprix_err_divzero db \"Casprix arithmetic failure: division by zero\", 0\n") < 0)
-        return false;
-    if (em->fail_mod0 &&
-        fprintf(out, "__casprix_err_modzero db \"Casprix arithmetic failure: remainder by zero\", 0\n") < 0)
-        return false;
-    if (em->fail_overflow &&
-        fprintf(out, "__casprix_err_divoverflow db \"Casprix arithmetic failure: signed division overflow\", 0\n") < 0)
-        return false;
-    if (em->fail_shift &&
-        fprintf(out, "__casprix_err_shift db \"Casprix arithmetic failure: invalid shift count\", 0\n") < 0)
-        return false;
-    if (fprintf(out,
-                "\nsection .text\n"
-                "extern puts\nextern fflush\nextern abort\n") < 0) return false;
-    if (em->fail_div0 && !emit_fail_stub(out, "__casprix_fail_divzero", "__casprix_err_divzero"))
-        return false;
-    if (em->fail_mod0 && !emit_fail_stub(out, "__casprix_fail_modzero", "__casprix_err_modzero"))
-        return false;
-    if (em->fail_overflow &&
-        !emit_fail_stub(out, "__casprix_fail_divoverflow", "__casprix_err_divoverflow"))
-        return false;
-    if (em->fail_shift && !emit_fail_stub(out, "__casprix_fail_shift", "__casprix_err_shift"))
-        return false;
-    if (fprintf(out,
-                "__casprix_arithmetic_failure:\n"
-                "    push rbp\n"
-                "    mov rbp, rsp\n") < 0) return false;
-#if defined(_WIN32)
-    if (fprintf(out, "    sub rsp, 32\n") < 0) return false;
-#endif
+    bool needed = false;
+    for (int i = 0; i < FAIL_COUNT; i++) {
+        const char* text = fail_kinds[i].message;
+        if (!em->fails[i]) continue;
+        if (!needed && fprintf(out, "\nextern fflush\nextern abort\nextern " DIRECT_WRITE "\n") < 0)
+            return false;
+        needed = true;
+        if (fprintf(out, "\nsection .data\n%s_text db \"%s%s\", 10\n%s_size equ $ - %s_text\nsection .text\n"
+                    "%s:\n"
+                    "    lea " DIRECT_ARG1 ", [rel %s_text]\n"
+                    "    mov " DIRECT_ARG2 ", %s_size\n"
+                    "    call __casprix_arithmetic_failure\n"
+                    "    ud2\n",
+                    fail_kinds[i].label, text ? "" : "Casprix runtime failure: ",
+                    text ? text : mir_trap_message(i == FAIL_ENUM ? MIR_TRAP_ENUM
+                                                                  : MIR_TRAP_UNREACHABLE),
+                    fail_kinds[i].label, fail_kinds[i].label, fail_kinds[i].label,
+                    fail_kinds[i].label, fail_kinds[i].label) < 0)
+            return false;
+    }
+    if (!needed) return true;
     return fprintf(out,
-                   "    call puts\n"
-                   "    %s\n"
+                   "__casprix_arithmetic_failure:\n"
+                   "    push rbp\n"
+                   "    mov rbp, rsp\n"
+                   "    sub rsp, 48\n"
+                   "    mov qword [rbp - 8], " DIRECT_ARG1 "\n"
+                   "    mov qword [rbp - 16], " DIRECT_ARG2 "\n"
+                   "    " DIRECT_ARG0_ZERO "\n"
                    "    call fflush\n"
+                   "    mov " DIRECT_ARG0 ", 2\n"
+                   "    mov " DIRECT_ARG1 ", qword [rbp - 8]\n"
+                   "    mov " DIRECT_ARG2 ", qword [rbp - 16]\n"
+                   "    call " DIRECT_WRITE "\n"
                    "    call abort\n"
-                   "    ud2\n",
-                   DIRECT_ARG0_ZERO) >= 0;
+                   "    ud2\n") >= 0;
 }
 
 /* Module variables start as zero, which is also the empty managed value: the

@@ -100,6 +100,10 @@ typedef struct {
 } MirStaticArray;
 MirStaticArray mir_lower_static_array(MirLowerCtx* ctx, Expr* array);
 MirType* mir_lower_static_array_type(MirLowerCtx* ctx, const TypeInfo* info);
+/* Stops the program if the value is null. A reference is empty until a field or
+ * module variable gets a value, and after a move; so the check is where an
+ * object is used, not where a reference is copied. */
+void mir_lower_require_object(MirLowerCtx* ctx, const Expr* expr, MirValueId object);
 MirValueId mir_lower_field_ptr(MirLowerCtx* ctx, const Expr* object, MirValueId object_value,
                                const char* member_name, MirType* ptr_type);
 /* The same for a field that is already known. ptr_type NULL is a plain pointer. */

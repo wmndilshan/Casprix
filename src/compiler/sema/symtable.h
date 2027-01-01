@@ -69,6 +69,7 @@ struct ClassSymbol {
     int variant_index; // Tag of an is_variant class
     char** enum_variants;
     int enum_variant_count;
+    bool is_template;  // Declared with type parameters: only its instances are types
     const char* template_name; // `Option` for an instance of Option<T>; borrowed from the AST
 };
 
@@ -96,6 +97,7 @@ typedef struct {
     SymbolKind kind;
     DataType type;
     int scope_depth;
+    bool is_template; /* a function with type parameters */
     bool is_initialized;
     bool is_mutable;
     bool is_const;
