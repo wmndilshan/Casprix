@@ -30,6 +30,7 @@ typedef struct MirLoop {
     MirBlock*       continue_bb;
     int             arc_depth;    /* ownership scope outside the loop body */
     struct MirHandler* handler;   /* the try statement around the loop */
+    int             temp_base;    /* unnamed values owned outside the loop */
     struct MirLoop* outer;
 } MirLoop;
 
@@ -51,6 +52,10 @@ typedef struct {
     MirModule*      module;
     MirBuilder      builder;
     SymbolTable*    symtable;
+
+    /* Where the match expression being lowered puts its value. */
+    MirValueId      match_slot;
+    MirType*        match_type;
 
     /* Variable name → alloca MirValueId mapping (per-function) */
     struct {

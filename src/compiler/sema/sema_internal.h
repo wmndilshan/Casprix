@@ -37,6 +37,14 @@ typedef struct {
  * arrays stay untracked: only a whole-object initializer marks them. */
 #define STATIC_ARRAY_TRACK_MAX 4096
 
+/* The state in which the paths of a statement that end normally meet. Starts
+ * as zero. */
+typedef struct {
+    bool             reached;
+    OwnStateSnapshot moves;   /* moved on any of them */
+    InitFlagSnap     init;    /* initialized on all of them */
+} SemaJoin;
+
 /* === functions === */
 
 /* sema_types.c */
@@ -77,6 +85,10 @@ void sema_init_flags_merge(const InitFlagSnap* pre,
 /* Marks what is initialized in `snap` as initialized now as well. */
 void sema_init_flags_add(const InitFlagSnap* snap);
 void sema_init_flags_free(InitFlagSnap* snap);
+/* Adds the current state to the join, unless `body` never ends normally. */
+void sema_join_add(SemanticAnalyzer* analyzer, SemaJoin* join, const InitFlagSnap* before,
+                   Stmt* body);
+void sema_join_free(SemaJoin* join);
 bool sema_branch_diverges(Stmt* s);
 void sema_require_return(const char* name, DataType return_type, Stmt* body,
                          int line, int column);
@@ -105,6 +117,24 @@ void sema_validate_assignment_target_mutability(SemanticAnalyzer* analyzer, Stmt
 void sema_record_reassigned_captures(SemanticAnalyzer* analyzer, const Expr* target);
 void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr);
 
+/* sema_enums.c */
+void sema_preregister_enum(SemanticAnalyzer* analyzer, Stmt* stmt);
+void sema_analyze_enum_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
+ClassSymbol* sema_variant_class(SemanticAnalyzer* analyzer, const ClassSymbol* type,
+                                const char* variant);
+void sema_make_variant(Expr* expr, const ClassSymbol* variant, Expr** arguments, int arg_count);
+bool sema_check_variant_arity(const Expr* expr, const ClassSymbol* variant, int arg_count);
+void sema_analyze_variant_access(SemanticAnalyzer* analyzer, Expr* expr, ClassSymbol* type);
+
+/* sema_match.c */
+void sema_analyze_match_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
+void sema_analyze_match_expr(SemanticAnalyzer* analyzer, Expr* expr);
+/* The assignment without a target that gives a match its value. */
+void sema_analyze_match_value(SemanticAnalyzer* analyzer, Stmt* stmt);
+/* `operand?` for an enum like Result or Option. */
+bool sema_is_open_type(SemanticAnalyzer* analyzer, const TypeInfo* type);
+void sema_analyze_propagation(SemanticAnalyzer* analyzer, Expr* expr, ClassSymbol* type);
+
 /* sema_stmts.c */
 void sema_analyze_block_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
@@ -118,8 +148,6 @@ bool sema_declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param);
 void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_extern_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
-void sema_preregister_enum(SemanticAnalyzer* analyzer, Stmt* stmt);
-void sema_analyze_enum_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_preregister_union(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_union_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_preregister_trait(SemanticAnalyzer* analyzer, Stmt* stmt);

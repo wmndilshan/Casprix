@@ -172,6 +172,30 @@ in that run, and three tests failed. Each passed when it was run again alone:
 
 Next: cleanup blocks shared by several calls, then step U2.
 
+## Language Completeness
+
+On the branch `feat/language-completeness`, started from `main` at `5ad1880`:
+conversions with `as`, struct literals, generic structs, fixed arrays in objects
+and bounds checks of fixed arrays. The rules are in `docs/CASPRIX_SYNTAX_EBNF.md`,
+sections 10.1 to 10.3; the backends in `docs/architecture/backend-capabilities.md`.
+Tests: `compiler_conversions`, `compiler_cast_matrix`, `compiler_struct_literals`,
+`compiler_fixed_arrays`.
+
+Unions are refused. Before they can work, the language has to say what reading a
+member means that was not written last, and who releases a managed member that is
+overwritten. Enum variants with values cover most uses and need neither answer.
+
+## Enums With Values
+
+On the branch `feat/algebraic-data-types`, started from `main` at `5ad1880` with the
+changes of the previous section, which `main` did not contain. Rules, layout and
+ownership: `docs/architecture/enums.md`. Tests: `compiler_payload_enums`,
+`compiler_enum_errors`.
+
+Not done, each a decision about the language: conditions on arms, alternatives in a
+pattern, patterns for fields of structs, inference of type arguments, `==` and
+`print` for enum values, conversion between error types in `?`.
+
 ## Files Left Alone
 
 These files in the working tree are not part of the project and were not made in

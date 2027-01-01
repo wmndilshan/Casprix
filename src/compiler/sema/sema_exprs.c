@@ -5,6 +5,12 @@
 #include "compiler/sema/sema_internal.h"
 #include "compiler/sema/sema_closures.h"
 
+static bool is_payload_enum(SemanticAnalyzer* analyzer, const Expr* expr) {
+    const ClassSymbol* cls = expr->data_type == TYPE_CLASS && expr->class_name
+        ? lookup_class(analyzer->symbols, expr->class_name) : NULL;
+    return cls && cls->has_payloads;
+}
+
 static void analyze_binary_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     BinaryExpr* binary = &expr->as.binary;
 
@@ -50,7 +56,8 @@ static void analyze_binary_expr(SemanticAnalyzer* analyzer, Expr* expr) {
 
         case TOKEN_PLUS:
             // String concatenation or numeric addition
-            if (left_type == TYPE_STRING || right_type == TYPE_STRING) {
+            if ((left_type == TYPE_STRING && right_type != TYPE_CLASS) ||
+                (right_type == TYPE_STRING && left_type != TYPE_CLASS)) {
                 expr->data_type = TYPE_STRING;
             } else if (type_is_numeric(left_type) && type_is_numeric(right_type) &&
                        !mixed_integer_signedness) {
@@ -102,6 +109,12 @@ static void analyze_binary_expr(SemanticAnalyzer* analyzer, Expr* expr) {
 
         case TOKEN_EQUAL:
         case TOKEN_NOT_EQUAL:
+            if (is_payload_enum(analyzer, binary->left) || is_payload_enum(analyzer, binary->right)) {
+                report_type_error(expr->line, expr->column,
+                    "Enum values with payloads cannot be compared; use match");
+                expr->data_type = TYPE_ERROR;
+                break;
+            }
             /* Equality is symmetric: either direction of implicit convertibility. */
             if (types_compatible(left_type, right_type) ||
                 types_compatible(right_type, left_type) ||
@@ -154,6 +167,11 @@ static void analyze_binary_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     }
 }
 
+static bool is_cast_type(DataType type) {
+    return type_is_primitive(type) && type != TYPE_BOOL && type != TYPE_CHAR &&
+           type != TYPE_I128 && type != TYPE_U128 && type != TYPE_F16 && type != TYPE_BF16;
+}
+
 static void analyze_unary_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     UnaryExpr* unary = &expr->as.unary;
 
@@ -197,13 +215,39 @@ static void analyze_unary_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             }
             break;
 
-        case TOKEN_QUESTION:
+        case TOKEN_QUESTION: {
+            ClassSymbol* type = operand_type == TYPE_CLASS && unary->operand->class_name
+                ? lookup_class(analyzer->symbols, unary->operand->class_name) : NULL;
+            TypeInfo* operand_info = sema_expression_type_info(unary->operand);
+            const bool open = sema_is_open_type(analyzer, operand_info);
+            free_type_info(operand_info);
+            if (open) {
+                expr->data_type = TYPE_ERROR;
+                break;
+            }
+            if (type && type->has_payloads) {
+                sema_analyze_propagation(analyzer, expr, type);
+                break;
+            }
             /* Result<T, E> uses the existing exception channel for E, so a
              * successful `expr?` has exactly expr's lowered success type. */
             expr->data_type = operand_type;
             if (unary->operand->class_name) {
                 if (expr->class_name) free(expr->class_name);
                 expr->class_name = strdup(unary->operand->class_name);
+            }
+            break;
+        }
+
+        case TOKEN_AS:
+            expr->data_type = unary->cast_type;
+            if (!is_cast_type(operand_type) || !is_cast_type(unary->cast_type)) {
+                char msg[192];
+                snprintf(msg, sizeof(msg),
+                         "Cannot convert %s to %s: 'as' converts between i8..i64, u8..u64, f32 and f64",
+                         datatype_to_string(operand_type), datatype_to_string(unary->cast_type));
+                report_type_error(expr->line, expr->column, msg);
+                expr->data_type = TYPE_ERROR;
             }
             break;
 
@@ -461,6 +505,10 @@ static void analyze_array_literal_expr(SemanticAnalyzer* analyzer, Expr* expr) {
                    !types_compatible(array_literal->elements[i]->data_type, element_type)) {
             report_type_error(array_literal->elements[i]->line, array_literal->elements[i]->column,
                               "Array elements must have compatible types");
+        } else if (element_type == TYPE_CLASS) {
+            TypeInfo* first = sema_expression_type_info(array_literal->elements[0]);
+            (void)sema_check_value_type(analyzer, array_literal->elements[i], first);
+            free_type_info(first);
         }
     }
     array_literal->element_type = element_type;
@@ -583,6 +631,9 @@ void sema_analyze_expr(SemanticAnalyzer* analyzer, Expr* expr) {
             break;
         case EXPR_ARRAY_LITERAL:
             analyze_array_literal_expr(analyzer, expr);
+            break;
+        case EXPR_MATCH:
+            sema_analyze_match_expr(analyzer, expr);
             break;
     }
 }

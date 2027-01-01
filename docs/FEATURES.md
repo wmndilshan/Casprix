@@ -9,10 +9,11 @@ This file summarizes **language surface**, **compiler pipelines**, and **CLI usa
 - Classes with inheritance and virtual dispatch
 - Closures (surface and capture rules still evolving in places)
 - Generics syntax (monomorphization exists in-tree but is **not yet wired** into the driver pipeline)
+- Enums with values, generic enums, nested patterns with coverage checks, `match` with a value, `?` ([rules](architecture/enums.md))
 - Arrays, `string`, control flow (`if` / `while` / `for` / `match`)
 - **Linear `StringView`**: non-owning borrow of `string` data with move-only semantics; checked in semantic / escape / drop passes (see [STDLIB_STRINGS_AND_REGEX.md](STDLIB_STRINGS_AND_REGEX.md))
 - **Borrow checking (Phase 1):** `&` / `&mut` place borrows with lexical loan lifetimes; overlapping mutable borrows rejected. See `docs/research/phase1_compiler_correctness/01_semantic_contract.md`
-- **Numeric conversions (Phase 1):** implicit widening only; narrowing and signedness changes require explicit casts (cast surface still limited)
+- **Numeric conversions (Phase 1):** implicit widening only; narrowing and signedness changes need `as` ([rules](CASPRIX_SYNTAX_EBNF.md))
 
 ### Optimizations (representative)
 

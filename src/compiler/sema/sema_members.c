@@ -95,7 +95,8 @@ static void set_field_type(SemanticAnalyzer* analyzer, Expr* expr, ClassSymbol* 
     }
     expr->data_type = field->type;
     if (field->type_info &&
-        (field->type_info->base == TYPE_FUNC || is_array_type(field->type_info))) {
+        (field->type_info->base == TYPE_FUNC || field->type == TYPE_STATIC_ARRAY ||
+         is_array_type(field->type_info))) {
         if (expr->type_info) free_type_info(expr->type_info);
         expr->type_info = clone_type_info(field->type_info);
     }
@@ -417,6 +418,10 @@ void sema_analyze_static_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         return;
     }
 
+    if (class_sym->has_payloads) {
+        sema_analyze_variant_access(analyzer, expr, class_sym);
+        return;
+    }
     if (class_sym->is_enum && !static_access->is_method_call) {
         for (int i = 0; i < class_sym->enum_variant_count; i++) {
             if (strcmp(class_sym->enum_variants[i], static_access->member_name) == 0) {
@@ -578,16 +583,20 @@ static bool is_constructor_field_initialization(SemanticAnalyzer* analyzer, Expr
 }
 
 void sema_validate_assignment_target_mutability(SemanticAnalyzer* analyzer, Stmt* stmt) {
-    AssignmentStmt* assign = &stmt->as.assignment;
+    Expr* target = stmt->as.assignment.target;
     FieldSymbol* field = NULL;
     ClassSymbol* owner_class = NULL;
 
-    if (assign->target->type == EXPR_MEMBER_ACCESS) {
-        MemberAccessExpr* member = &assign->target->as.member;
+    /* A fixed array is part of the object, so writing an element writes the field. */
+    if (target->type == EXPR_INDEX && target->as.index.array->data_type == TYPE_STATIC_ARRAY)
+        target = target->as.index.array;
+
+    if (target->type == EXPR_MEMBER_ACCESS) {
+        MemberAccessExpr* member = &target->as.member;
         ClassSymbol* class_sym = resolve_member_target_class(analyzer, member->object);
         field = find_field_with_owner(class_sym, member->member_name, &owner_class);
-    } else if (assign->target->type == EXPR_STATIC_ACCESS) {
-        StaticAccessExpr* static_access = &assign->target->as.static_access;
+    } else if (target->type == EXPR_STATIC_ACCESS) {
+        StaticAccessExpr* static_access = &target->as.static_access;
         ClassSymbol* class_sym = lookup_class(analyzer->symbols, static_access->class_name);
         field = find_field_with_owner(class_sym, static_access->member_name, &owner_class);
     }
@@ -596,7 +605,7 @@ void sema_validate_assignment_target_mutability(SemanticAnalyzer* analyzer, Stmt
         return;
     }
 
-    if (field->is_const && !is_constructor_field_initialization(analyzer, assign->target, owner_class)) {
+    if (field->is_const && !is_constructor_field_initialization(analyzer, target, owner_class)) {
         char msg[256];
         snprintf(msg, sizeof(msg), "Cannot assign to const field '%s'", field->name);
         report_semantic_error(stmt->line, stmt->column, msg);
@@ -604,7 +613,7 @@ void sema_validate_assignment_target_mutability(SemanticAnalyzer* analyzer, Stmt
     }
 
     if (!field->is_mutable &&
-        !is_constructor_field_initialization(analyzer, assign->target, owner_class)) {
+        !is_constructor_field_initialization(analyzer, target, owner_class)) {
         char msg[256];
         snprintf(msg, sizeof(msg),
                  field->is_static ? "Cannot assign to immutable static field '%s'"

@@ -292,7 +292,8 @@ void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         analyzer->in_function = true;
         analyzer->current_function_return_type = method->return_type;
         const TypeInfo* prev_return_info = analyzer->current_return_type_info;
-        analyzer->current_return_type_info = method->return_type_info;
+        analyzer->current_return_type_info = method_sym && method_sym->fn_type
+            ? method_sym->fn_type->return_type : method->return_type_info;
 
         ownership_reset_function(&analyzer->memory->ownership);
 
@@ -384,102 +385,6 @@ void sema_analyze_extern_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     if (param_types) free(param_types);
 }
 
-/* Pre-register an enum as a named type (pass 1).
- * Enums share the ClassSymbol namespace via add_class so a name collision with
- * a class/struct/enum is caught here regardless of declaration order. Variants
- * (and any data-carrying payloads) are validated in analyze_enum_stmt. */
-void sema_preregister_enum(SemanticAnalyzer* analyzer, Stmt* stmt) {
-    EnumStmt* enum_stmt = &stmt->as.enum_stmt;
-
-    if (!add_class(analyzer->symbols, enum_stmt->name, NULL, analyzer->scope_depth)) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "Enum '%s' already declared", enum_stmt->name);
-        report_type_error(stmt->line, stmt->column, msg);
-        return;
-    }
-
-    ClassSymbol* enum_type = lookup_class(analyzer->symbols, enum_stmt->name);
-    if (!enum_type) return;
-    enum_type->is_enum = true;
-    enum_type->enum_variant_count = enum_stmt->variant_count;
-    if (enum_stmt->variant_count > 0) {
-        enum_type->enum_variants = ALLOCATE(char*, enum_stmt->variant_count);
-    }
-    for (int i = 0; i < enum_stmt->variant_count; i++) {
-        EnumVariant* variant = &enum_stmt->variants[i];
-        if (variant->tag_value < 0) variant->tag_value = i;
-        enum_type->enum_variants[i] = strdup(variant->name);
-        if (!add_symbol(analyzer->symbols, variant->name, SYMBOL_VARIABLE,
-                        TYPE_CLASS, analyzer->scope_depth)) {
-            char msg[256];
-            snprintf(msg, sizeof(msg),
-                     "Enum variant '%s' conflicts with another declaration",
-                     variant->name);
-            report_semantic_error(stmt->line, stmt->column, msg);
-            continue;
-        }
-        Symbol* symbol = lookup_symbol(analyzer->symbols, variant->name);
-        symbol->is_initialized = true;
-        symbol->is_mutable = false;
-        symbol->is_const = true;
-        symbol->is_enum_variant = true;
-        symbol->const_int_value = variant->tag_value;
-        symbol->enum_name = strdup(enum_stmt->name);
-        symbol->class_info = enum_type;
-    }
-}
-
-void sema_analyze_enum_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
-    EnumStmt* enum_stmt = &stmt->as.enum_stmt;
-
-    /* Name conflicts (with a class/struct/enum) are detected and reported
-     * during pre-registration; if the symbol is missing, register it now and
-     * report if that fails. */
-    if (!lookup_class(analyzer->symbols, enum_stmt->name)) {
-        if (lookup_symbol(analyzer->symbols, enum_stmt->name)) {
-            return; /* name taken by another symbol — already reported in pass 1 */
-        }
-        if (!add_class(analyzer->symbols, enum_stmt->name, NULL, analyzer->scope_depth)) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "Enum '%s' already declared", enum_stmt->name);
-            report_type_error(stmt->line, stmt->column, msg);
-            return;
-        }
-    }
-
-    for (int i = 0; i < enum_stmt->variant_count; i++) {
-        EnumVariant* variant = &enum_stmt->variants[i];
-
-        /* Duplicate variant name within this enum */
-        for (int j = 0; j < i; j++) {
-            if (strcmp(enum_stmt->variants[j].name, variant->name) == 0) {
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                         "Duplicate variant '%s' in enum '%s'",
-                         variant->name, enum_stmt->name);
-                report_semantic_error(stmt->line, stmt->column, msg);
-                break;
-            }
-        }
-
-        /* Payload type validation: any named (class/struct/enum) payload type
-         * must resolve. The parser stores the type name in payload_names[k]
-         * for TYPE_CLASS payloads (NULL for primitives). */
-        for (int k = 0; k < variant->payload_count; k++) {
-            if (variant->payload_types[k] == TYPE_CLASS &&
-                variant->payload_names && variant->payload_names[k]) {
-                if (!lookup_class(analyzer->symbols, variant->payload_names[k])) {
-                    char msg[256];
-                    snprintf(msg, sizeof(msg),
-                             "Undefined type '%s' in payload of variant '%s' in enum '%s'",
-                             variant->payload_names[k], variant->name, enum_stmt->name);
-                    report_semantic_error(stmt->line, stmt->column, msg);
-                }
-            }
-        }
-    }
-}
-
 /* Pre-register a union as a named type (pass 1), mirroring preregister_enum.
  * Unions share the ClassSymbol namespace via add_class so a name collision with
  * a class/struct/enum/union is caught here regardless of declaration order.
@@ -495,50 +400,14 @@ void sema_preregister_union(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 }
 
+/* Reading a member that was not written last, and a managed member that is
+ * overwritten, have no defined meaning yet. */
 void sema_analyze_union_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
-    UnionStmt* union_stmt = &stmt->as.union_stmt;
-
-    /* Name conflicts (with a class/struct/enum/union) are detected and reported
-     * during pre-registration; if the symbol is missing, register it now and
-     * report if that fails. */
-    if (!lookup_class(analyzer->symbols, union_stmt->name)) {
-        if (lookup_symbol(analyzer->symbols, union_stmt->name)) {
-            return; /* name taken by another symbol — already reported in pass 1 */
-        }
-        if (!add_class(analyzer->symbols, union_stmt->name, NULL, analyzer->scope_depth)) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "Union '%s' already declared", union_stmt->name);
-            report_type_error(stmt->line, stmt->column, msg);
-            return;
-        }
-    }
-
-    for (int i = 0; i < union_stmt->field_count; i++) {
-        UnionField* field = &union_stmt->fields[i];
-
-        /* Duplicate member name within this union */
-        for (int j = 0; j < i; j++) {
-            if (strcmp(union_stmt->fields[j].name, field->name) == 0) {
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                         "Duplicate member '%s' in union '%s'",
-                         field->name, union_stmt->name);
-                report_semantic_error(stmt->line, stmt->column, msg);
-                break;
-            }
-        }
-
-        /* Member type validation: the parser resolves member types via
-         * parse_type(), which does not retain a class name, so an unresolved
-         * named type surfaces as TYPE_ERROR. */
-        if (field->type == TYPE_ERROR) {
-            char msg[256];
-            snprintf(msg, sizeof(msg),
-                     "Invalid type for member '%s' in union '%s'",
-                     field->name, union_stmt->name);
-            report_semantic_error(stmt->line, stmt->column, msg);
-        }
-    }
+    char msg[256];
+    (void)analyzer;
+    snprintf(msg, sizeof(msg), "Unions are not supported yet: '%s' (use a struct)",
+             stmt->as.union_stmt.name);
+    report_semantic_error(stmt->line, stmt->column, msg);
 }
 
 /* Register a trait's required-method signatures into the trait table. Shared

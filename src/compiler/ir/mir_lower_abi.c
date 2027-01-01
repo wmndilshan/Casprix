@@ -105,14 +105,18 @@ MirValueId mir_lower_implicit_convert(MirLowerCtx* ctx, MirValueId value,
  * or MIR_VALUE_NONE if nothing the callee does can free the elements. */
 static MirValueId lower_slice_arg(MirLowerCtx* ctx, Expr* arg, MirValueId* len,
                                   MirValueId* held) {
+    /* A borrowed slice is the same view. */
+    if (arg->type == EXPR_UNARY && arg->as.unary.operator == TOKEN_BITAND)
+        arg = arg->as.unary.operand;
     MirSlice slice = mir_lower_slice_value(ctx, arg);
     *len = slice.length;
     *held = MIR_VALUE_NONE;
     if (slice.object != MIR_VALUE_NONE && mir_lower_hold(ctx, slice.array, slice.object))
         *held = slice.object;
-    /* Unknown length: an empty view makes every callee access trap. */
-    if (*len == MIR_VALUE_NONE)
+    if (*len == MIR_VALUE_NONE) {
+        mir_lower_error(ctx, "slice argument with unknown length");
         *len = mir_build_const_int(&ctx->builder, 0, mir_type_i64(ctx->module));
+    }
     return slice.data;
 }
 

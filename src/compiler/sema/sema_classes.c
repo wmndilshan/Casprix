@@ -93,6 +93,11 @@ static void register_class(SemanticAnalyzer* analyzer, Stmt** statements, int co
         if (!lookup_class(analyzer->symbols, decl->parent_name)) return; /* reported */
     }
 
+    if (decl->parent_name && lookup_class(analyzer->symbols, decl->parent_name)->enum_variants) {
+        class_error(stmt, "Class '%s' extends the enum '%s'", decl->name, decl->parent_name);
+        return;
+    }
+
     /* The first declaration of a type name wins. */
     if (!add_class(analyzer->symbols, decl->name, decl->parent_name, analyzer->scope_depth)) {
         if (known) class_error(stmt, "Class '%s' already declared", decl->name);
@@ -113,7 +118,24 @@ static void register_class(SemanticAnalyzer* analyzer, Stmt** statements, int co
             continue;
         }
         added = find_field(class_sym, field->name);
-        if (added) added->type_info = field->type_info;
+        if (!added) continue;
+        added->type_info = field->type_info;
+        if (field->type == TYPE_STATIC_ARRAY && field->type_info && !field->is_static) {
+            /* Stored in the object, which has room for 8 bytes by now. */
+            enum { OBJECT_LIMIT = 1 << 30 };
+            const TypeInfo* element = field->type_info->element_type;
+            int64_t bytes;
+            if (!element || !(type_is_numeric(element->base) || element->base == TYPE_BOOL)) {
+                class_error(stmt, "Fixed array field '%s' of '%s' needs numeric or bool elements; "
+                            "use Array<T> for others", field->name, decl->name);
+                continue;
+            }
+            bytes = ((int64_t)type_size_bytes(element->base) * field->type_info->static_size + 7) / 8 * 8;
+            if (bytes > OBJECT_LIMIT - class_sym->instance_size)
+                class_error(stmt, "Field '%s' makes '%s' too large", field->name, decl->name);
+            else if (bytes > 8)
+                class_sym->instance_size += (int)bytes - 8;
+        }
     }
     for (int i = 0; i < decl->method_count; i++)
         register_method(class_sym, &decl->methods[i], stmt);

@@ -35,6 +35,9 @@ This matrix defines parser/type-checker acceptance criteria for core syntax gove
 | Case | Sample | Class | Notes |
 |---|---|---|---|
 | Struct with typed fields | `struct P { x: f32; y: f32; }` | A | Canonical |
+| Struct literal | `P { x: 1.0f32, y: 2.0f32 }` | A | Every field without an initializer, once; see the grammar, 10.2 |
+| Fixed array field | `struct S { mut a: [int; 4] }` | A | Stored in the object; numeric and `bool` elements |
+| Union | `union U { a: int; b: f32; }` | D | Not supported yet; use a struct |
 | Struct method receiver | `func len(self: &P) -> f32 => ...;` | A | Canonical |
 | Immutable class field | `public let name: string;` | A | Canonical |
 | Mutable class field | `private mut count: int;` | A | Canonical |
@@ -75,6 +78,12 @@ This matrix defines parser/type-checker acceptance criteria for core syntax gove
 | For-range | `for i in 0..10 { ... }` | A | Canonical |
 | Match exhaustive | `match x { 0 => ..., _ => ... }` | A | Canonical |
 | Non-exhaustive match on enum | `match e { A => ... }` | D | Semantic reject; bare and `Enum.A` variants are supported |
+| Arm that never runs | `match x { 1 => ..., 1 => ..., _ => ... }` | D | Semantic reject |
+| Enum variant with values | `enum Shape { Dot, Rect(w: int, h: int) }` | A | `Shape.Rect(2, 3)`; see `docs/architecture/enums.md` |
+| Generic enum | `enum Option<T> { Some(T), None }` | A | `Option<int>.Some(1)`; the type arguments are written out |
+| Variant pattern | `match o { Some(Ok(n)) => ..., _ => ... }` | A | Nested patterns, literals, ranges and `_` inside |
+| Match with a value | `let n = match o { Some(v) => v, None => 0 }` | A | Every case has to be covered |
+| Condition on an arm | `Some(v) if v > 0 => ...` | C | Not in the language |
 
 ## 8. Closures
 
@@ -91,8 +100,9 @@ This matrix defines parser/type-checker acceptance criteria for core syntax gove
 
 | Case | Sample | Class | Notes |
 |---|---|---|---|
-| Result return | `func read() -> Result<int, Error> { ... }` | A | Error path uses the exception channel; success lowers as `int` |
-| Try propagation | `let x = parse()?;` | A | Zero-cost propagation over the exception-backed Result ABI |
+| Result return | `func read() -> Result<int, Error> { ... }` | A | Without a declared `Result`: error path uses the exception channel; success lowers as `int` |
+| Try propagation | `let x = parse()?;` | A | On an enum with `Ok(T)`, `Err(E)` or `Some(T)`, `None`: returns the failure. Otherwise over the exception-backed Result ABI |
+| Try with another error type | `Err(int)` in a function that returns `Err(string)` | D | No conversion between errors |
 | Throw keyword | `throw err;` | A | Canonical; `err` is an object of a class |
 | Catch | `catch (e: IoError) { ... }` | A | Subclasses included; `catch ()` takes everything |
 | Finally | `finally { ... }` | A | Runs on every way out; see `docs/architecture/exceptions.md` |
@@ -127,6 +137,8 @@ This matrix defines parser/type-checker acceptance criteria for core syntax gove
 | Case | Sample | Class | Notes |
 |---|---|---|---|
 | Built-in arithmetic | `a + b * c` | A | Canonical precedence |
+| Numeric conversion | `x as u8`, `n as f64` | A | Between `i8`..`i64`, `u8`..`u64`, `f32`, `f64`; see the grammar, 10.1 |
+| Other conversion | `true as int`, `"1" as int` | D | No numeric type on one of the sides |
 | Trait-based overload | `impl Add for Vec2 { ... }` | C | The methods can be called by name; operators take built-in types only |
 | New operator token | `operator <=>` | C | Not in v1 |
 | Width-explicit literal | `42u64`, `1.0f32` | A | Canonical |

@@ -9,12 +9,29 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `as` converts between the integer and floating-point types, with the same
+  result on every backend: `docs/CASPRIX_SYNTAX_EBNF.md`, 10.1.
+- Enum variants with values, generic enums, nested patterns, `match` as an
+  expression, and `?` on enums like `Result<T, E>` and `Option<T>`:
+  `docs/architecture/enums.md`.
+- Struct literals, `Point { x: 1, y: 2 }`; generic structs; fixed arrays as
+  fields of structs and classes.
 - Added CMake developer, release, and CI presets.
 - Added compiler version reporting, install/package metadata, and a version
   regression test.
 - Added security, support, community conduct, and formatting policies.
 
 ### Fixed
+- An index outside a fixed array stops the program. `--native` and
+  `--mir-native-direct` read or wrote memory beside the array.
+- A `match` arm that can never run, a value of another enum, a method that returns
+  an object of the wrong class, an array literal with objects of unrelated classes
+  and `"text" + object` were accepted. They are errors now.
+- `match` on a string compared addresses instead of text.
+- A variable assigned in one arm of a `match` counted as assigned in the others.
+- A borrowed slice (`&view`) passed to a function arrived empty.
+- `if`, `while` and `match` accept a condition such as `(a) && (b)`.
+- `union` was accepted although no program could use one. It is an error now.
 - Standalone AI tests now link the AVX2 kernel assembly when AVX2 is enabled.
 - CI now performs clean build, test, install, and installed-binary smoke checks
   on Linux and Windows.

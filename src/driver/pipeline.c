@@ -224,6 +224,7 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
     if (!g_config.compact_output) debug_phase_end("Lexical Analysis");
     debug_step_wait();
 
+parse_program:
     /* --- Phase 2: Parsing --- */
     perf_start(&g_diag.perf, "Syntax Analysis", STAGE_PARSE);
     if (!g_config.compact_output) debug_phase_start("SYNTAX ANALYSIS (PARSING)");
@@ -272,6 +273,16 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
             }
         }
         CPX_INFO("Loaded %d module(s)", modules_loaded);
+        if (parser_result_declared_late()) {
+            free_module_registry(&ctx.module_registry);
+            ctx.registry_init = false;
+            for (int i = 0; i < ctx.stmt_count; i++) free_stmt(ctx.statements[i]);
+            free(ctx.statements);
+            ctx.statements = NULL;
+            if (!g_config.compact_output) debug_phase_end("Module Resolution");
+            init_lexer(&lexer, ctx.source);
+            goto parse_program;
+        }
 
         for (int i = 0; i < ctx.module_registry.count; i++) {
             native_link_needs_module(&g_link_needs, ctx.module_registry.modules[i].name);
@@ -622,7 +633,8 @@ int pipeline_compile(const char* source_path, const char* output_file_path) {
         free_asm_generator(&asm_gen);
         fclose(output);
         if (legacy_errors > 0) {
-            result = 74;
+            remove(output_file_path);
+            result = 65;
             goto done;
         }
         if (!g_config.compact_output) CPX_INFO("Assembly: %s (%d strings)", output_file_path, legacy_strings);

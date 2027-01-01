@@ -47,6 +47,7 @@ struct MirHandler {
     MirBlock*   landing;       /* where exceptions arrive */
     int         owned_base;    /* variables declared outside the statement */
     int         arc_depth;
+    int         temp_base;     /* unnamed values owned outside the statement */
     MirHandler* outer;
 
     /* Only with a finally block. Every way out goes through it. */
@@ -133,7 +134,8 @@ void mir_lower_begin_exceptions(MirLowerCtx* ctx) {
     ctx->exceptions = all;
     for (int i = 0; i < ctx->symtable->count; i++) {
         const Symbol* symbol = ctx->symtable->symbols[i];
-        if (symbol->kind == SYMBOL_CLASS && symbol->class_info && !symbol->class_info->parent)
+        if (symbol->kind == SYMBOL_CLASS && symbol->class_info && !symbol->class_info->parent &&
+            !symbol->class_info->enum_variants)
             number_class(ctx, symbol->class_info);
     }
     mir_module_add_global(ctx->module, EXCEPTION_OBJECT, object_type(ctx), false);
@@ -243,7 +245,7 @@ void mir_lower_end_unwind(MirLowerCtx* ctx, MirUnwind outer) {
 
 void mir_lower_temp_push(MirLowerCtx* ctx, MirValueId value) {
     MirUnwind* unwind = &ctx->unwind;
-    if (!ctx->exceptions || value == MIR_VALUE_NONE) return;
+    if (value == MIR_VALUE_NONE) return;
     reserve(&unwind->temps, unwind->temp_count, &unwind->temp_capacity, sizeof(MirValueId));
     unwind->temps[unwind->temp_count++] = value;
 }
@@ -310,10 +312,20 @@ static MirBlock* unwind_target(MirLowerCtx* ctx, int count) {
     return block;
 }
 
+/* A way out of a match expression can leave other values behind that the
+ * expression around it has already evaluated. */
+static void release_temps(MirLowerCtx* ctx, int base) {
+    for (int i = ctx->unwind.temp_count - 1; i >= base; i--)
+        mir_build_arc_release(&ctx->builder, ctx->unwind.temps[i]);
+}
+
+static int handler_temp_base(const MirLowerCtx* ctx) {
+    return ctx->unwind.handler ? ctx->unwind.handler->temp_base : 0;
+}
+
 /* Continues with the exception in flight at the handler around this point. */
 static void unwind(MirLowerCtx* ctx) {
-    for (int i = ctx->unwind.temp_count - 1; i >= 0; i--)
-        mir_build_arc_release(&ctx->builder, ctx->unwind.temps[i]);
+    release_temps(ctx, handler_temp_base(ctx));
     mir_build_br(&ctx->builder, unwind_target(ctx, ctx->arc_owned_count));
 }
 
@@ -332,7 +344,7 @@ void mir_lower_check_call(MirLowerCtx* ctx) {
     test->call = b->current_block->last;
     thrown = mir_lower_exception_pending(ctx);
     test->next = mir_function_add_block(b->func, "call.done");
-    if (ctx->unwind.temp_count > 0) {
+    if (ctx->unwind.temp_count > handler_temp_base(ctx)) {
         unwind_bb = mir_function_add_block(b->func, "call.unwind");
         mir_build_condbr(b, thrown, unwind_bb, test->next);
         mir_builder_set_block(b, unwind_bb);
@@ -368,6 +380,7 @@ static void enter_handler(MirLowerCtx* ctx, MirHandler* handler, const char* nam
     handler->landing = mir_function_add_block(ctx->builder.func, name);
     handler->owned_base = ctx->arc_owned_count;
     handler->arc_depth = ctx->arc_scope_depth;
+    handler->temp_base = ctx->unwind.temp_count;
     handler->outer = ctx->unwind.handler;
     ctx->unwind.handler = handler;
 }
@@ -574,9 +587,11 @@ void mir_lower_leave_function(MirLowerCtx* ctx, MirValueId value, bool managed) 
             mir_build_store(&ctx->builder, handler->result, value);
             handler->result_managed |= managed;
         }
+        release_temps(ctx, handler->temp_base);
         leave_through(ctx, handler, LEFT_BY_RETURN);
         return;
     }
+    release_temps(ctx, 0);
     mir_lower_emit_arc_releases_from(ctx, 0);
     if (type->kind == MIR_TYPE_VOID || value == MIR_VALUE_NONE)
         mir_build_ret_void(&ctx->builder);
@@ -589,6 +604,7 @@ void mir_lower_leave_loop(MirLowerCtx* ctx, bool next_round) {
     MirHandler* handler;
     if (!loop) return;
     handler = pending_finally(ctx, loop->handler);
+    release_temps(ctx, handler ? handler->temp_base : loop->temp_base);
     if (handler) {
         leave_through(ctx, handler, next_round ? LEFT_BY_CONTINUE : LEFT_BY_BREAK);
         return;

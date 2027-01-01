@@ -59,7 +59,9 @@ src/
     sema/
       semantic.c              Analyzer state and the pass over a whole program
       sema_internal.h         Functions shared by the sema_*.c files, nobody else
-      sema_decls.c            Functions, structs, enums, unions, traits, class bodies
+      sema_decls.c            Functions, structs, traits, class bodies
+      sema_enums.c            Enums and their variants
+      sema_match.c            Patterns, coverage, match with a value, `?` on enums
       sema_classes.c          Class registration, parents and overrides
       sema_stmts.c / sema_exprs.c
       sema_calls.c            Calls, object creation, argument ownership

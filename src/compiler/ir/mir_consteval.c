@@ -136,7 +136,8 @@ bool mir_consteval_step(MirConstEval* ce, MirInst* inst) {
         }
 
         case MIR_CONST_FLOAT:
-            set_slot(ce, r, mir_cval_float(inst->as.imm_f64));
+            set_slot(ce, r, mir_cval_float(inst->type && inst->type->kind == MIR_TYPE_F32
+                ? (double)(float)inst->as.imm_f64 : inst->as.imm_f64));
             return true;
 
         case MIR_CONST_BOOL:
@@ -335,22 +336,35 @@ bool mir_consteval_step(MirConstEval* ce, MirInst* inst) {
         }
 
         /* Type conversions */
-        case MIR_SITOFP: {
+        case MIR_SITOFP: case MIR_FPTOSI: case MIR_ZEXT: case MIR_SEXT:
+        case MIR_TRUNC: case MIR_CAST: {
             MirConstValue* op = get_slot(ce, inst->as.unary.operand);
-            if (op->kind == MIR_CVAL_INT) set_slot(ce, r, mir_cval_float((double)op->as.i64));
-            else { ce->error_msg = "consteval: sitofp on non-integer"; return false; }
-            return true;
-        }
-        case MIR_FPTOSI: {
-            MirConstValue* op = get_slot(ce, inst->as.unary.operand);
-            if (op->kind == MIR_CVAL_FLOAT) set_slot(ce, r, mir_cval_int((int64_t)op->as.f64));
-            else { ce->error_msg = "consteval: fptosi on non-float"; return false; }
-            return true;
-        }
-        case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC: case MIR_CAST: {
-            MirConstValue* op = get_slot(ce, inst->as.unary.operand);
-            /* For consteval, integer extensions/truncations keep the value */
-            set_slot(ce, r, *op);
+            MirType* from = mir_function_value_type(ce->current_func, inst->as.unary.operand);
+            MirType* to = inst->as.unary.target_type;
+            unsigned width = (unsigned)mir_type_size(to) * 8;
+            MirConstValue number;
+            if (op->kind == MIR_CVAL_BOOL) {
+                number = mir_cval_int(op->as.b);
+                op = &number;
+            }
+            if (op->kind == MIR_CVAL_INT && mir_type_is_float(to)) {
+                set_slot(ce, r, mir_cval_float(cpx_int_to_double(cpx_int_i64_to_bits(op->as.i64),
+                    !mir_type_is_unsigned(from), to->kind == MIR_TYPE_F32)));
+            } else if (op->kind == MIR_CVAL_FLOAT && mir_type_is_float(to)) {
+                set_slot(ce, r, mir_cval_float(to->kind == MIR_TYPE_F32
+                    ? (double)(float)op->as.f64 : op->as.f64));
+            } else if (mir_type_is_integer(to) && cpx_int_width_valid(width) &&
+                       (op->kind == MIR_CVAL_INT || op->kind == MIR_CVAL_FLOAT)) {
+                uint64_t bits = op->kind == MIR_CVAL_FLOAT
+                    ? cpx_int_from_double(op->as.f64, width, !mir_type_is_unsigned(to))
+                    : cpx_int_i64_to_bits(op->as.i64);
+                if (inst->opcode == MIR_ZEXT && mir_type_is_integer(from))
+                    bits = cpx_int_normalize(bits, (unsigned)mir_type_size(from) * 8, false);
+                else if (inst->opcode == MIR_SEXT && mir_type_is_integer(from))
+                    bits = cpx_int_normalize(bits, (unsigned)mir_type_size(from) * 8, true);
+                bits = cpx_int_normalize(bits, width, !mir_type_is_unsigned(to));
+                set_slot(ce, r, mir_cval_int(cpx_int_bits_to_i64(bits)));
+            } else { ce->error_msg = "consteval: unsupported conversion"; return false; }
             return true;
         }
 

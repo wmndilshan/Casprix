@@ -68,6 +68,11 @@ bool mir_lower_expr_heap_array_elem_type(MirLowerCtx* ctx, Expr* expr, DataType*
         }
     }
     if (expr->type == EXPR_INDEX && expr->as.index.array) {
+        const TypeInfo* from = expr->as.index.array->type_info;
+        if (from && from->base == TYPE_STATIC_ARRAY && from->element_type) {
+            *out_dt = from->element_type->base;
+            return true;
+        }
         if (array_type_element(expr->type_info)) {
             *out_dt = array_type_element(expr->type_info)->base;
             return true;
@@ -220,16 +225,27 @@ bool mir_lower_expr_is_slice_range(Expr* expr) {
             expr->as.index.index->as.binary.operator == TOKEN_RANGE_INCLUSIVE);
 }
 
-/* Element count of a stack array binding, as an i64 constant. The type comes
- * from the lowered slot: locals are gone from the symbol table by now. */
-MirValueId mir_lower_static_array_length(MirLowerCtx* ctx, const Expr* array) {
+/* The type of a variable comes from its slot: locals are gone from the symbol
+ * table by now. */
+MirStaticArray mir_lower_static_array(MirLowerCtx* ctx, Expr* array) {
+    MirStaticArray out = { MIR_VALUE_NONE, NULL, MIR_VALUE_NONE, NULL };
     MirType* type = NULL;
-    if (array->type != EXPR_VARIABLE || !array->as.variable.name ||
-        mir_lower_var_get(ctx, array->as.variable.name, &type) == MIR_VALUE_NONE ||
-        !type || type->kind != MIR_TYPE_ARRAY)
-        return MIR_VALUE_NONE;
-    return mir_build_const_int(&ctx->builder, type->as.array.count,
-                               mir_type_i64(ctx->module));
+    if (array->type == EXPR_VARIABLE) {
+        out.ptr = mir_lower_var_get(ctx, array->as.variable.name, &type);
+    } else if (array->type == EXPR_MEMBER_ACCESS) {
+        type = mir_lower_static_array_type(ctx, array->type_info);
+        out.owner = array->as.member.object;
+        out.object = mir_lower_expr(ctx, out.owner);
+        out.ptr = mir_lower_field_ptr(ctx, out.owner, out.object, array->as.member.member_name,
+                                      mir_type_ptr(ctx->module, type));
+    }
+    if (out.ptr == MIR_VALUE_NONE || !type || type->kind != MIR_TYPE_ARRAY) {
+        mir_lower_error(ctx, "a fixed array has to be a local variable or an object field here");
+        type = mir_type_array(ctx->module, mir_type_i32(ctx->module), 1);
+        out.ptr = mir_build_alloca(&ctx->builder, type);
+    }
+    out.type = type;
+    return out;
 }
 
 MirElement mir_lower_element_place(MirLowerCtx* ctx, Expr* array, MirValueId index,
@@ -245,6 +261,18 @@ MirElement mir_lower_element_place(MirLowerCtx* ctx, Expr* array, MirValueId ind
             emit_slice_bounds_check(ctx, index, slice.length);
         else
             mir_lower_error(ctx, "index into a slice with unknown length");
+    } else if (array->data_type == TYPE_STATIC_ARRAY) {
+        const MirInst* last = ctx->builder.current_block->last;
+        int64_t known = last && last->result == index && last->opcode == MIR_CONST_INT
+            ? last->as.imm_i64 : -1;
+        MirStaticArray fixed = mir_lower_static_array(ctx, array);
+        base = fixed.ptr;
+        place.object = fixed.object;
+        place.array = fixed.owner;
+        if (known < 0 || known >= fixed.type->as.array.count)
+            emit_slice_bounds_check(ctx, index,
+                mir_build_const_int(&ctx->builder, fixed.type->as.array.count,
+                                    mir_type_i64(ctx->module)));
     } else {
         base = mir_lower_expr(ctx, array);
         if (mir_lower_index_uses_length_slot(array->data_type)) {
@@ -298,15 +326,21 @@ MirSlice mir_lower_slice_expr(MirLowerCtx* ctx, Expr* expr) {
     MirValueId start = mir_lower_expr(ctx, idx->index->as.binary.left);
     MirValueId end = mir_lower_expr(ctx, idx->index->as.binary.right);
     MirValueId parent_len = MIR_VALUE_NONE;
+    MirType* data_type = NULL;
 
     if (idx->array->data_type == TYPE_SLICE) {
         slice = mir_lower_slice_value(ctx, idx->array);
         parent_len = slice.length;
+    } else if (idx->array->data_type == TYPE_STATIC_ARRAY) {
+        MirStaticArray fixed = mir_lower_static_array(ctx, idx->array);
+        slice.data = fixed.ptr;
+        slice.object = fixed.object;
+        slice.array = fixed.owner;
+        data_type = mir_type_ptr(ctx->module, fixed.type->as.array.elem);
+        parent_len = mir_build_const_int(&ctx->builder, fixed.type->as.array.count, i64_ty);
     } else {
         slice.data = mir_lower_expr(ctx, idx->array);
-        if (idx->array->data_type == TYPE_STATIC_ARRAY) {
-            parent_len = mir_lower_static_array_length(ctx, idx->array);
-        } else if (mir_lower_index_uses_length_slot(idx->array->data_type)) {
+        if (mir_lower_index_uses_length_slot(idx->array->data_type)) {
             slice.object = slice.data;
             slice.array = idx->array;
         }
@@ -323,7 +357,7 @@ MirSlice mir_lower_slice_expr(MirLowerCtx* ctx, Expr* expr) {
     } else {
         mir_lower_error(ctx, "slice of a sequence with unknown length");
     }
-    slice.data = mir_build_get_elem_ptr(&ctx->builder, slice.data, start);
+    slice.data = mir_build_get_elem_ptr_typed(&ctx->builder, slice.data, start, data_type);
     return slice;
 }
 
@@ -407,8 +441,40 @@ MirValueId mir_lower_array_literal(MirLowerCtx* ctx, Expr* expr) {
     return storage;
 }
 
+/* One slot per call, in the entry block: an array declared in a loop is the
+ * same storage every time, and the direct backend has frames of fixed size. */
+MirValueId mir_lower_static_array_slot(MirLowerCtx* ctx, MirType* type) {
+    MirBlock* here = ctx->builder.current_block;
+    MirBlock* entry = ctx->builder.func->entry_block;
+    MirValueId slot;
+    MirInst* inst;
+    if (here == entry) return mir_build_alloca(&ctx->builder, type);
+    ctx->builder.current_block = entry;
+    slot = mir_build_alloca(&ctx->builder, type);
+    ctx->builder.current_block = here;
+    inst = entry->last;
+    if (inst == entry->first) return slot;
+    entry->last = inst->prev;
+    entry->last->next = NULL;
+    inst->prev = NULL;
+    inst->next = entry->first;
+    entry->first->prev = inst;
+    entry->first = inst;
+    return slot;
+}
+
+void mir_lower_static_array_copy(MirLowerCtx* ctx, MirValueId to, MirValueId from,
+                                 const MirType* type) {
+    for (int i = 0; i < type->as.array.count; i++) {
+        MirValueId at = mir_build_const_int(&ctx->builder, i, mir_type_i64(ctx->module));
+        MirValueId v = mir_build_load(&ctx->builder, mir_build_get_elem_ptr(&ctx->builder, from, at),
+                                      type->as.array.elem);
+        mir_build_store(&ctx->builder, mir_build_get_elem_ptr(&ctx->builder, to, at), v);
+    }
+}
+
 /* A stack array has no scalar SSA form, so writing one means writing each
- * element. `value` is a literal or another stack array of the same length. */
+ * element. `value` is a literal or another fixed array of the same type. */
 void mir_lower_static_array_store(MirLowerCtx* ctx, MirValueId slot,
                                   const MirType* type, Expr* value) {
     MirType* i64_ty = mir_type_i64(ctx->module);
@@ -429,21 +495,13 @@ void mir_lower_static_array_store(MirLowerCtx* ctx, MirValueId slot,
         }
         return;
     }
-    if (value->type == EXPR_VARIABLE) {
-        MirType* source_type = NULL;
-        MirValueId source = mir_lower_var_get(ctx, value->as.variable.name, &source_type);
-        if (source != MIR_VALUE_NONE && source_type == type) {
-            for (int i = 0; i < count; i++) {
-                MirValueId at = mir_build_const_int(&ctx->builder, i, i64_ty);
-                MirValueId v = mir_build_load(&ctx->builder,
-                    mir_build_get_elem_ptr(&ctx->builder, source, at), elem_ty);
-                mir_build_store(&ctx->builder,
-                                mir_build_get_elem_ptr(&ctx->builder, slot, at), v);
-            }
-            return;
-        }
+    MirStaticArray source = mir_lower_static_array(ctx, value);
+    if (source.type != type) {
+        mir_lower_error(ctx, "assignment between fixed arrays of different types");
+        return;
     }
-    mir_lower_error(ctx, "unsupported stack array initializer");
+    mir_lower_static_array_copy(ctx, slot, source.ptr, type);
+    if (source.owner) mir_lower_release_if_fresh(ctx, source.owner, source.object);
 }
 
 /* True if the array a slice points into belongs to a local array variable.
@@ -470,7 +528,8 @@ void mir_lower_slice_declaration(MirLowerCtx* ctx, DeclarationStmt* decl,
     }
     mir_lower_var_set_slice_len(ctx, data_slot, len_slot);
     if (!decl->is_mutable && decl->initializer &&
-        (slice.object == MIR_VALUE_NONE || local_variable_owns(ctx, slice.array)))
+        (slice.object == MIR_VALUE_NONE ||
+         local_variable_owns(ctx, mir_lower_slice_base(decl->initializer))))
         return;
 
     owner_slot = mir_build_alloca(&ctx->builder, ptr_ty);

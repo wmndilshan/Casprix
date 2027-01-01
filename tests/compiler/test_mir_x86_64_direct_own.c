@@ -415,8 +415,9 @@ static MirModule* case_drop(void) {
     return module;
 }
 
-static MirModule* case_hidden_class_rejected(void) {
-    MirModule* module = mir_module_create("hidden_class");
+/* An object of 24 bytes, such as Enum.Variant(value), that owns the value at `offset`. */
+static MirModule* case_layout(const char* class_name, int offset) {
+    MirModule* module = mir_module_create("layout");
     MirType* i64 = mir_type_i64(module);
     MirFunction* func = mir_module_add_function(module, "main", i64, NULL, 0);
     MirBuilder b;
@@ -424,7 +425,7 @@ static MirModule* case_hidden_class_rejected(void) {
     mir_function_add_block(func, "entry");
     mir_builder_init(&b, module, func);
     mir_builder_set_block(&b, func->entry_block);
-    obj = mir_build_obj_alloc(&b, "$var", 16);
+    obj = mir_build_obj_alloc_ex(&b, class_name, 24, &offset, 1);
     mir_build_arc_release(&b, obj);
     mir_build_ret(&b, mir_build_const_int(&b, 0, i64));
     return module;
@@ -451,7 +452,16 @@ int main(void) {
         run_named("pressure", case_pressure, "casprix_native_obj_alloc", 78, 1, opt);
         run_named("drop_exec", case_drop, "casprix_native_arc_release", 13, 1, opt);
     }
-    CHECK(expect_reject("hidden", case_hidden_class_rejected()));
+    CHECK(expect_reject("hidden", case_layout("$var", 16)));
+    CHECK(expect_reject("no_enum_name", case_layout(".Some", 16)));
+    CHECK(expect_reject("payload_outside", case_layout("Option.Some", 24)));
+    CHECK(expect_reject("payload_unaligned", case_layout("Option.Some", 12)));
+    CHECK(expect_reject("payload_negative", case_layout("Option.Some", -8)));
+    {
+        MirModule* variant = case_layout("Option.Some", 16);
+        CHECK(mir_backend_caps_validate(variant, MIR_CAP_MIR_X86_64_DIRECT, stderr));
+        mir_module_destroy(variant);
+    }
     printf("direct ownership tests: %d passed, %d failed\n", passes, failures);
     return failures ? 1 : 0;
 }

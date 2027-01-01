@@ -28,6 +28,7 @@ Expr* create_unary_expr(CpxTokenType op, Expr* operand, int line, int col) {
     expr->as.unary.operator = op;
     expr->as.unary.operand = operand;
     expr->as.unary.is_mut = false;
+    expr->as.unary.cast_type = TYPE_ERROR;
     return expr;
 }
 
@@ -140,6 +141,7 @@ Expr* create_new_expr(char* class_name, Expr** arguments, int arg_count, int lin
     expr->as.new_expr.arguments = arguments;
     expr->as.new_expr.arg_count = arg_count;
     expr->as.new_expr.ctor_index = -1;  // resolved during semantic analysis
+    expr->as.new_expr.field_names = NULL;
     return expr;
 }
 
@@ -423,10 +425,12 @@ void free_expr(Expr* expr) {
             }
             for (int i = 0; i < expr->as.new_expr.arg_count; i++) {
                 free_expr(expr->as.new_expr.arguments[i]);
+                if (expr->as.new_expr.field_names) free(expr->as.new_expr.field_names[i]);
             }
             if (expr->as.new_expr.arguments) {
                 free(expr->as.new_expr.arguments);
             }
+            free(expr->as.new_expr.field_names);
             break;
         case EXPR_INDEX:
             free_expr(expr->as.index.array);
@@ -525,6 +529,9 @@ void free_expr(Expr* expr) {
                 free(expr->as.array_literal.elements);
             }
             break;
+        case EXPR_MATCH:
+            free_stmt(expr->as.match);
+            break;
     }
 
     free(expr);
@@ -551,6 +558,7 @@ Expr* clone_expr(const Expr* expr) {
             clone->as.unary.operator = expr->as.unary.operator;
             clone->as.unary.operand = clone_expr(expr->as.unary.operand);
             clone->as.unary.is_mut = expr->as.unary.is_mut;
+            clone->as.unary.cast_type = expr->as.unary.cast_type;
             break;
         case EXPR_LITERAL:
             clone->as.literal.type = expr->as.literal.type;
@@ -634,6 +642,13 @@ Expr* clone_expr(const Expr* expr) {
         case EXPR_NEW:
             clone->as.new_expr.class_name = expr->as.new_expr.class_name ? strdup(expr->as.new_expr.class_name) : NULL;
             clone->as.new_expr.arg_count = expr->as.new_expr.arg_count;
+            clone->as.new_expr.ctor_index = expr->as.new_expr.ctor_index;
+            clone->as.new_expr.field_names = NULL;
+            if (expr->as.new_expr.field_names) {
+                clone->as.new_expr.field_names = ALLOCATE(char*, expr->as.new_expr.arg_count + 1);
+                for (int i = 0; i < expr->as.new_expr.arg_count; i++)
+                    clone->as.new_expr.field_names[i] = strdup(expr->as.new_expr.field_names[i]);
+            }
             if (expr->as.new_expr.arguments) {
                 clone->as.new_expr.arguments = ALLOCATE(Expr*, expr->as.new_expr.arg_count);
                 for (int i = 0; i < expr->as.new_expr.arg_count; i++) {
@@ -661,6 +676,9 @@ Expr* clone_expr(const Expr* expr) {
             } else {
                 clone->as.array_literal.elements = NULL;
             }
+            break;
+        case EXPR_MATCH: /* statements are not copied; semantic analysis refuses it */
+            clone->as.match = NULL;
             break;
         default:
             break;
@@ -837,16 +855,15 @@ void free_stmt(Stmt* stmt) {
             free(stmt->as.enum_stmt.name);
             for (int i = 0; i < stmt->as.enum_stmt.variant_count; i++) {
                 free(stmt->as.enum_stmt.variants[i].name);
-                if (stmt->as.enum_stmt.variants[i].payload_types)
-                    free(stmt->as.enum_stmt.variants[i].payload_types);
-                if (stmt->as.enum_stmt.variants[i].payload_names) {
-                    for (int j = 0; j < stmt->as.enum_stmt.variants[i].payload_count; j++) {
-                        if (stmt->as.enum_stmt.variants[i].payload_names[j])
-                            free(stmt->as.enum_stmt.variants[i].payload_names[j]);
-                    }
-                    free(stmt->as.enum_stmt.variants[i].payload_names);
+                for (int j = 0; j < stmt->as.enum_stmt.variants[i].payload_count; j++) {
+                    FieldDecl* field = &stmt->as.enum_stmt.variants[i].payload[j];
+                    free(field->name);
+                    free(field->class_name);
+                    free_type_info(field->type_info);
                 }
+                free(stmt->as.enum_stmt.variants[i].payload);
             }
+            free(stmt->as.enum_stmt.template_name);
             if (stmt->as.enum_stmt.variants) free(stmt->as.enum_stmt.variants);
             for (int i = 0; i < stmt->as.enum_stmt.type_param_count; i++) {
                 free(stmt->as.enum_stmt.type_params[i].name);
@@ -880,7 +897,6 @@ void free_stmt(Stmt* stmt) {
             MatchStmt* ms = &stmt->as.match_stmt;
             for (int i = 0; i < ms->arm_count; i++) {
                 free_expr(ms->arms[i].pattern);
-                if (ms->arms[i].variant_name) free(ms->arms[i].variant_name);
                 free_stmt(ms->arms[i].body);
             }
             if (ms->arms) free(ms->arms);
@@ -1208,6 +1224,7 @@ Stmt* create_enum_stmt(char* name, EnumVariant* variants, int variant_count, int
     stmt->as.enum_stmt.variant_count = variant_count;
     stmt->as.enum_stmt.type_params = NULL;
     stmt->as.enum_stmt.type_param_count = 0;
+    stmt->as.enum_stmt.template_name = NULL;
     return stmt;
 }
 

@@ -139,27 +139,7 @@ print("=== Enum Definitions ===")
 print("Enums defined: Direction, Result, Option, Shape")
 
 // ============================================================================
-// 7. Union Types (Unsafe, Untagged)
-// ============================================================================
-
-union Data {
-    i: i32
-    f: f32
-    b: bool
-}
-
-union Register {
-    val64: u64
-    val32: u32
-    val16: u16
-    val8: u8
-}
-
-print("=== Union Definitions ===")
-print("Unions defined: Data, Register")
-
-// ============================================================================
-// 8. Function Types with New Numeric Types
+// 7. Function Types with New Numeric Types
 // ============================================================================
 
 func add_i32(a: i32, b: i32) -> i32 {
@@ -191,7 +171,7 @@ fresult := add_f64(1.5, 2.5)
 print(fresult)
 
 // ============================================================================
-// 9. Factorial with i64 for large values
+// 8. Factorial with i64 for large values
 // ============================================================================
 
 func factorial(n: i64) -> i64 {
@@ -208,7 +188,7 @@ for (i: i64 = 1; i <= 20; i = i + 1) {
 }
 
 // ============================================================================
-// 10. AI/ML focused: bf16 + tensor syntax demos
+// 9. AI/ML focused: bf16 + tensor syntax demos
 // ============================================================================
 
 // These demonstrate the syntax that would be used for AI workloads:

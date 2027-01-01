@@ -168,7 +168,7 @@ function(managed_reject_legacy name source expect_regex)
 endfunction()
 
 # Compares what a program prints on every backend at both levels. NO_DIRECT as
-# in managed_case.
+# in managed_case; NO_LEGACY for what the legacy backend does not have.
 function(managed_print name source expect)
     managed_shard_gate()
     set(input "${OUTPUT_DIR}/${name}.cpx")
@@ -176,7 +176,8 @@ function(managed_print name source expect)
     foreach(level IN ITEMS 0 2)
         foreach(mode IN ITEMS --execute --native --mir-native-direct --legacy-backend)
             set(cell "${name} ${mode} O${level}")
-            if(mode STREQUAL "--mir-native-direct" AND "NO_DIRECT" IN_LIST ARGN)
+            if((mode STREQUAL "--mir-native-direct" AND "NO_DIRECT" IN_LIST ARGN) OR
+               (mode STREQUAL "--legacy-backend" AND "NO_LEGACY" IN_LIST ARGN))
                 continue()
             endif()
             if(mode STREQUAL "--execute")

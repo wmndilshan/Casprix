@@ -246,6 +246,10 @@ void escape_analyze_expr(EscapeAnalyzer* ea, Expr* expr,
         break;
     }
 
+    case EXPR_MATCH:
+        escape_analyze_stmt(ea, expr->as.match, enclosing_func);
+        break;
+
     default:
         /* Literals and other leaf expressions — no escape */
         break;
@@ -361,6 +365,12 @@ void escape_analyze_stmt(EscapeAnalyzer* ea, Stmt* stmt,
         escape_exit_scope(ea);
         break;
     }
+
+    case STMT_MATCH:
+        escape_analyze_expr(ea, stmt->as.match_stmt.subject, enclosing_func, ESCAPE_NONE);
+        for (int i = 0; i < stmt->as.match_stmt.arm_count; i++)
+            escape_analyze_stmt(ea, stmt->as.match_stmt.arms[i].body, enclosing_func);
+        break;
 
     case STMT_FUNCTION: {
         /* Nested function / method — recursively analyse */

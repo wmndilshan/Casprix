@@ -142,6 +142,8 @@ SEMA_SOURCES = \
     $(SRC_DIR)/compiler/sema/sema_flow.c \
     $(SRC_DIR)/compiler/sema/sema_lambda.c \
     $(SRC_DIR)/compiler/sema/sema_members.c \
+    $(SRC_DIR)/compiler/sema/sema_enums.c \
+    $(SRC_DIR)/compiler/sema/sema_match.c \
     $(SRC_DIR)/compiler/sema/sema_stmts.c \
     $(SRC_DIR)/compiler/sema/sema_types.c \
     $(SRC_DIR)/compiler/sema/sema_closures.c \

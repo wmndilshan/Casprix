@@ -1,5 +1,5 @@
 /*
- * Generic functions and classes.
+ * Generic functions, classes and enums.
  *
  * A generic declaration is a template: its source text is kept, and every
  * combination of type arguments that the program uses is parsed from that
@@ -15,7 +15,7 @@
 
 typedef struct {
     char* name;
-    bool is_class;
+    StmtType kind;       /* STMT_FUNCTION, STMT_CLASS or STMT_ENUM */
     char** params;
     int param_count;
     char* text;          /* what follows the type parameters */
@@ -34,7 +34,7 @@ typedef struct {
 } GenericInstance;
 
 /* Takes a copy of everything. `text` need not be terminated. */
-void generics_add_template(const char* name, bool is_class, const TypeParam* params,
+void generics_add_template(const char* name, StmtType kind, const TypeParam* params,
                            int param_count, const char* text, size_t length,
                            const Token* first, int line, int column);
 

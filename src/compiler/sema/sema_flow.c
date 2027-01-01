@@ -150,16 +150,20 @@ void sema_init_flags_add(const InitFlagSnap* snap) {
     }
 }
 
-static bool init_flags_lookup(const InitFlagSnap* snap, Symbol* sym) {
+/* `at` is the place of the symbol in the snapshot before the branch. A later
+ * snapshot lists the same symbols, so it is almost always there too. */
+static bool init_flags_lookup(const InitFlagSnap* snap, Symbol* sym, int at) {
     if (!snap || !sym) return false;
+    if (at < snap->count && snap->syms[at] == sym) return snap->flags[at];
     for (int i = 0; i < snap->count; i++) {
         if (snap->syms[i] == sym) return snap->flags[i];
     }
     return false;
 }
 
-static uint64_t init_bits_lookup(const InitFlagSnap* snap, Symbol* sym) {
+static uint64_t init_bits_lookup(const InitFlagSnap* snap, Symbol* sym, int at) {
     if (!snap || !sym || !snap->bits) return 0;
+    if (at < snap->count && snap->syms[at] == sym) return snap->bits[at];
     for (int i = 0; i < snap->count; i++) {
         if (snap->syms[i] == sym) return snap->bits[i];
     }
@@ -182,7 +186,7 @@ void sema_init_flags_merge(const InitFlagSnap* pre,
                 init_extra_restore_one(sym, pre->extra[i], pre->extra_n[i]);
             continue;
         }
-        bool t = init_flags_lookup(then_s, sym);
+        bool t = init_flags_lookup(then_s, sym, i);
         if (!has_else) {
             /* A write on only one side of a conditional is not definite. */
             sym->is_initialized = false;
@@ -190,9 +194,9 @@ void sema_init_flags_merge(const InitFlagSnap* pre,
             if (pre->extra && pre->extra_n)
                 init_extra_restore_one(sym, pre->extra[i], pre->extra_n[i]);
         } else {
-            bool e = init_flags_lookup(else_s, sym);
+            bool e = init_flags_lookup(else_s, sym, i);
             int bytes = static_array_extra_bytes(sym);
-            sym->elem_init = init_bits_lookup(then_s, sym) & init_bits_lookup(else_s, sym);
+            sym->elem_init = init_bits_lookup(then_s, sym, i) & init_bits_lookup(else_s, sym, i);
             if (bytes > 0 && sym->elem_extra && then_s && else_s &&
                 then_s->extra && else_s->extra) {
                 const uint8_t* tb = NULL;
@@ -282,6 +286,30 @@ bool sema_branch_diverges(Stmt* s) {
     }
 }
 
+void sema_join_add(SemanticAnalyzer* analyzer, SemaJoin* join, const InitFlagSnap* before,
+                   Stmt* body) {
+    OwnershipChecker* checker = &analyzer->memory->ownership;
+    InitFlagSnap now;
+    if (sema_branch_diverges(body)) return;
+    if (!join->reached) {
+        own_state_snapshot(checker, &join->moves);
+        sema_init_flags_capture(analyzer->symbols, &join->init);
+        join->reached = true;
+        return;
+    }
+    own_state_merge_union(&join->moves, &checker->move_state);
+    sema_init_flags_capture(analyzer->symbols, &now);
+    sema_init_flags_merge(before, &join->init, &now, true);
+    sema_init_flags_free(&now);
+    sema_init_flags_free(&join->init);
+    sema_init_flags_capture(analyzer->symbols, &join->init);
+}
+
+void sema_join_free(SemaJoin* join) {
+    own_state_free(&join->moves);
+    sema_init_flags_free(&join->init);
+}
+
 /* A body with a result must not have a path that reaches its end. */
 void sema_require_return(const char* name, DataType return_type, Stmt* body,
                          int line, int column) {
@@ -327,6 +355,7 @@ static bool expr_has_move(Expr* e) {
         case EXPR_ARRAY_LITERAL:
             return any_has_move(e->as.array_literal.elements,
                                 e->as.array_literal.element_count);
+        case EXPR_MATCH: return sema_stmt_has_move(e->as.match);
         default: return false;
     }
 }

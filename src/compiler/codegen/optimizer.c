@@ -97,7 +97,8 @@ bool is_constant_expr(Expr* expr) {
 
         case EXPR_UNARY: {
             UnaryExpr* unary = &expr->as.unary;
-            return is_constant_expr(unary->operand);
+            /* Conversions are folded in MIR. */
+            return unary->operator != TOKEN_AS && is_constant_expr(unary->operand);
         }
 
         case EXPR_BINARY: {

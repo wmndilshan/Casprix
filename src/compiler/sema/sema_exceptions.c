@@ -14,33 +14,6 @@
 #include <string.h>
 #include "compiler/sema/sema_internal.h"
 
-/* The state in which the paths that end normally meet. */
-typedef struct {
-    bool             reached;
-    OwnStateSnapshot moves;   /* moved on any of them */
-    InitFlagSnap     init;    /* initialized on all of them */
-} JoinState;
-
-/* Adds the current state to the join, unless `body` never ends normally. */
-static void join_add(SemanticAnalyzer* analyzer, JoinState* join, const InitFlagSnap* before,
-                     Stmt* body) {
-    OwnershipChecker* checker = &analyzer->memory->ownership;
-    InitFlagSnap now;
-    if (sema_branch_diverges(body)) return;
-    if (!join->reached) {
-        own_state_snapshot(checker, &join->moves);
-        sema_init_flags_capture(analyzer->symbols, &join->init);
-        join->reached = true;
-        return;
-    }
-    own_state_merge_union(&join->moves, &checker->move_state);
-    sema_init_flags_capture(analyzer->symbols, &now);
-    sema_init_flags_merge(before, &join->init, &now, true);
-    sema_init_flags_free(&now);
-    sema_init_flags_free(&join->init);
-    sema_init_flags_capture(analyzer->symbols, &join->init);
-}
-
 /* The legacy backend cannot unwind: it does not know what a frame owns. */
 static bool backend_unwinds(const SemanticAnalyzer* analyzer, const Stmt* stmt) {
     if (analyzer->mir_backend) return true;
@@ -62,7 +35,7 @@ void sema_analyze_throw_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     if (value->data_type == TYPE_ERROR) return; /* already reported */
     cls = value->data_type == TYPE_CLASS && value->class_name
         ? lookup_class(analyzer->symbols, value->class_name) : NULL;
-    if (!cls || cls->is_enum || !cls->decl) {
+    if (!cls || !cls->decl) {
         char msg[256];
         snprintf(msg, sizeof(msg), "Only an object of a class can be thrown, not %s",
                  value->class_name ? value->class_name : datatype_to_string(value->data_type));
@@ -94,7 +67,7 @@ static ClassSymbol* caught_class(SemanticAnalyzer* analyzer, const CatchClause* 
         return NULL;
     }
     cls = lookup_class(analyzer->symbols, clause->exception_type);
-    if (cls && !cls->is_enum && cls->decl) return cls;
+    if (cls && cls->decl) return cls;
     snprintf(msg, sizeof(msg), "catch: '%s' is not a class", clause->exception_type);
     report_semantic_error(line, column, msg);
     return NULL;
@@ -139,7 +112,7 @@ static void analyze_catch(SemanticAnalyzer* analyzer, const TryStmt* try_stmt, i
 /* `possible` holds every move that may have happened when finally starts, and
  * `join` what is true when nothing was thrown. After the block, the second
  * one counts, together with what the block itself did. */
-static void analyze_finally(SemanticAnalyzer* analyzer, Stmt* body, JoinState* join,
+static void analyze_finally(SemanticAnalyzer* analyzer, Stmt* body, SemaJoin* join,
                             const InitFlagSnap* before, const OwnMoveState* possible) {
     OwnershipChecker* checker = &analyzer->memory->ownership;
     OwnMoveLog log;
@@ -175,7 +148,7 @@ void sema_analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     OwnStateSnapshot possible;   /* moves that may precede finally */
     InitFlagSnap before;
     OwnMoveLog log;
-    JoinState join = { false, { NULL, 0, 0 }, { NULL, NULL, NULL, NULL, NULL, 0 } };
+    SemaJoin join = { 0 };
 
     if (!backend_unwinds(analyzer, stmt)) return;
     if (t->catch_count == 0 && !t->finally_body)
@@ -187,7 +160,7 @@ void sema_analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     own_log_begin(checker, &log);
     if (t->try_body) sema_analyze_stmt(analyzer, t->try_body);
     own_log_end(checker, &log);
-    join_add(analyzer, &join, &before, t->try_body);
+    sema_join_add(analyzer, &join, &before, t->try_body);
     own_state_merge_union(&thrown, &log.moves);
     own_state_free(&log.moves);
 
@@ -198,7 +171,7 @@ void sema_analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         own_log_begin(checker, &log);
         analyze_catch(analyzer, t, i, stmt);
         own_log_end(checker, &log);
-        join_add(analyzer, &join, &before, t->catches[i].body);
+        sema_join_add(analyzer, &join, &before, t->catches[i].body);
         own_state_merge_union(&possible, &log.moves);
         own_state_free(&log.moves);
     }
@@ -212,7 +185,6 @@ void sema_analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     own_state_free(&thrown);
     own_state_free(&possible);
-    own_state_free(&join.moves);
-    sema_init_flags_free(&join.init);
+    sema_join_free(&join);
     sema_init_flags_free(&before);
 }

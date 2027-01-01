@@ -16,6 +16,8 @@ typedef struct {
     ClassSymbol* current_class;  // NULL when not in a class method
     MethodSymbol* current_method;  // NULL when not in a method
     int loop_depth;  // Track loop nesting for break/continue validation
+    bool in_template; // In a generic function or class that nothing uses; its types are open
+    Expr* match_value; // The innermost EXPR_MATCH whose arms are being analyzed
     bool in_finally; // Inside a finally block of the current function
     int alloc_scope_depth;  // Track nested alloc { ... } regions
     char** module_aliases;  // Import aliases available for qualified calls

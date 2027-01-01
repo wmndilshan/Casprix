@@ -89,13 +89,31 @@ bool mir_lower_expr_heap_array_elem_type(MirLowerCtx* ctx, Expr* expr, DataType*
 MirType* mir_lower_heap_array_data_ptr_type(MirLowerCtx* ctx, Expr* arr_expr,
                                             DataType fallback_dt, const char* class_name);
 MirValueId mir_lower_cast_to_i64(MirLowerCtx* ctx, MirValueId val);
-MirValueId mir_lower_static_array_length(MirLowerCtx* ctx, const Expr* array);
+/* A fixed array in a variable or an object field: a pointer to the array type.
+ * `object` is the object a field is in, the value of `owner`; it follows the
+ * rules of MirSlice. */
+typedef struct {
+    MirValueId ptr;
+    const MirType* type;
+    MirValueId object;
+    Expr* owner;
+} MirStaticArray;
+MirStaticArray mir_lower_static_array(MirLowerCtx* ctx, Expr* array);
+MirType* mir_lower_static_array_type(MirLowerCtx* ctx, const TypeInfo* info);
+MirValueId mir_lower_field_ptr(MirLowerCtx* ctx, const Expr* object, MirValueId object_value,
+                               const char* member_name, MirType* ptr_type);
+/* The same for a field that is already known. ptr_type NULL is a plain pointer. */
+MirValueId mir_lower_class_field(MirLowerCtx* ctx, MirValueId object, const FieldSymbol* field,
+                                 MirType* ptr_type);
 MirElement mir_lower_element_place(MirLowerCtx* ctx, Expr* array, MirValueId index,
                                    DataType elem_dt, const char* class_name);
 MirValueId mir_lower_index(MirLowerCtx* ctx, Expr* expr);
 MirValueId mir_lower_array_literal(MirLowerCtx* ctx, Expr* expr);
 void mir_lower_static_array_store(MirLowerCtx* ctx, MirValueId slot,
                                   const MirType* type, Expr* value);
+MirValueId mir_lower_static_array_slot(MirLowerCtx* ctx, MirType* type);
+void mir_lower_static_array_copy(MirLowerCtx* ctx, MirValueId to, MirValueId from,
+                                 const MirType* type);
 void mir_lower_slice_declaration(MirLowerCtx* ctx, DeclarationStmt* decl,
                                  MirValueId data_slot);
 void mir_lower_slice_assignment(MirLowerCtx* ctx, const char* name, MirValueId data_slot,
@@ -110,6 +128,10 @@ void mir_lower_while(MirLowerCtx* ctx, Stmt* stmt);
 void mir_lower_for(MirLowerCtx* ctx, Stmt* stmt);
 void mir_lower_for_in(MirLowerCtx* ctx, Stmt* stmt);
 void mir_lower_match(MirLowerCtx* ctx, Stmt* stmt);
+/* A match expression. A managed value is a fresh reference. */
+MirValueId mir_lower_match_value(MirLowerCtx* ctx, Expr* expr);
+/* In an arm of it: `value` is the value of the match. */
+void mir_lower_give_match_value(MirLowerCtx* ctx, Expr* value);
 
 /* ── Module variables and static fields (mir_lower_globals.c) ───────── */
 

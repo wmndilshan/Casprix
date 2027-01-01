@@ -131,12 +131,16 @@ casprix example.cpx -o example
 ## Implemented language surface
 
 - Functions, expression-bodied functions, classes, constructor overloads,
-  inheritance, virtual dispatch, structs, enums, unions, traits, and `impl`
-  blocks.
+  inheritance, virtual dispatch, structs and struct literals, enums, traits,
+  and `impl` blocks.
 - Generics with monomorphization.
-- Pattern matching with literals, ranges, wildcards, and enum exhaustiveness.
-- Fixed-width numeric types, fixed arrays, ranges, slices, and `for-in`.
-- `Result<T, E>` and postfix `?`.
+- Enums whose variants carry values, generic enums such as `Option<T>`, and
+  `match` with literals, ranges, wildcards, nested patterns, coverage checks and a
+  value:
+  [Enums](docs/architecture/enums.md).
+- Fixed-width numeric types and `as` conversions between them, fixed arrays,
+  ranges, slices, and `for-in`.
+- Postfix `?` on enums like `Result<T, E>` and `Option<T>`.
 - Non-capturing lambdas and bounded support for captured closures.
 - Aliased imports and qualified imported function calls.
 - Ownership and escape analysis, plus MIR borrow checking under `--safe-mode`.

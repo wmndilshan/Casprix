@@ -28,6 +28,7 @@ diagnostic):
 Not yet supported at all:
 - `where` clauses on generic declarations
 - `scope` blocks
+- `union` — parsed, then rejected with "Unions are not supported yet"
 
 ## 2. Top-Level
 
@@ -42,7 +43,7 @@ TopDecl          = ImportDecl
                  | TraitDecl
                  | ImplDecl ;
 
-ImportDecl       = "import" StringLit ";" ;
+ImportDecl       = "import" StringLit [ "as" Ident ] ";" ;
 
 QualifiedIdent   = Ident { "." Ident } ;
 Ident            = Letter { Letter | Digit | "_" } ;
@@ -91,6 +92,11 @@ Param            = Ident ":" Type ;
 StructDecl       = OptVisibility "struct" Ident GenericParams? StructBody ;
 StructBody       = "{" { StructMember } "}" ;
 StructMember     = FieldDecl ;
+
+EnumDecl         = OptVisibility "enum" Ident GenericParams?
+                   "{" Variant { "," Variant } [ "," ] "}" ;
+Variant          = Ident [ "(" Payload { "," Payload } ")" ] ;
+Payload          = [ Ident ":" ] Type ;
 
 ClassDecl        = OptVisibility "class" Ident GenericParams? ClassBody ;
 ClassBody        = "{" { ClassMember } "}" ;
@@ -186,23 +192,21 @@ FinallyClause    = "finally" Block ;
 
 ```ebnf
 MatchStmt        = "match" Expr "{" MatchArm { MatchArm } "}" ;
-MatchArm         = Pattern [ "if" Expr ] "=>" ( Expr ";" | Block ) ;
+MatchArm         = Pattern "=>" ( Block | Stmt ) [ "," ] ;
 
 Pattern          = "_"
-                 | Literal
-                 | Ident
                  | RangePattern
-                 | TuplePattern
-                 | StructPattern
-                 | EnumPattern ;
+                 | VariantPattern
+                 | Expr ;                              (* compared with "==" *)
 
-RangePattern     = Literal ".." Literal ;
-TuplePattern     = "(" Pattern { "," Pattern } [ "," ] ")" ;
-StructPattern    = QualifiedIdent "{" PatFieldList? "}" ;
-PatFieldList     = PatField { "," PatField } [ "," ] ;
-PatField         = Ident [ ":" Pattern ] ;
-EnumPattern      = QualifiedIdent [ "(" Pattern { "," Pattern } [ "," ] ")" ] ;
+RangePattern     = Expr ( ".." | "..=" ) Expr ;
+VariantPattern   = [ Ident "." ] Ident [ "(" SubPattern { "," SubPattern } ")" ] ;
+SubPattern       = "_" | Ident | VariantPattern
+                 | [ "-" ] Literal [ ( ".." | "..=" ) [ "-" ] Literal ] ;
 ```
+
+An `Ident` inside a variant gives the value a name. Arms, coverage and the
+types of `match` are described in [Enums](architecture/enums.md).
 
 ## 10. Expressions
 
@@ -217,7 +221,8 @@ LogicalAndExpr   = EqualityExpr { "&&" EqualityExpr } ;
 EqualityExpr     = RelExpr { ( "==" | "!=" ) RelExpr } ;
 RelExpr          = AddExpr { ( "<" | "<=" | ">" | ">=" ) AddExpr } ;
 AddExpr          = MulExpr { ( "+" | "-" ) MulExpr } ;
-MulExpr          = UnaryExpr { ( "*" | "/" | "%" ) UnaryExpr } ;
+MulExpr          = CastExpr { ( "*" | "/" | "%" ) CastExpr } ;
+CastExpr         = UnaryExpr { "as" Type } ;
 
 UnaryExpr        = ( "!" | "-" | "&" | "*" ) UnaryExpr
                  | PostfixExpr ;
@@ -240,10 +245,10 @@ PrimaryExpr      = Literal
                  | ClosureExpr
                  | MatchExpr ;
 
-MatchExpr        = "match" Expr "{" MatchArm { MatchArm } "}" ;
+MatchExpr        = "match" Expr "{" MatchArm { MatchArm } "}" ;   (* an arm is an Expr, or leaves *)
 
 ArrayLiteral     = "[" [ Expr { "," Expr } [ "," ] ] "]" ;
-StructLiteral    = QualifiedIdent "{" InitFieldList? "}" ;
+StructLiteral    = Ident [ TypeArgs ] "{" InitFieldList? "}" ;
 InitFieldList    = InitField { "," InitField } [ "," ] ;
 InitField        = Ident ":" Expr ;
 
@@ -252,6 +257,46 @@ ClosureParams    = ClosureParam { "," ClosureParam } ;
 ClosureParam     = Ident [ ":" Type ] ;
 ClosureTail      = ( "->" Type )? ( Block | "=>" Expr ) ;
 ```
+
+### 10.1 Conversions with `as`
+
+`as` converts between `i8`..`i64`, `u8`..`u64`, `f32` and `f64` (and their
+aliases). Everything else is an error: `bool`, `char`, strings, objects, enums,
+pointers, `i128`, `u128`, `f16` and `bf16`. It binds tighter than `*` and looser
+than a prefix operator: `-1 as u8` is `(-1) as u8`, which is 255.
+
+| From | To | Result |
+|---|---|---|
+| integer | narrower, or other sign | The low bits are kept |
+| integer | wider | The value is kept: sign-extended if the *source* is signed, zero-extended if not |
+| integer | float | The nearest value, ties to even |
+| float | integer | Cut off toward zero; out of range gives the nearest limit, NaN gives 0 |
+| `f32` | `f64` | Exact |
+| `f64` | `f32` | The nearest value, ties to even; too large gives infinity |
+
+No conversion traps, and every backend and optimization level gives the same
+result, also for constants.
+
+### 10.2 Struct literals
+
+`Name { field: value, ... }` creates an object like `new Name()`. A struct is a
+class with public members, so the result is a reference and has the same lifetime.
+
+- The `{` is on the same line as the name.
+- The values are computed in the order in which they are written. Then the
+  object is created and all field initializers run, as with `new`. Then the
+  values are stored.
+- Every field without an initializer has to be named, inherited ones too. A
+  field that is unknown, named twice, static, `const` or not accessible here is
+  an error, and so is a value of another type.
+- A class with a constructor has no literals: they would go around it.
+- In the head of `if`, `while`, `for` and `match` a literal needs parentheses,
+  because `{` starts the block there.
+
+### 10.3 Fixed arrays in fields
+
+A field of type `[T; n]`, with a numeric or `bool` `T`, is stored inside the object.
+Assigning it copies the elements. An index outside a fixed array stops the program.
 
 ## 11. Literals
 
@@ -276,7 +321,7 @@ Lexical constraints (semantic phase):
 ## 13. Parser Notes
 
 - Preferred strategy: recursive descent + Pratt expression parser.
-- `match` appears as both statement and expression; parser can unify under expression grammar then allow as statement.
+- `match` at the start of a statement is a statement, and an expression everywhere else.
 - `Receiver` requires lookahead on `self :` in method parameter list.
 - Legacy class field spellings like `field name: T;` and bare `name: T;` remain
   parser-compatible for migration, but they are not part of the normalized v1

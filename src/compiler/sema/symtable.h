@@ -61,10 +61,18 @@ struct ClassSymbol {
     const struct Stmt* decl; // The declaration, NULL for types that are not classes
     int instance_size;  // Total size in bytes (VTable pointer + all fields)
     char* return_class_name;  // For methods that return a class type
-    bool is_enum;
+    bool is_enum;      // An enum whose values are plain integers
+    /* An enum with payloads is a class with the field ENUM_TAG_FIELD, and each
+     * of its variants a subclass "Enum.Variant" with the values as fields. */
+    bool has_payloads;
+    bool is_variant;
+    int variant_index; // Tag of an is_variant class
     char** enum_variants;
     int enum_variant_count;
+    const char* template_name; // `Option` for an instance of Option<T>; borrowed from the AST
 };
+
+#define ENUM_TAG_FIELD ".tag" /* not a name a program can write */
 
 // Trait method signature (required-method contract)
 struct TraitMethodSymbol {

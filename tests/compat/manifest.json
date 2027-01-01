@@ -1,6 +1,7 @@
 { "programs": [
 {"file":"examples/advanced/calculator.cpx","class":"executable","except":{"direct":"floating point"},"stdout":"=== Calculator ===\nx =\n15\ny =\n5\nx + y =\n20\nx - y =\n10\nx * y =\n75\nx / y =\n3\nx^y =\n759375\nGCD(x, y) =\n5\n"},
 {"file":"examples/advanced/task_manager_working.cpx","class":"executable","stdout":"=== Task Management System ===\nCreated 3 tasks\nTask 1 priority:\nCritical\nTask 1 status:\nPending\nStarted task 1\nInProgress\nCompleted task 1\nCompleted\nTotal tasks:\n3\nCompleted tasks:\n1\n=== Demo Complete ===\n"},
+{"file":"examples/advanced/expression_tree.cpx","class":"executable","stdout":"6\ndivision by zero\ntoo large:\n2100\n","except":{"legacy":"compile with --native"}},
 {"file":"examples/advanced/type_system_demo.cpx","class":"stale","error":"exceeds the 64-bit range","note":"uses i128, u128, f16 and bf16, which no backend has"},
 {"file":"examples/android/hello_android.cpx","class":"gui","except":{"direct":"floating point"}},
 {"file":"examples/basic/elif_demo.cpx","class":"executable","stdout":"=== Elif Feature Demo ===\n\nExample 1: Grade calculator\nScore: \n85\nGrade: F\n\nExample 2: Menu choice\nChoice: \n2\nSelected: Open File\n\nExample 3: Number type\nNumber: \n0\nNumber is zero\n\nExample 4: Nested conditions\nx is 5\ny is 10\n\n=== Demo Complete ===\n"},

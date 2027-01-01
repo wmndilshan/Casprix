@@ -173,6 +173,30 @@ static inline CpxIntResult cpx_int_divmod(uint64_t lhs, uint64_t rhs,
     return out;
 }
 
+/* float as integer: toward zero, the nearest limit when out of range, 0 for
+ * NaN. The C backend emits the same function. */
+static inline uint64_t cpx_int_from_double(double value, unsigned width, bool is_signed) {
+    double limit;
+    if (!cpx_int_width_valid(width) || value != value) return 0;
+    limit = (double)(UINT64_C(1) << (width - 1)); /* 2^(width-1) is exact */
+    if (is_signed) {
+        if (value >= limit) return (UINT64_C(1) << (width - 1)) - 1;
+        if (value <= -limit) return cpx_int_sign_extend(UINT64_C(1) << (width - 1), width);
+        return cpx_int_i64_to_bits((int64_t)value);
+    }
+    if (value >= limit * 2.0) return cpx_int_mask(width);
+    return value <= 0.0 ? 0 : (uint64_t)value;
+}
+
+/* integer as float: to nearest, rounded once. `bits` is normalized to 64 bits. */
+static inline double cpx_int_to_double(uint64_t bits, bool is_signed, bool single) {
+    if (is_signed) {
+        int64_t value = cpx_int_bits_to_i64(bits);
+        return single ? (double)(float)value : (double)value;
+    }
+    return single ? (double)(float)bits : (double)bits;
+}
+
 static inline CpxIntResult cpx_int_shift(uint64_t value, int64_t count,
                                          unsigned width, bool arithmetic,
                                          bool left) {

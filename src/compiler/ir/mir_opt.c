@@ -204,6 +204,41 @@ int mir_pass_constant_fold(MirFunction* func) {
                 }
             }
 
+            /* Conversions between numeric types */
+            if (inst->opcode == MIR_TRUNC || inst->opcode == MIR_ZEXT || inst->opcode == MIR_SEXT ||
+                inst->opcode == MIR_CAST || inst->opcode == MIR_SITOFP || inst->opcode == MIR_FPTOSI) {
+                MirInst* def = find_def(&defs, inst->as.unary.operand);
+                MirType* from = mir_function_value_type(func, inst->as.unary.operand);
+                MirType* to = inst->type;
+                bool to_signed = !mir_type_is_unsigned(to);
+                unsigned width = (unsigned)mir_type_size(to) * 8;
+                bool from_int = def && def->opcode == MIR_CONST_INT && mir_type_is_integer(from);
+                bool from_float = def && def->opcode == MIR_CONST_FLOAT;
+                /* The constant of an f32 may still have the digits of the source. */
+                double real = !from_float ? 0.0 : from && from->kind == MIR_TYPE_F32
+                    ? (double)(float)def->as.imm_f64 : def->as.imm_f64;
+                if ((from_int || from_float) && mir_type_is_integer(to) && cpx_int_width_valid(width)) {
+                    /* sext and zext name the extension themselves. */
+                    uint64_t bits = from_int ? cpx_int_normalize(cpx_int_i64_to_bits(def->as.imm_i64),
+                                                   (unsigned)mir_type_size(from) * 8,
+                                                   inst->opcode == MIR_SEXT ||
+                                                   (inst->opcode != MIR_ZEXT && !mir_type_is_unsigned(from)))
+                                             : cpx_int_from_double(real, width, to_signed);
+                    inst->opcode = MIR_CONST_INT;
+                    inst->as.imm_i64 = cpx_int_bits_to_i64(cpx_int_normalize(bits, width, to_signed));
+                    changes++;
+                } else if ((from_int || from_float) && mir_type_is_float(to)) {
+                    bool single = to->kind == MIR_TYPE_F32;
+                    double value = from_int
+                        ? cpx_int_to_double(cpx_int_i64_to_bits(def->as.imm_i64),
+                                            !mir_type_is_unsigned(from), single)
+                        : single ? (double)(float)real : real;
+                    inst->opcode = MIR_CONST_FLOAT;
+                    inst->as.imm_f64 = value;
+                    changes++;
+                }
+            }
+
             /* Fold valid constant shifts with the same width checks as execution. */
             if (inst->opcode == MIR_SHL || inst->opcode == MIR_SHR || inst->opcode == MIR_USHR) {
                 MirInst* lhs_def = find_def(&defs, inst->as.binary.lhs);

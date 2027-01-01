@@ -649,6 +649,9 @@ MirValueId mir_build_get_field_ptr(MirBuilder* b, MirValueId base, int field_idx
 MirValueId mir_build_get_field_ptr_typed(MirBuilder* b, MirValueId base,
                                           int field_idx, MirType* result_type);
 MirValueId mir_build_get_elem_ptr(MirBuilder* b, MirValueId base, MirValueId idx);
+/* result_type NULL keeps the type of the base. */
+MirValueId mir_build_get_elem_ptr_typed(MirBuilder* b, MirValueId base, MirValueId idx,
+                                        MirType* result_type);
 
 /* Control flow */
 void       mir_build_br(MirBuilder* b, MirBlock* target);

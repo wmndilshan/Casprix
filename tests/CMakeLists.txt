@@ -986,6 +986,11 @@ if(BUILD_COMPILER AND TARGET casprix)
     add_managed_regression(arc_passes         check_arc_passes.cmake         4)
     add_managed_regression(slice_lifetime     check_slice_lifetime.cmake     5)
     add_managed_regression(explicit_ownership check_explicit_ownership.cmake 4)
+    add_managed_regression(conversions        check_conversions.cmake        2)
+    add_managed_regression(fixed_arrays       check_fixed_arrays.cmake       4)
+    add_managed_regression(struct_literals    check_struct_literals.cmake    5)
+    add_managed_regression(payload_enums      check_payload_enums.cmake      8)
+    add_managed_regression(enum_errors        check_enum_errors.cmake        2)
 
     # Random whole programs against a Python model of the language. The CVM run,
     # which is the cheapest, also checks that a spoiled copy of each is rejected.
@@ -1010,6 +1015,17 @@ if(BUILD_COMPILER AND TARGET casprix)
                 set_tests_properties(compiler_managed_program_fuzz_${_mode}.${_seed} PROPERTIES
                     TIMEOUT 7200 LABELS "compiler;native;mir;cvm;backend;ownership;managed;fuzz")
             endforeach()
+        endforeach()
+
+        # Every pair of numeric types at its boundary values, against Python.
+        foreach(_mode cvm native direct spill legacy)
+            add_test(NAME compiler_cast_matrix.${_mode}
+                COMMAND ${CASPRIX_PYTHON}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/compiler/cast_matrix.py
+                    $<TARGET_FILE:casprix> --mode ${_mode}
+                    --output ${CMAKE_BINARY_DIR}/ctest/cast_matrix_${_mode})
+            set_tests_properties(compiler_cast_matrix.${_mode} PROPERTIES
+                TIMEOUT 600 LABELS "compiler;native;mir;cvm;backend")
         endforeach()
     endif()
 

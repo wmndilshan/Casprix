@@ -84,6 +84,7 @@ bool mir_lower_expr_transfers_fresh_arc(MirLowerCtx* ctx, Expr* expr) {
             return expr->as.unary.operator == TOKEN_MOVE;
         /* Every callable returns managed values at +1 (see lower_return). */
         case EXPR_CALL:
+        case EXPR_MATCH: /* the arms store it at +1 */
             return mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name);
         case EXPR_MEMBER_ACCESS:
             /* Reading a field of a temporary retains the field before the

@@ -41,6 +41,10 @@ const FEATURES = [
  let b: f32 = 0.5f32
  if a * 2.0 == 3.0 { if b + b == 1.0f32 { return 18 } }
  return 0 }` },
+    { name: 'Integer conversions with as', source: `func main() -> int { let a: i64 = 530i64
+ return a as u8 as int }` },
+    { name: 'Floating-point conversions with as', expect: all('refused', 'direct', 'spill', 'legacy'), source: `func cut(x: float) -> int { return x as int }
+func main() -> int { return cut(18.9) }` },
     { name: 'Loops, break, continue', source: `func main() -> int { mut t: int = 0
  for i in 0..10 { if i == 3 { continue }
   if i == 7 { break }
@@ -58,12 +62,33 @@ func f(c: Col) -> int { match c { Col.Red => { return 1 }
  Col.Blue => { return 18 }
  Col.Green => { return 3 } } }
 func main() -> int { return f(Col.Blue) }` },
+    { name: 'Enums with values', expect: { legacy: 'refused' }, source: `enum Sh { Dot, Rect(w: int, h: int), Tag(string, Sh) }
+func f(s: Sh) -> int { match s { Dot => { return 0 }
+ Tag("a", Rect(w, _)) => { return w }
+ Tag(_, t) => { return f(t) }
+ Rect(w, h) => { return w * h } } }
+func main() -> int { return f(Sh.Tag("a", Sh.Rect(3, 9))) + f(Sh.Tag("b", Sh.Rect(3, 5))) }` },
+    { name: 'Generic enums and ?', expect: { legacy: 'refused' }, source: `enum Result<T, E> { Ok(T), Err(E) }
+func half(n: int) -> Result<int, string> { if n % 2 == 1 { return Result<int, string>.Err("odd") }
+ return Result<int, string>.Ok(n / 2) }
+func quarter(n: int) -> Result<int, string> { return half(half(n)?) }
+func f(n: int) -> int { match quarter(n) { Ok(q) => { return q }
+ Err(e) => { return 8 } } }
+func main() -> int { return f(40) + f(6) }` },
+    { name: 'Match with a value', expect: { legacy: 'refused' }, source: `func f(x: int) -> int { return 2 * match x { 0..5 => 4, 5 => 5, _ => 6 } }
+func main() -> int { return f(1) + f(5) }` },
     { name: 'Structs', source: `struct P { x: int
  y: int }
 func main() -> int { let p: P = new P()
  p.x = 10
  p.y = 8
  return p.x + p.y }` },
+    { name: 'Struct literals', expect: { legacy: 'refused' }, source: `struct P { x: int
+ y: int = 8 }
+func main() -> int { let p: P = P { x: 10 }
+ return p.x + p.y }` },
+    { name: 'Unions', expect: NOWHERE, source: `union U { a: int, b: float }
+func main() -> int { return 18 }` },
     { name: 'Methods in impl blocks', source: `trait Sum { func sum() -> int }
 struct P { x: int, y: int }
 impl Sum for P { func sum() -> int => this.x + this.y }
@@ -106,9 +131,13 @@ func main() -> int { let c: Cell<int> = new Cell<int>(9)
     { name: 'Arrays of objects', source: `${BOX}func main() -> int { mut a: Array<Box> = [box(1), box(2)]
  a[0] = box(16)
  return a[0].v + a[1].v }` },
-    { name: 'Fixed arrays', expect: { legacy: 'broken' }, source: `func main() -> int { mut a: [int; 3] = [4, 5, 9]
+    { name: 'Fixed arrays', expect: { legacy: 'refused' }, source: `func main() -> int { mut a: [int; 3] = [4, 5, 9]
  a[0] = 4
  return a[0] + a[1] + a[2] }` },
+    { name: 'Fixed arrays in objects', expect: { legacy: 'refused' }, source: `struct S { mut a: [int; 3] }
+func main() -> int { let s: S = new S()
+ s.a = [4, 5, 9]
+ return s.a[0] + s.a[1] + s.a[2] }` },
     { name: 'Borrowed slices', source: `func sum(s: [int]) -> int { mut t: int = 0
  for x in s { t = t + x }
  return t }
@@ -116,6 +145,9 @@ func main() -> int { let a: Array<int> = [1, 4, 5, 9]
  return sum(a[1..4]) }` },
     { name: 'Array bounds checks', trap: true, expect: { legacy: 'broken' }, source: `func at(a: Array<int>, i: int) -> int { return a[i] }
 func main() -> int { return at([1, 2], 5) }` },
+    { name: 'Fixed array bounds checks', trap: true, expect: { legacy: 'refused' }, source: `func at(i: int) -> int { let a: [int; 3] = [1, 2, 3]
+ return a[i] }
+func main() -> int { return at(3) }` },
     { name: 'Division by zero stops', trap: true, source: `func d(a: int, b: int) -> int { return a / b }
 func main() -> int { return d(4, 0) }` },
     { name: 'Strings', source: `func main() -> int { let s: string = "ab" + "cd"

@@ -18,6 +18,7 @@ static void report_unsupported_surface(Parser* parser, Token token, const char* 
 static Expr* expression(Parser* parser);
 static Expr* unary(Parser* parser);
 static Expr* primary(Parser* parser);
+static Expr* match_expression(Parser* parser);
 static Expr* postfix(Parser* parser);
 static Expr* postfix_with_expr(Parser* parser, Expr* expr);
 static Stmt* statement(Parser* parser);
@@ -30,10 +31,9 @@ static Stmt* implicit_block_statement(Parser* parser, int line, int col);
 static Stmt* trait_statement(Parser* parser);
 
 void init_parser(Parser* parser, Lexer* lexer) {
+    memset(parser, 0, sizeof(*parser)); /* advance() reads the current token */
     parser->lexer = lexer;
-    parser->had_error = false;
-    parser->panic_mode = false;
-    parser->self_is_this = false;
+    parser->head_depth = -1;
     // Store source pointer for manual extraction if needed
     parser->source = lexer->start; // lexer->start points to source start
     advance(parser);
@@ -53,6 +53,10 @@ static void error_at_current(Parser* parser, const char* message) {
 
 static void advance(Parser* parser) {
     parser->previous = parser->current;
+    if (parser->previous.type == TOKEN_LPAREN || parser->previous.type == TOKEN_LBRACKET)
+        parser->group_depth++;
+    else if (parser->previous.type == TOKEN_RPAREN || parser->previous.type == TOKEN_RBRACKET)
+        parser->group_depth--;
     
     for (;;) {
         parser->current = scan_token(parser->lexer);
@@ -300,7 +304,7 @@ static bool is_constructor_name(const char* class_name, const char* method_name)
     return strcmp(method_name, class_name) == 0;
 }
 
-/* At '<': true for `<types>(` and `<types>.`, as opposed to a comparison. */
+/* At '<': true for `<types>(`, `<types>.` and `<types> {`, as opposed to a comparison. */
 static bool starts_type_arguments(Parser* parser) {
     Lexer ahead;
     int depth = 0;
@@ -319,9 +323,9 @@ static bool starts_type_arguments(Parser* parser) {
                     return false;
         }
         if (depth <= 0) {
-            /* A call, or a static member of a generic class. */
+            /* A call, a static member or a literal of a generic class. */
             CpxTokenType next = scan_token(&ahead).type;
-            return depth == 0 && (next == TOKEN_LPAREN || next == TOKEN_DOT);
+            return depth == 0 && (next == TOKEN_LPAREN || next == TOKEN_DOT || next == TOKEN_LBRACE);
         }
     }
 }
@@ -330,12 +334,57 @@ static char* parse_type_arguments(Parser* parser, const char* name, int line, in
 
 /* The expression for a name that was just read, with the type arguments that
  * may follow it: swap<int>(a, b), Cell<int>.count. Takes over `name`. */
+/* After a name: true for `{ field:` and `{ }` on the same line. In front of a
+ * block (`if x {`) a literal has to be in parentheses. */
+static bool starts_struct_literal(Parser* parser) {
+    Lexer ahead;
+    Token first;
+    if (!check(parser, TOKEN_LBRACE) || parser->current.line != parser->previous.line ||
+        parser->group_depth == parser->head_depth)
+        return false;
+    init_lexer(&ahead, parser->current.start);
+    scan_token(&ahead);
+    first = scan_token(&ahead);
+    if (first.type == TOKEN_STRING) free(first.literal.string_value);
+    return first.type == TOKEN_RBRACE ||
+           (first.type == TOKEN_IDENTIFIER && scan_token(&ahead).type == TOKEN_COLON);
+}
+
+/* Name { field: value, ... } */
+static Expr* struct_literal(Parser* parser, char* name, int line, int col) {
+    int capacity = 8;
+    int count = 0;
+    Expr** values = ALLOCATE(Expr*, capacity);
+    char** names = ALLOCATE(char*, capacity);
+    Expr* expr;
+
+    advance(parser); /* { */
+    while (check(parser, TOKEN_IDENTIFIER)) {
+        if (count >= capacity) {
+            int grown = GROW_CAPACITY(capacity);
+            values = GROW_ARRAY(Expr*, values, capacity, grown);
+            names = GROW_ARRAY(char*, names, capacity, grown);
+            capacity = grown;
+        }
+        advance(parser);
+        names[count] = copy_identifier(&parser->previous);
+        consume(parser, TOKEN_COLON, "Expected ':' after field name");
+        values[count++] = expression(parser);
+        if (!match(parser, TOKEN_COMMA)) break;
+    }
+    consume(parser, TOKEN_RBRACE, "Expected 'field: value' or '}' in struct literal");
+    expr = create_new_expr(name, values, count, line, col);
+    expr->as.new_expr.field_names = names;
+    return expr;
+}
+
 static Expr* parse_name_expression(Parser* parser, char* name, int line, int col) {
     if (check(parser, TOKEN_LESS) && starts_type_arguments(parser)) {
         char* instance = parse_type_arguments(parser, name, line, col);
         free(name);
         name = instance;
     }
+    if (starts_struct_literal(parser)) return struct_literal(parser, name, line, col);
     if (parser->self_is_this && strcmp(name, "self") == 0) {
         free(name);
         return create_this_expr(NULL, line, col);
@@ -399,6 +448,31 @@ static void init_class_field_decl(FieldDecl* field, Token* name_token, DataType 
 
 // Forward declare parse_type_with_class for recursive use
 static DataType parse_type_with_class(Parser* parser, char** out_class_name);
+
+/* `Result<T, E>` is the type T with E thrown as an exception, unless the program
+ * declares a generic type of that name. */
+static bool g_builtin_result_used = false;
+static bool g_result_is_declared = false;
+
+static bool names_builtin_result(Parser* parser) {
+    Lexer ahead;
+    if (!token_text_equals(&parser->current, "Result")) return false;
+    init_lexer(&ahead, parser->current.start);
+    scan_token(&ahead);
+    if (scan_token(&ahead).type != TOKEN_LESS || g_result_is_declared ||
+        generics_find_template("Result"))
+        return false;
+    g_builtin_result_used = true;
+    return true;
+}
+
+bool parser_result_declared_late(void) {
+    if (!g_builtin_result_used || !generics_find_template("Result")) return false;
+    g_result_is_declared = true;
+    g_builtin_result_used = false;
+    generics_reset();
+    return true;
+}
 
 static DataType parse_result_success_type(Parser* parser) {
     advance(parser); /* Result */
@@ -485,9 +559,12 @@ static DataType parse_inner_type_param(Parser* parser, char** out_class_name) {
 /* `<A, B>` after `base`, with the '<' still to come. Returns the name of that
  * instance, to be freed by the caller. */
 static char* parse_type_arguments(Parser* parser, const char* base, int line, int column) {
+    static bool mentions_open = false; /* the type arguments read so far do, at any depth */
+    const bool outer_mentions_open = mentions_open;
     TypeInfo* args[8];
     int count = 0;
     char* name;
+    mentions_open = false;
     consume(parser, TOKEN_LESS, "Expected '<' before type arguments");
     do {
         TypeInfo* arg = parse_signature_type(parser);
@@ -499,7 +576,8 @@ static char* parse_type_arguments(Parser* parser, const char* base, int line, in
         }
     } while (match(parser, TOKEN_COMMA));
     consume_generic_close(parser, "Expected '>' after generic type arguments");
-    name = generics_request(base, args, count, line, column);
+    name = mentions_open ? NULL : generics_request(base, args, count, line, column);
+    mentions_open = outer_mentions_open || !name;
     for (int i = 0; i < count; i++) free_type_info(args[i]);
     return name ? name : strdup(base);
 }
@@ -624,7 +702,7 @@ static DataType parse_type(Parser* parser) {
         const char* name = parser->current.start;
         int len = parser->current.length;
 
-        if (token_text_equals(&parser->current, "Result")) {
+        if (names_builtin_result(parser)) {
             return parse_result_success_type(parser);
         }
 
@@ -763,7 +841,7 @@ static DataType parse_type_with_class(Parser* parser, char** out_class_name) {
         const char* name = parser->current.start;
         int len = parser->current.length;
 
-        if (token_text_equals(&parser->current, "Result")) {
+        if (names_builtin_result(parser)) {
             return parse_result_success_type(parser);
         }
 
@@ -1119,6 +1197,8 @@ static bool integer_token_fits_type(const Token* token, DataType type) {
 }
 
 static Expr* primary(Parser* parser) {
+    if (match(parser, TOKEN_MATCH)) return match_expression(parser);
+
     if (match(parser, TOKEN_INTEGER)) {
         LiteralExpr lit;
         lit.type = integer_literal_type(&parser->previous);
@@ -1394,84 +1474,7 @@ static Expr* unary(Parser* parser) {
 
 // Postfix expressions (member access with dot operator and array indexing)
 static Expr* postfix(Parser* parser) {
-    Expr* expr = primary(parser);
-
-    while (match(parser, TOKEN_DOT) || match(parser, TOKEN_LBRACKET) ||
-           match(parser, TOKEN_LPAREN) || match(parser, TOKEN_QUESTION)) {
-        if (parser->previous.type == TOKEN_QUESTION) {
-            Token op = parser->previous;
-            expr = create_unary_expr(op.type, expr, op.line, op.column);
-            continue;
-        }
-        if (parser->previous.type == TOKEN_LPAREN) {
-            int line = parser->previous.line;
-            int col = parser->previous.column;
-            int count = 0;
-            Expr** args = parse_call_arguments(parser, &count, "Expected ')' after arguments");
-            expr = create_call_expr(expr, args, count, line, col);
-            continue;
-        }
-
-        if (parser->previous.type == TOKEN_LBRACKET) {
-            // Array indexing: arr[index]
-            int line = parser->previous.line;
-            int col = parser->previous.column;
-
-            Expr* index = expression(parser);
-            consume(parser, TOKEN_RBRACKET, "Expected ']' after array index");
-
-            expr = create_index_expr(expr, index, line, col);
-            continue;
-        }
-
-        // Member access with dot
-        int line = parser->previous.line;
-        int col = parser->previous.column;
-
-        char* member_name = NULL;
-        if (match(parser, TOKEN_IDENTIFIER)) {
-            member_name = copy_identifier(&parser->previous);
-        } else if (match(parser, TOKEN_PRINT)) {
-            member_name = strdup("print");
-        } else if (match(parser, TOKEN_UNION_KW)) {
-            member_name = strdup("union");
-        } else {
-            error_at_current(parser, "Expected property or method name after '.'");
-            member_name = strdup("");
-        }
-
-        // Check if it's a method call (followed by parentheses)
-        if (match(parser, TOKEN_LPAREN)) {
-            // Method call
-            int capacity = 8;
-            int count = 0;
-            Expr** args = ALLOCATE(Expr*, capacity);
-
-            // Handle empty parameter list explicitly
-            if (check(parser, TOKEN_RPAREN)) {
-                // Empty parameter list - just consume the closing paren
-                consume(parser, TOKEN_RPAREN, "Expected ')' after method arguments");
-                expr = create_member_access_expr(expr, member_name, true, args, 0, line, col);
-            } else {
-                // Parse argument list
-                do {
-                    if (count >= capacity) {
-                        capacity = GROW_CAPACITY(capacity);
-                        args = GROW_ARRAY(Expr*, args, count, capacity);
-                    }
-                    args[count++] = expression(parser);
-                } while (match(parser, TOKEN_COMMA));
-
-                consume(parser, TOKEN_RPAREN, "Expected ')' after method arguments");
-                expr = create_member_access_expr(expr, member_name, true, args, count, line, col);
-            }
-        } else {
-            // Field access
-            expr = create_member_access_expr(expr, member_name, false, NULL, 0, line, col);
-        }
-    }
-
-    return expr;
+    return postfix_with_expr(parser, primary(parser));
 }
 
 // Helper for postfix parsing when we already have the base expression
@@ -1554,13 +1557,27 @@ static Expr* postfix_with_expr(Parser* parser, Expr* expr) {
     return expr;
 }
 
-static Expr* factor(Parser* parser) {
+/* value as type. Binds tighter than `*` and looser than a prefix operator. */
+static Expr* cast(Parser* parser) {
     Expr* expr = unary(parser);
+    while (match(parser, TOKEN_AS)) {
+        Token op = parser->previous;
+        char* class_name = NULL;
+        DataType type = parse_type_with_class(parser, &class_name);
+        free(class_name);
+        free_type_info(take_pending_fn_type_info());
+        expr = create_unary_expr(op.type, expr, op.line, op.column);
+        expr->as.unary.cast_type = type;
+    }
+    return expr;
+}
+
+static Expr* factor(Parser* parser) {
+    Expr* expr = cast(parser);
 
     while (match(parser, TOKEN_STAR) || match(parser, TOKEN_SLASH) || match(parser, TOKEN_PERCENT)) {
         Token op = parser->previous;
-        /* RHS must accept unary (`a * -b`), not only postfix. */
-        Expr* right = unary(parser);
+        Expr* right = cast(parser);
         expr = create_binary_expr(expr, op.type, right, op.line, op.column);
     }
 
@@ -1699,6 +1716,16 @@ static Expr* expression(Parser* parser) {
 }
 
 // Statement parsing
+/* An expression that ends where a block starts. */
+static Expr* head_expression(Parser* parser) {
+    int outer = parser->head_depth;
+    Expr* expr;
+    parser->head_depth = parser->group_depth;
+    expr = expression(parser);
+    parser->head_depth = outer;
+    return expr;
+}
+
 static Stmt* print_statement(Parser* parser) {
     int line = parser->previous.line;
     int col = parser->previous.column;
@@ -1761,7 +1788,7 @@ static Stmt* if_statement(Parser* parser) {
     int line = parser->previous.line;
     int col = parser->previous.column;
 
-    Expr* condition = expression(parser);
+    Expr* condition = head_expression(parser);
     consume(parser, TOKEN_LBRACE, "Expected '{' after if condition");
     Stmt* then_branch = block_statement(parser);
 
@@ -1790,12 +1817,7 @@ static Stmt* while_statement(Parser* parser) {
     int line = parser->previous.line;
     int col = parser->previous.column;
 
-    // Parens around condition are optional: both `while (cond) {` and `while cond {` work
-    bool has_parens = match(parser, TOKEN_LPAREN);
-    Expr* condition = expression(parser);
-    if (has_parens) {
-        consume(parser, TOKEN_RPAREN, "Expected ')' after condition");
-    }
+    Expr* condition = head_expression(parser);
     consume(parser, TOKEN_LBRACE, "Expected '{' after while condition");
     Stmt* body = block_statement(parser);
 
@@ -1822,7 +1844,7 @@ static Stmt* for_statement(Parser* parser) {
         consume(parser, TOKEN_IDENTIFIER, "Expected variable name");
         char* var_name = copy_identifier(&parser->previous);
         consume(parser, TOKEN_IN, "Expected 'in' after loop variable");
-        Expr* iterable = expression(parser);
+        Expr* iterable = head_expression(parser);
         consume(parser, TOKEN_LBRACE, "Expected '{' before for-in body");
         Stmt* body = block_statement(parser);
 
@@ -1908,10 +1930,9 @@ static Stmt* match_statement(Parser* parser) {
     int line = parser->previous.line;
     int col  = parser->previous.column;
 
-    // Parse subject expression (no parens required, both allowed)
-    bool has_parens = match(parser, TOKEN_LPAREN);
-    Expr* subject = expression(parser);
-    if (has_parens) consume(parser, TOKEN_RPAREN, "Expected ')' after match subject");
+    Expr* subject = head_expression(parser);
+    int outer_head = parser->head_depth;
+    parser->head_depth = -1; /* the arms are in braces of their own */
 
     consume(parser, TOKEN_LBRACE, "Expected '{' before match arms");
 
@@ -1933,15 +1954,7 @@ static Stmt* match_statement(Parser* parser) {
             advance(parser);
             arm->pattern = NULL;  // wildcard
         } else {
-            if (check(parser, TOKEN_IDENTIFIER)) {
-                arm->variant_name = copy_identifier(&parser->current);
-            }
             arm->pattern = expression(parser);
-            if (arm->pattern && arm->pattern->type == EXPR_MEMBER_ACCESS &&
-                arm->pattern->as.member.member_name) {
-                free(arm->variant_name);
-                arm->variant_name = strdup(arm->pattern->as.member.member_name);
-            }
         }
 
         consume(parser, TOKEN_FAT_ARROW, "Expected '=>' after match pattern");
@@ -1962,6 +1975,7 @@ static Stmt* match_statement(Parser* parser) {
     }
 
     consume(parser, TOKEN_RBRACE, "Expected '}' after match arms");
+    parser->head_depth = outer_head;
 
     Stmt* stmt = ALLOCATE(Stmt, 1);
     stmt->type   = STMT_MATCH;
@@ -1972,6 +1986,33 @@ static Stmt* match_statement(Parser* parser) {
     stmt->as.match_stmt.arm_count = count;
     stmt->as.match_stmt.is_exhaustive = false;
     return stmt;
+}
+
+/* An arm that is just an expression gives the match its value. Semantic
+ * analysis requires the other arms to leave. */
+static void give_value(Stmt* body) {
+    if (!body) return;
+    if (body->type == STMT_MATCH) {
+        for (int i = 0; i < body->as.match_stmt.arm_count; i++)
+            give_value(body->as.match_stmt.arms[i].body);
+    } else if (body->type == STMT_EXPR) {
+        Expr* value = body->as.expr_stmt.expression;
+        body->type = STMT_ASSIGNMENT;
+        body->as.assignment.target = NULL;
+        body->as.assignment.value = value;
+    }
+}
+
+static Expr* match_expression(Parser* parser) {
+    Expr* expr = ALLOCATE(Expr, 1);
+    memset(expr, 0, sizeof(*expr));
+    expr->type = EXPR_MATCH;
+    expr->data_type = TYPE_ERROR;
+    expr->line = parser->previous.line;
+    expr->column = parser->previous.column;
+    expr->as.match = match_statement(parser);
+    give_value(expr->as.match);
+    return expr;
 }
 
 // ============================================================
@@ -2195,13 +2236,13 @@ static Stmt* var_declaration(Parser* parser) {
 }
 
 /* Ends a declaration that started with `<T>`: `first` is what followed. */
-static void keep_template(Parser* parser, const char* name, bool is_class,
+static void keep_template(Parser* parser, const char* name, StmtType kind,
                           const TypeParam* params, int param_count,
                           const Token* first, int line, int col) {
     const char* end = parser->previous.start + parser->previous.length;
     generics_set_open_params(NULL, 0);
     if (!parser->panic_mode)
-        generics_add_template(name, is_class, params, param_count, first->start,
+        generics_add_template(name, kind, params, param_count, first->start,
                               (size_t)(end - first->start), first, line, col);
 }
 
@@ -2222,7 +2263,7 @@ static Stmt* function_declaration(Parser* parser) {
         Stmt* stmt = function_rest(parser, name, line, col);
         stmt->as.function.type_params = type_params;
         stmt->as.function.type_param_count = type_param_count;
-        keep_template(parser, name, false, type_params, type_param_count, &first, line, col);
+        keep_template(parser, name, STMT_FUNCTION, type_params, type_param_count, &first, line, col);
         return stmt;
     }
     return function_rest(parser, name, line, col);
@@ -2342,7 +2383,7 @@ static Stmt* class_declaration(Parser* parser) {
     int line = parser->previous.line;
     int col = parser->previous.column;
 
-    consume(parser, TOKEN_IDENTIFIER, "Expected class name");
+    consume(parser, TOKEN_IDENTIFIER, "Expected a class or struct name");
     char* class_name = copy_identifier(&parser->previous);
 
     // Check for generic type parameters: Class List<T> or Class Map<K, V>
@@ -2353,7 +2394,7 @@ static Stmt* class_declaration(Parser* parser) {
         Stmt* stmt = class_rest(parser, class_name, class_name, line, col);
         stmt->as.class_stmt.type_params = type_params;
         stmt->as.class_stmt.type_param_count = type_param_count;
-        keep_template(parser, class_name, true, type_params, type_param_count, &first, line, col);
+        keep_template(parser, class_name, STMT_CLASS, type_params, type_param_count, &first, line, col);
         return stmt;
     }
     return class_rest(parser, class_name, class_name, line, col);
@@ -2783,7 +2824,6 @@ static Stmt* include_statement(Parser* parser) {
 }
 
 // Forward declarations for struct/enum/union parsing
-static Stmt* struct_declaration(Parser* parser);
 static Stmt* enum_declaration(Parser* parser);
 static Stmt* union_declaration(Parser* parser);
 static Stmt* let_declaration(Parser* parser);
@@ -2855,7 +2895,7 @@ static Stmt* declaration(Parser* parser) {
 
     // Struct declaration: struct Name { ... }
     if (match(parser, TOKEN_STRUCT)) {
-        return struct_declaration(parser);
+        return class_declaration(parser);
     }
 
     // Enum declaration: enum Name { ... }
@@ -3135,18 +3175,9 @@ static Stmt* trait_statement(Parser* parser) {
     return stmt;
 }
 
-// Parse struct declaration: struct Name { field: type, ... }
-// A struct is a class whose members are public.
-static Stmt* struct_declaration(Parser* parser) {
-    int line = parser->previous.line;
-    int col = parser->previous.column;
+static Stmt* enum_rest(Parser* parser, char* name, int line, int col);
 
-    consume(parser, TOKEN_IDENTIFIER, "Expected struct name after 'struct'");
-    char* name = copy_identifier(&parser->previous);
-    return class_rest(parser, name, name, line, col);
-}
-
-// Parse enum declaration: enum Name { Variant1, Variant2(type), ... }
+// Parse enum declaration: enum Name<T> { Variant1, Variant2(type), Variant3(name: type) ... }
 static Stmt* enum_declaration(Parser* parser) {
     int line = parser->previous.line;
     int col = parser->previous.column;
@@ -3154,6 +3185,42 @@ static Stmt* enum_declaration(Parser* parser) {
     consume(parser, TOKEN_IDENTIFIER, "Expected enum name after 'enum'");
     char* name = copy_identifier(&parser->previous);
 
+    if (match(parser, TOKEN_LESS)) {
+        int type_param_count = 0;
+        TypeParam* type_params = parse_type_params(parser, &type_param_count);
+        const Token first = parser->current;
+        Stmt* stmt = enum_rest(parser, name, line, col);
+        stmt->as.enum_stmt.type_params = type_params;
+        stmt->as.enum_stmt.type_param_count = type_param_count;
+        keep_template(parser, name, STMT_ENUM, type_params, type_param_count, &first, line, col);
+        return stmt;
+    }
+    return enum_rest(parser, name, line, col);
+}
+
+/* One value a variant carries: `type` or `name: type`. */
+static void parse_payload_field(Parser* parser, FieldDecl* field, int index) {
+    Lexer ahead;
+    memset(field, 0, sizeof(*field));
+    init_lexer(&ahead, parser->current.start);
+    if (check(parser, TOKEN_IDENTIFIER) &&
+        (scan_token(&ahead), scan_token(&ahead).type == TOKEN_COLON)) {
+        advance(parser);
+        field->name = copy_identifier(&parser->previous);
+        advance(parser); /* : */
+    } else {
+        char number[16];
+        snprintf(number, sizeof(number), "%d", index);
+        field->name = strdup(number);
+    }
+    if (check(parser, TOKEN_BITAND))
+        error_at_current(parser, "An enum variant owns its values; it cannot hold a borrow");
+    field->type = parse_type_with_class(parser, &field->class_name);
+    field->type_info = take_pending_fn_type_info();
+}
+
+/* Everything after the name and the type parameters. */
+static Stmt* enum_rest(Parser* parser, char* name, int line, int col) {
     consume(parser, TOKEN_LBRACE, "Expected '{' after enum name");
 
     int variant_capacity = 8;
@@ -3168,8 +3235,7 @@ static Stmt* enum_declaration(Parser* parser) {
 
         consume(parser, TOKEN_IDENTIFIER, "Expected variant name");
         variants[variant_count].name = copy_identifier(&parser->previous);
-        variants[variant_count].payload_types = NULL;
-        variants[variant_count].payload_names = NULL;
+        variants[variant_count].payload = NULL;
         variants[variant_count].payload_count = 0;
         variants[variant_count].tag_value = -1;  // auto-assign
 
@@ -3177,26 +3243,20 @@ static Stmt* enum_declaration(Parser* parser) {
         if (match(parser, TOKEN_LPAREN)) {
             int payload_capacity = 4;
             int payload_count = 0;
-            DataType* payload_types = ALLOCATE(DataType, payload_capacity);
-            char** payload_names = ALLOCATE(char*, payload_capacity);
+            FieldDecl* payload = ALLOCATE(FieldDecl, payload_capacity);
 
             do {
                 if (payload_count >= payload_capacity) {
                     payload_capacity = GROW_CAPACITY(payload_capacity);
-                    payload_types = GROW_ARRAY(DataType, payload_types, payload_count, payload_capacity);
-                    payload_names = GROW_ARRAY(char*, payload_names, payload_count, payload_capacity);
+                    payload = GROW_ARRAY(FieldDecl, payload, payload_count, payload_capacity);
                 }
-
-                char* pclass = NULL;
-                payload_types[payload_count] = parse_type_with_class(parser, &pclass);
-                payload_names[payload_count] = pclass;  // Use class name as field name or NULL
+                parse_payload_field(parser, &payload[payload_count], payload_count);
                 payload_count++;
             } while (match(parser, TOKEN_COMMA));
 
             consume(parser, TOKEN_RPAREN, "Expected ')' after variant payload");
 
-            variants[variant_count].payload_types = payload_types;
-            variants[variant_count].payload_names = payload_names;
+            variants[variant_count].payload = payload;
             variants[variant_count].payload_count = payload_count;
         }
 
@@ -3430,9 +3490,14 @@ static Stmt* parse_instance(const GenericInstance* instance, const GenericTempla
     lexer.column = from->column;
     report_set_file(from->file);
     init_parser(&parser, &lexer);
-    stmt = from->is_class
-        ? class_rest(&parser, name, from->name, from->decl_line, from->decl_column)
-        : function_rest(&parser, name, from->decl_line, from->decl_column);
+    if (from->kind == STMT_CLASS) {
+        stmt = class_rest(&parser, name, from->name, from->decl_line, from->decl_column);
+    } else if (from->kind == STMT_ENUM) {
+        stmt = enum_rest(&parser, name, from->decl_line, from->decl_column);
+        stmt->as.enum_stmt.template_name = strdup(from->name);
+    } else {
+        stmt = function_rest(&parser, name, from->decl_line, from->decl_column);
+    }
     parser_destroy(&parser);
     if (stmt) stmt->file = from->file;
     report_set_file(0);
@@ -3485,13 +3550,16 @@ bool parse_generic_instances(Stmt*** statements, int* stmt_count) {
                 name = stmt->as.function.name;
             else if (stmt && stmt->type == STMT_CLASS && stmt->as.class_stmt.type_param_count > 0)
                 name = stmt->as.class_stmt.name;
+            else if (stmt && stmt->type == STMT_ENUM && stmt->as.enum_stmt.type_param_count > 0)
+                name = stmt->as.enum_stmt.name;
             for (int i = 0; name && i < total; i++) {
                 if (!made[i] || strcmp(generics_instance(i)->base, name) != 0) continue;
                 merged[count++] = made[i];
                 made[i] = NULL;
                 used = true;
             }
-            if (used) free_stmt(stmt);
+            /* Generic code that nothing uses may still name the enum. */
+            if (used && stmt->type != STMT_ENUM) free_stmt(stmt);
             else merged[count++] = stmt;
         }
         for (int i = 0; i < total; i++)
@@ -3502,6 +3570,7 @@ bool parse_generic_instances(Stmt*** statements, int* stmt_count) {
     }
     free(made);
     generics_reset();
+    g_result_is_declared = g_builtin_result_used = false;
     return !had_error;
 }
 

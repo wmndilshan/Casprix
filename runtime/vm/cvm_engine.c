@@ -228,13 +228,6 @@ static int cvm_integer_compare(CvmReg lhs, CvmReg rhs, MirType* type) {
     return cpx_int_compare(lhs, rhs, width, !mir_type_is_unsigned(type));
 }
 
-static inline CvmReg cvm_safe_fptosi(double d) {
-    if (!isfinite(d)) return 0;
-    if (d >= (double)INT64_MAX) return (CvmReg)(uint64_t)INT64_MAX;
-    if (d <= (double)INT64_MIN) return (CvmReg)(uint64_t)INT64_MIN;
-    return (CvmReg)(uint64_t)(int64_t)d;
-}
-
 /* A register holds every floating-point value as the bits of a double. An f32
  * is rounded whenever one is produced, so it has the value a float would. */
 static inline bool cvm_is_float(const MirType* type) {
@@ -291,11 +284,13 @@ static CvmReg cvm_convert(CvmReg value, MirType* from, MirType* to) {
     if (!to) return value;
     if (cvm_is_float(to)) {
         if (cvm_is_float(from)) return cvm_float_reg(cvm_bits_to_f64(value), to);
-        return cvm_float_reg(from && mir_type_is_unsigned(from)
-            ? (double)value : (double)(int64_t)value, to);
+        return cvm_f64_to_bits(cpx_int_to_double(value,
+            !(from && mir_type_is_unsigned(from)), to->kind == MIR_TYPE_F32));
     }
-    if (cvm_is_float(from)) value = cvm_safe_fptosi(cvm_bits_to_f64(value));
     if (!mir_type_is_integer(to)) return value;
+    if (cvm_is_float(from))
+        return cpx_int_from_double(cvm_bits_to_f64(value), cvm_integer_width(to),
+                                   !mir_type_is_unsigned(to));
     return cpx_int_normalize(value, cvm_integer_width(to), !mir_type_is_unsigned(to));
 }
 

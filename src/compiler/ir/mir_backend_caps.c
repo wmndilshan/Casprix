@@ -478,7 +478,8 @@ static bool direct_class_name_ok(const char* name) {
     if (!name || !name[0] || name[0] == '$' || name[0] == '_') return false;
     for (p = name; *p; p++) {
         if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
-              (*p >= '0' && *p <= '9') || *p == '_'))
+              (*p >= '0' && *p <= '9') || *p == '_' ||
+              (*p == '.' && p > name))) /* Enum.Variant */
             return false;
     }
     return true;
@@ -1393,6 +1394,7 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 }
                 if (direct_class_field_ptr(func, inst->result) &&
                     (direct_class_ref_or_ptr(result_type) ||
+                     mir_x86_64_direct_supported_pointer(result_type) ||
                      (result_type->kind == MIR_TYPE_PTR &&
                       direct_value_type(result_type->as.ptr.pointee))) &&
                     inst->as.gep.field_index <= 4096) {

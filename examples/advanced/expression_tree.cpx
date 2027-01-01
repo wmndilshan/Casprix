@@ -1,0 +1,66 @@
+// A small calculator: a recursive enum for expressions, a generic Result for
+// errors, `?` to pass them on, and `match` with nested patterns.
+
+enum Result<T, E> { Ok(T), Err(E) }
+
+enum Expr {
+    Num(int),
+    Neg(Expr),
+    Add(Expr, Expr),
+    Mul(Expr, Expr),
+    Div(Expr, Expr)
+}
+
+enum Problem { DivideByZero, TooLarge(int) }
+
+// Rules are tried from the top; the last one keeps everything else as it is.
+func simplify(e: Expr) -> Expr {
+    return match e {
+        Add(Num(0), x) => simplify(x),
+        Add(x, Num(0)) => simplify(x),
+        Mul(Num(1), x) => simplify(x),
+        Mul(x, Num(1)) => simplify(x),
+        Mul(Num(0), _) => Expr.Num(0),
+        Neg(Neg(x)) => simplify(x),
+        Add(a, b) => Expr.Add(simplify(a), simplify(b)),
+        _ => e
+    }
+}
+
+func eval(e: Expr) -> Result<int, Problem> {
+    let value = match e {
+        Num(n) => n,
+        Neg(x) => 0 - eval(x)?,
+        Add(a, b) => eval(a)? + eval(b)?,
+        Mul(a, b) => eval(a)? * eval(b)?,
+        Div(a, b) => {
+            let d = eval(b)?
+            if d == 0 { return Result<int, Problem>.Err(Problem.DivideByZero) }
+            return Result<int, Problem>.Ok(eval(a)? / d)
+        }
+    }
+    if value > 1000 {
+        return Result<int, Problem>.Err(Problem.TooLarge(value))
+    }
+    return Result<int, Problem>.Ok(value)
+}
+
+func show(e: Expr) {
+    match eval(simplify(e)) {
+        Ok(n) => { print(n) }
+        Err(DivideByZero) => { print("division by zero") }
+        Err(TooLarge(n)) => {
+            print("too large:")
+            print(n)
+        }
+    }
+}
+
+func main() -> int {
+    let six = Expr.Mul(Expr.Num(2), Expr.Num(3))
+    let zero = Expr.Add(Expr.Num(4), Expr.Neg(Expr.Num(4)))
+    show(Expr.Add(Expr.Num(0), Expr.Neg(Expr.Neg(six))))
+    show(Expr.Add(six, Expr.Div(six, zero)))
+    show(Expr.Mul(Expr.Mul(six, Expr.Num(50)), Expr.Num(7)))
+    return 0
+}

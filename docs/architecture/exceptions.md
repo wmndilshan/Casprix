@@ -48,6 +48,9 @@ caught exception throws the same object again and keeps its exact class.
   run, because an earlier one takes the same objects, is an error.
 - If no clause matches, the exception goes on outwards.
 
+**`?`.** On an enum like `Result` or `Option`, `?` is an early `return`, not an
+exception: see [Enums](enums.md). `finally` blocks run for it.
+
 **finally.** The block runs however the statement is left: at its normal end,
 by an exception, or by `return`, `break` or `continue`. The value of a `return`
 is computed before the block runs. An exception that the block itself throws

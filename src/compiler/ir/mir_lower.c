@@ -188,6 +188,10 @@ static MirType* lower_type_info(MirLowerCtx* ctx, TypeInfo* info) {
     return mir_lower_named_type(ctx, info->base, info->type_name);
 }
 
+MirType* mir_lower_static_array_type(MirLowerCtx* ctx, const TypeInfo* info) {
+    return lower_type_info(ctx, (TypeInfo*)info);
+}
+
 static MirType* lower_expr_type(MirLowerCtx* ctx, Expr* expr) {
     MirType* info_type;
 
@@ -525,6 +529,18 @@ static MirValueId lower_unary(MirLowerCtx* ctx, Expr* expr) {
             MirValueId operand = mir_lower_expr(ctx, un->operand);
             return mir_build_logic_not(&ctx->builder, operand);
         }
+        case TOKEN_AS: {
+            MirValueId operand = mir_lower_expr(ctx, un->operand);
+            MirType* from = mir_function_value_type(ctx->builder.func, operand);
+            MirType* to = mir_lower_type(ctx, un->cast_type);
+            /* Another signedness of the same width is a truncation of nothing. */
+            if (from && from->kind != to->kind && mir_int_bits(from->kind) > 0 &&
+                mir_int_bits(from->kind) == mir_int_bits(to->kind))
+                return mir_build_trunc(&ctx->builder, operand, to);
+            if (mir_type_is_float(from) && mir_type_is_integer(to))
+                return mir_build_fptosi(&ctx->builder, operand, to);
+            return mir_lower_coerce(ctx, operand, to);
+        }
         case TOKEN_BITNOT: {
             MirValueId operand = mir_lower_expr(ctx, un->operand);
             return mir_build_not(&ctx->builder, operand);
@@ -637,9 +653,14 @@ static const char* lower_object_class_name(const Expr* object) {
     }
 }
 
+MirValueId mir_lower_class_field(MirLowerCtx* ctx, MirValueId object, const FieldSymbol* field,
+                                 MirType* ptr_type) {
+    return mir_build_get_field_ptr_typed(&ctx->builder, object, field->offset / 8, ptr_type);
+}
+
 /* Address of `member_name` inside the already lowered `object_value`. */
-static MirValueId lower_field_ptr(MirLowerCtx* ctx, const Expr* object,
-                                  MirValueId object_value, const char* member_name) {
+MirValueId mir_lower_field_ptr(MirLowerCtx* ctx, const Expr* object, MirValueId object_value,
+                               const char* member_name, MirType* ptr_type) {
     const char* class_name = lower_object_class_name(object);
     ClassSymbol* cls = ctx->symtable && class_name
         ? lookup_class(ctx->symtable, class_name) : NULL;
@@ -649,7 +670,7 @@ static MirValueId lower_field_ptr(MirLowerCtx* ctx, const Expr* object,
                         member_name ? member_name : "?", class_name ? class_name : "?");
         return object_value;
     }
-    return mir_build_get_field_ptr(&ctx->builder, object_value, field->offset / 8);
+    return mir_lower_class_field(ctx, object_value, field, ptr_type);
 }
 
 static MirCallSig method_signature(const MethodSymbol* method) {
@@ -785,7 +806,7 @@ static MirValueId lower_member_access(MirLowerCtx* ctx, Expr* expr) {
     } else {
         /* Field access in expression position yields the field value. */
         MirValueId object = mir_lower_expr(ctx, ma->object);
-        MirValueId field_ptr = lower_field_ptr(ctx, ma->object, object, ma->member_name);
+        MirValueId field_ptr = mir_lower_field_ptr(ctx, ma->object, object, ma->member_name, NULL);
         MirType* field_type = mir_lower_named_type(ctx, expr->data_type, expr->class_name);
         MirValueId value = mir_build_load(&ctx->builder, field_ptr, field_type);
         if (mir_lower_expr_transfers_fresh_arc(ctx, ma->object)) {
@@ -885,7 +906,7 @@ static const MirClass* class_type(MirLowerCtx* ctx, const char* name) {
 
     type->size = cls->instance_size < 16 ? 16 : cls->instance_size;
     type->managed_offsets = class_managed_offsets(ctx, name, &type->managed_count);
-    if (!cls->parent && !has_subclass(ctx, cls)) return type;
+    if (cls->is_variant || (!cls->parent && !has_subclass(ctx, cls))) return type;
     reserved = mir_lower_reserved_slots(ctx);
     type->method_count = reserved + class_vtable_size(cls);
     type->methods = (const char**)mir_arena_alloc(ctx->module->arena,
@@ -919,6 +940,75 @@ static void lower_field_defaults(MirLowerCtx* ctx, const ClassSymbol* cls, MirVa
     mir_lower_temp_pop_to(ctx, mark);
 }
 
+static bool managed_value(MirLowerCtx* ctx, const Expr* expr) {
+    return mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name);
+}
+
+/* A fixed array is written into a temporary first: code that runs for one of
+ * its elements must not see half of the new value, or free the target. */
+static MirValueId lower_array_temporary(MirLowerCtx* ctx, const TypeInfo* info, Expr* value) {
+    MirType* type = mir_lower_static_array_type(ctx, info);
+    MirValueId slot = mir_lower_static_array_slot(ctx, type);
+    if (type->kind == MIR_TYPE_ARRAY) mir_lower_static_array_store(ctx, slot, type, value);
+    return slot;
+}
+
+/* Name { field: value, ... } or Enum.Variant(value, ...). The values are evaluated in the order they are
+ * written, before the object exists; then fields that are not named get their
+ * initializers, as with `new`. */
+static MirValueId lower_struct_literal(MirLowerCtx* ctx, Expr* expr, const MirClass* type) {
+    const NewExpr* literal = &expr->as.new_expr;
+    ClassSymbol* cls = lookup_class(ctx->symtable, literal->class_name);
+    int count = literal->arg_count;
+    MirValueId* values = (MirValueId*)mir_arena_alloc(ctx->module->arena,
+                                                      (size_t)(count + 1) * sizeof(MirValueId));
+    bool* owned = (bool*)mir_arena_alloc(ctx->module->arena, (size_t)(count + 1) * sizeof(bool));
+    int mark = mir_lower_temp_mark(ctx);
+    MirValueId obj;
+
+    for (int i = 0; i < count; i++) {
+        Expr* value = literal->arguments[i];
+        FieldSymbol* field = find_field(cls, literal->field_names[i]);
+        owned[i] = false;
+        if (field->type == TYPE_STATIC_ARRAY) {
+            values[i] = lower_array_temporary(ctx, field->type_info, value);
+            continue;
+        }
+        values[i] = mir_lower_expr(ctx, value);
+        if (!managed_value(ctx, value)) continue;
+        /* A later value, or an initializer, may replace what this one was read from. */
+        owned[i] = true;
+        if (!mir_lower_expr_transfers_fresh_arc(ctx, value))
+            mir_build_arc_retain(&ctx->builder, values[i]);
+        mir_lower_temp_push(ctx, values[i]);
+    }
+    obj = mir_build_new(&ctx->builder, type);
+    lower_field_defaults(ctx, cls, obj);
+    mir_lower_temp_pop_to(ctx, mark);
+    if (cls->is_variant)
+        mir_build_store(&ctx->builder,
+            mir_lower_class_field(ctx, obj, find_field(cls, ENUM_TAG_FIELD), NULL),
+            mir_build_const_int(&ctx->builder, cls->variant_index, mir_type_i64(ctx->module)));
+    for (int i = 0; i < count; i++) {
+        FieldSymbol* field = find_field(cls, literal->field_names[i]);
+        if (field->type == TYPE_STATIC_ARRAY) {
+            MirType* array = mir_lower_static_array_type(ctx, field->type_info);
+            MirValueId place = mir_lower_class_field(ctx, obj, field,
+                                                     mir_type_ptr(ctx->module, array));
+            if (array->kind == MIR_TYPE_ARRAY)
+                mir_lower_static_array_copy(ctx, place, values[i], array);
+            continue;
+        }
+        MirValueId place = mir_lower_class_field(ctx, obj, field, NULL);
+        if (mir_lower_type_is_arc_class(ctx, field->type, field->class_name))
+            mir_lower_store_arc_owned(ctx, place, values[i], owned[i]);
+        else
+            mir_build_store(&ctx->builder, place, mir_lower_coerce(ctx, values[i],
+                mir_lower_named_type(ctx, field->type, field->class_name)));
+    }
+    return obj;
+}
+
 static MirValueId lower_new(MirLowerCtx* ctx, Expr* expr) {
     NewExpr* ne = &expr->as.new_expr;
 
@@ -929,6 +1019,7 @@ static MirValueId lower_new(MirLowerCtx* ctx, Expr* expr) {
         return mir_build_const_null(&ctx->builder,
                                     mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
     }
+    if (ne->field_names) return lower_struct_literal(ctx, expr, type);
     obj = mir_build_new(&ctx->builder, type);
     lower_field_defaults(ctx, lookup_class(ctx->symtable, ne->class_name), obj);
     const char* ctor_method_name = find_constructor_method_name(ctx, ne->class_name);
@@ -972,6 +1063,7 @@ MirValueId mir_lower_expr(MirLowerCtx* ctx, Expr* expr) {
         case EXPR_NEW:           return lower_new(ctx, expr);
         case EXPR_LAMBDA:        return mir_lower_lambda(ctx, expr);
         case EXPR_ARRAY_LITERAL: return mir_lower_array_literal(ctx, expr);
+        case EXPR_MATCH:         return mir_lower_match_value(ctx, expr);
         case EXPR_THIS:  return lower_this(ctx);
         case EXPR_SUPER: return lower_super(ctx, expr);
         case EXPR_STATIC_ACCESS: {
@@ -1054,7 +1146,8 @@ static void lower_declaration(MirLowerCtx* ctx, Stmt* stmt) {
         return;
     }
 
-    MirValueId alloca_id = mir_build_alloca(&ctx->builder, var_type);
+    MirValueId alloca_id = var_type && var_type->kind == MIR_TYPE_ARRAY
+        ? mir_lower_static_array_slot(ctx, var_type) : mir_build_alloca(&ctx->builder, var_type);
     mir_lower_var_set(ctx, decl->name, alloca_id, var_type);
     if (has_init_array_elem_dt) {
         mir_lower_var_set_elem_type(ctx, alloca_id, init_array_elem_dt);
@@ -1110,13 +1203,13 @@ static MirValueId lower_stored_value(MirLowerCtx* ctx, Expr* value_expr, bool pl
     return value;
 }
 
-static bool managed_value(MirLowerCtx* ctx, const Expr* expr) {
-    return mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name);
-}
-
 static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
     AssignmentStmt* assign = &stmt->as.assignment;
 
+    if (!assign->target) {
+        mir_lower_give_match_value(ctx, assign->value);
+        return;
+    }
     if (assign->target->type == EXPR_VARIABLE) {
         MirType* var_type = NULL;
         MirValueId alloca_id = mir_lower_var_get(ctx, assign->target->as.variable.name, &var_type);
@@ -1169,14 +1262,21 @@ static void lower_assignment(MirLowerCtx* ctx, Stmt* stmt) {
          * writing it. */
         Expr* owner = assign->target->as.member.object;
         bool value_owned;
+        if (assign->target->data_type == TYPE_STATIC_ARRAY) {
+            MirValueId copy = lower_array_temporary(ctx, assign->target->type_info, assign->value);
+            MirStaticArray place = mir_lower_static_array(ctx, assign->target);
+            mir_lower_static_array_copy(ctx, place.ptr, copy, place.type);
+            mir_lower_release_if_fresh(ctx, owner, place.object);
+            return;
+        }
         MirValueId value = lower_stored_value(ctx, assign->value,
                                               mir_lower_expr_may_call(owner), &value_owned);
         int mark = mir_lower_temp_mark(ctx);
         if (value_owned && managed_value(ctx, assign->value)) mir_lower_temp_push(ctx, value);
         MirValueId object = mir_lower_expr(ctx, owner);
         mir_lower_temp_pop_to(ctx, mark);
-        MirValueId field_ptr = lower_field_ptr(ctx, owner, object,
-                                               assign->target->as.member.member_name);
+        MirValueId field_ptr = mir_lower_field_ptr(ctx, owner, object,
+                                                   assign->target->as.member.member_name, NULL);
         DataType field_dt = assign->target->data_type;
         const char* field_class = assign->target->class_name;
         if (mir_lower_type_is_arc_class(ctx, field_dt, field_class)) {

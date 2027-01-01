@@ -258,6 +258,10 @@ bool add_class(SymbolTable* table, const char* name, const char* parent_name, in
     cls->method_count = 0;
     cls->instance_size = 8; // Start with VTable pointer (8 bytes on x64)
     cls->is_enum = false;
+    cls->has_payloads = false;
+    cls->is_variant = false;
+    cls->variant_index = 0;
+    cls->template_name = NULL;
     cls->enum_variants = NULL;
     cls->enum_variant_count = 0;
 

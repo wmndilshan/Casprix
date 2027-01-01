@@ -130,7 +130,13 @@ static int verify_corpus_file(const char* cpx_path, const char* out_dir) {
     Lexer lexer;
     init_lexer(&lexer, src);
     Parser parser;
+    parser.current.type = TOKEN_RPAREN; /* what the stack may hold */
     init_parser(&parser, &lexer);
+    if (parser.group_depth != 0) {
+        fprintf(stderr, "MIR_VERIFY: init_parser read a token before the first one\n");
+        free(src);
+        return 1;
+    }
     int stmt_count = 0;
     Stmt** stmts = parse(&parser, &stmt_count);
     parser_destroy(&parser);

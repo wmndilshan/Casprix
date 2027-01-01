@@ -68,7 +68,7 @@ foreach(mode IN ITEMS --native --mir-native-direct)
 endforeach()
 casprix(legacy_only 65 "closures with mutable captures are not supported" --execute)
 casprix(legacy_only 0 "${LEGACY}" --legacy-backend)
-casprix(mir_only 74 "rejects static arrays" --legacy-backend)
+casprix(mir_only 65 "rejects static arrays" --legacy-backend)
 execute_process(COMMAND "${CASPRIX_EXE}" -o out ${default_rejects}.cpx
     WORKING_DIRECTORY "${OUTPUT_DIR}" RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET)
 if(rc EQUAL 0)

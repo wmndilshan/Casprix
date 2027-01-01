@@ -135,9 +135,57 @@ static void walk_expr(CaptureWalk* w, const Expr* expr) {
         case EXPR_AWAIT:
             walk_expr(w, expr->as.await_expr.expression);
             break;
+        case EXPR_MATCH:
+            walk_stmt(w, expr->as.match);
+            break;
         case EXPR_LITERAL:
         case EXPR_GENERIC_INST:
             break;
+    }
+}
+
+/* `f(x)` and `object.method(x)` in a pattern are expressions; `Some(x)` and
+ * `Option.Some(x)` name a variant. */
+static bool names_variant(const CaptureWalk* w, const Expr* pattern) {
+    const Expr* name = pattern->type == EXPR_CALL ? pattern->as.call.callee
+                                                  : pattern->as.member.object;
+    const Symbol* symbol;
+    if (!name || name->type != EXPR_VARIABLE) return false;
+    symbol = lookup_symbol(w->enclosing, name->as.variable.name);
+    return !symbol || (pattern->type == EXPR_MEMBER_ACCESS && symbol->kind == SYMBOL_CLASS);
+}
+
+/* Names inside a variant are new bindings; the analysis of the match refuses
+ * everything else that would read a variable there. */
+static void walk_pattern(CaptureWalk* w, const Expr* pattern) {
+    Expr** parts = NULL;
+    int count = 0;
+    if (!pattern) return;
+    if ((pattern->type == EXPR_CALL || pattern->type == EXPR_MEMBER_ACCESS) &&
+        !names_variant(w, pattern)) {
+        walk_expr(w, pattern);
+        return;
+    }
+    switch (pattern->type) {
+        case EXPR_CALL:
+            parts = pattern->as.call.arguments;
+            count = pattern->as.call.arg_count;
+            break;
+        case EXPR_MEMBER_ACCESS:
+            parts = pattern->as.member.arguments;
+            count = pattern->as.member.arg_count;
+            break;
+        case EXPR_NEW:
+            parts = pattern->as.new_expr.arguments;
+            count = pattern->as.new_expr.arg_count;
+            break;
+        default:
+            walk_expr(w, pattern);
+            return;
+    }
+    for (int i = 0; i < count; i++) {
+        if (parts[i]->type == EXPR_VARIABLE) bind_local(w, parts[i]->as.variable.name);
+        else walk_pattern(w, parts[i]);
     }
 }
 
@@ -209,10 +257,7 @@ static void walk_stmt(CaptureWalk* w, const Stmt* stmt) {
             walk_expr(w, stmt->as.match_stmt.subject);
             for (int i = 0; i < stmt->as.match_stmt.arm_count; i++) {
                 const MatchArm* arm = &stmt->as.match_stmt.arms[i];
-                walk_expr(w, arm->pattern);
-                for (int b = 0; b < arm->bind_count; b++)
-                    if (arm->bind_vars[b] && arm->bind_vars[b]->type == EXPR_VARIABLE)
-                        bind_local(w, arm->bind_vars[b]->as.variable.name);
+                walk_pattern(w, arm->pattern);
                 walk_stmt(w, arm->body);
                 w->local_count = scope;
             }

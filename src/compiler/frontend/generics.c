@@ -90,7 +90,7 @@ static char* symbol_name(const char* spelling, int serial) {
 
 /* ── Templates and instances ─────────────────────────────────────────── */
 
-void generics_add_template(const char* name, bool is_class, const TypeParam* params,
+void generics_add_template(const char* name, StmtType kind, const TypeParam* params,
                            int param_count, const char* text, size_t length,
                            const Token* first, int line, int column) {
     GenericTemplate* entry;
@@ -102,7 +102,7 @@ void generics_add_template(const char* name, bool is_class, const TypeParam* par
     }
     entry = &g.templates[g.template_count++];
     entry->name = copy_text(name, strlen(name));
-    entry->is_class = is_class;
+    entry->kind = kind;
     entry->params = checked(malloc((size_t)param_count * sizeof(char*)));
     entry->param_count = param_count;
     for (int i = 0; i < param_count; i++)

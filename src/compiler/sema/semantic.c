@@ -18,6 +18,8 @@ void init_semantic_analyzer(SemanticAnalyzer* analyzer) {
     analyzer->current_method = NULL;
     analyzer->loop_depth = 0;  // Initialize loop depth tracking
     analyzer->in_finally = false;
+    analyzer->match_value = NULL;
+    analyzer->in_template = false;
     analyzer->alloc_scope_depth = 0;
     analyzer->module_aliases = NULL;
     analyzer->module_alias_count = 0;

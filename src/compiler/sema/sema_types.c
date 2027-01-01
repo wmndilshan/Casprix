@@ -193,7 +193,16 @@ const TypeInfo* sema_array_element_info(SemanticAnalyzer* analyzer, const Expr* 
             return sym->array_type_info ? sym->array_type_info->element_type : NULL;
         return sym->heap_elem_info;
     }
+    if (array->data_type == TYPE_STATIC_ARRAY)
+        return array->type_info ? array->type_info->element_type : NULL;
     return array_type_element(array->type_info);
+}
+
+/* The declared type of a fixed array: a variable, a field or a checked literal. */
+static const TypeInfo* static_array_type(SemanticAnalyzer* analyzer, const Expr* value) {
+    const Symbol* symbol = value->type == EXPR_VARIABLE
+        ? lookup_symbol(analyzer->symbols, value->as.variable.name) : NULL;
+    return symbol ? symbol->array_type_info : value->type_info;
 }
 
 /* Managed arrays are packed, so reading one with another element type would use
@@ -239,6 +248,19 @@ bool sema_check_value_type(SemanticAnalyzer* analyzer, Expr* value, const TypeIn
     if (!value || value->data_type == TYPE_ERROR || !target) return true;
     if (target->base == TYPE_FUNC) return check_function_value(value, target);
 
+    if (target->base == TYPE_STATIC_ARRAY && value->data_type == TYPE_STATIC_ARRAY) {
+        const TypeInfo* from = static_array_type(analyzer, value);
+        if (!from || !from->element_type || !target->element_type ||
+            (from->static_size == target->static_size &&
+             from->element_type->base == target->element_type->base))
+            return true;
+        snprintf(msg, sizeof(msg), "Expected [%s; %d], got [%s; %d]",
+                 datatype_to_string(target->element_type->base), target->static_size,
+                 datatype_to_string(from->element_type->base), from->static_size);
+        report_type_error(value->line, value->column, msg);
+        return false;
+    }
+
     if (is_array_type(target) || (target->base == TYPE_SLICE && value->data_type == TYPE_SLICE)) {
         if (target->base != TYPE_SLICE && !is_array_value(value)) {
             if (value->data_type != TYPE_CLASS || !value->class_name ||
@@ -262,8 +284,8 @@ bool sema_check_value_type(SemanticAnalyzer* analyzer, Expr* value, const TypeIn
     if (target->base == TYPE_CLASS && target->type_name && value->data_type == TYPE_CLASS &&
         value->class_name && strcmp(value->class_name, target->type_name) != 0) {
         ClassSymbol* to = lookup_class(analyzer->symbols, target->type_name);
-        /* Traits, enums and generic parameters have their own rules. */
-        if (!to || to->is_enum ||
+        /* Traits and generic parameters have their own rules. */
+        if (!to ||
             is_subclass_of(lookup_class(analyzer->symbols, value->class_name), to))
             return true;
         snprintf(msg, sizeof(msg), "Expected '%s', got '%s'", target->type_name, value->class_name);
@@ -363,6 +385,9 @@ void sema_check_assigned_type(SemanticAnalyzer* analyzer, const Expr* target, Ex
         const TypeInfo* element = sema_array_element_info(analyzer, target);
         declared = create_parameterized_type(TYPE_ARRAY,
             element ? clone_type_info(element) : create_type_info(TYPE_INT));
+    } else if (target->data_type == TYPE_STATIC_ARRAY && static_array_type(analyzer, target)) {
+        declared = clone_type_info(static_array_type(analyzer, target));
+        sema_coerce_static_array_literal(declared, value);
     } else if (target->data_type == TYPE_FUNC && target->type_info) {
         declared = clone_type_info(target->type_info);
     }

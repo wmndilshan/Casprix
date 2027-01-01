@@ -1,6 +1,7 @@
 #include "mir_backend.h"
 #include <ctype.h>
 #include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -185,9 +186,16 @@ static void c_emit_escaped_string(FILE* out, const char* text) {
     fputc('"', out);
 }
 
+/* Part of the generated file, so that a program with nothing but fixed arrays
+ * needs no runtime library. */
+static bool c_is_bounds_check(const char* name) {
+    return name && strcmp(name, "casprix_native_slice_bounds_check") == 0;
+}
+
 /* Names the C side has to find keep their spelling. All others get a prefix:
  * a program may call its function `abs`, `index` or `double`. */
 static void c_emit_function_name(FILE* out, MirModule* module, const char* name) {
+    if (c_is_bounds_check(name)) name = "cpx_slice_bounds_check";
     MirFunction* func = name ? mir_module_find_function(module, name) : NULL;
     if (func && !func->is_extern && strcmp(name, "main") != 0 &&
         strcmp(name, "__casprix_entry") != 0)
@@ -524,6 +532,22 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
         "    if (!s || !(a >> (w - 1)) || b == 0) return a >> (unsigned)b;\n"
         "    return (a >> (unsigned)b) | (m ^ (m >> (unsigned)b));\n"
         "}\n"
+        "static void cpx_slice_bounds_check(int64_t i, int64_t n) {\n"
+        "    if (i >= 0 && i < n) return;\n"
+        "    fprintf(stderr, \"NATIVE SLICE ERROR: slice index out of bounds (index=%%lld, len=%%lld)\\n\", (long long)i, (long long)n);\n"
+        "    abort();\n"
+        "}\n"
+        "static int64_t cpx_float_to_signed(double v, unsigned w) {\n"
+        "    double limit = (double)(UINT64_C(1) << (w - 1));\n"
+        "    if (v != v) return 0;\n"
+        "    if (v >= limit) return (int64_t)((UINT64_C(1) << (w - 1)) - 1);\n"
+        "    if (v <= -limit) return -(int64_t)((UINT64_C(1) << (w - 1)) - 1) - 1;\n"
+        "    return (int64_t)v;\n"
+        "}\n"
+        "static uint64_t cpx_float_to_unsigned(double v, unsigned w) {\n"
+        "    if (v >= (double)(UINT64_C(1) << (w - 1)) * 2.0) return cpx_int_mask(w);\n"
+        "    return v > 0.0 ? (uint64_t)v : 0;\n"
+        "}\n"
         "static int64_t cpx_int_signed_value(uint64_t a, unsigned w) { uint64_t m = cpx_int_mask(w), sign = UINT64_C(1) << (w - 1); a &= m; return (a & sign) ? -1 - (int64_t)(m - a) : (int64_t)a; }\n"
         "\n");
     /* Managed class objects use the shared native class runtime. The
@@ -548,7 +572,7 @@ static bool c_begin_module(MirBackend* self, MirModule* module) {
     c_emit_global_decls(data->out, module);
 
     for (MirFunction* func = module->func_list; func; func = func->next_func) {
-        if (func->in_c_header) continue;
+        if (func->in_c_header || c_is_bounds_check(func->name)) continue;
         c_emit_signature(data->out, c_function_linkage(func), func);
         fprintf(data->out, ";\n");
         /* A main of the program's own takes the module's statements with it. */
@@ -783,7 +807,11 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
             break;
         case MIR_CONST_FLOAT:
             c_type_name(inst->type, type_buf, sizeof(type_buf));
-            fprintf(data->out, "    cpx_v%u = (%s)%.*g;\n", inst->result, type_buf, 17, inst->as.imm_f64);
+            fprintf(data->out, "    cpx_v%u = (%s)", inst->result, type_buf);
+            if (isnan(inst->as.imm_f64)) fprintf(data->out, "NAN;\n");
+            else if (isinf(inst->as.imm_f64))
+                fprintf(data->out, "%sINFINITY;\n", inst->as.imm_f64 < 0 ? "-" : "");
+            else fprintf(data->out, "%.16e;\n", inst->as.imm_f64); /* never an integer: -0 */
             break;
         case MIR_CONST_BOOL:
             fprintf(data->out, "    cpx_v%u = %s;\n", inst->result, inst->as.imm_bool ? "true" : "false");
@@ -1043,6 +1071,15 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
         case MIR_SITOFP:
         case MIR_FPTOSI:
             c_type_name(inst->type, type_buf, sizeof(type_buf));
+            if (c_integer_width(inst->type) && inst->opcode != MIR_BITCAST &&
+                mir_type_is_float(mir_function_value_type(func, inst->as.unary.operand))) {
+                /* Out of range is undefined in C. */
+                fprintf(data->out, "    cpx_v%u = (%s)cpx_float_to_%s(", inst->result, type_buf,
+                        mir_type_is_unsigned(inst->type) ? "unsigned" : "signed");
+                c_emit_value(data->out, func, inst->as.unary.operand, NULL);
+                fprintf(data->out, ", %u);\n", c_integer_width(inst->type));
+                break;
+            }
             fprintf(data->out, "    cpx_v%u = (%s)", inst->result, type_buf);
             c_emit_value(data->out, func, inst->as.unary.operand, inst->type);
             fprintf(data->out, ";\n");

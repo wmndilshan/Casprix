@@ -268,8 +268,7 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     AssignmentStmt* assign = &stmt->as.assignment;
 
     if (!assign->target) {
-        report_semantic_error(stmt->line, stmt->column,
-            "Invalid assignment");
+        sema_analyze_match_value(analyzer, stmt);
         return;
     }
 
@@ -288,12 +287,6 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
     // Analyze the value expression (r-value)
     sema_analyze_expr(analyzer, assign->value);
-    if (assign->target->type == EXPR_VARIABLE &&
-        assign->target->data_type == TYPE_STATIC_ARRAY) {
-        Symbol* array = lookup_symbol(analyzer->symbols, assign->target->as.variable.name);
-        sema_coerce_static_array_literal(array ? array->array_type_info : NULL, assign->value);
-    }
-
     sema_check_assigned_type(analyzer, assign->target, assign->value);
 
     if (assign->target->type != EXPR_VARIABLE &&
@@ -768,95 +761,6 @@ static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     exit_scope(analyzer->symbols, &analyzer->scope_depth);
 }
 
-/* ─── match expression ─── */
-/* `true` and `false` both have an arm. */
-static bool covers_both_bools(const MatchStmt* match) {
-    bool seen[2] = { false, false };
-    if (match->subject->data_type != TYPE_BOOL) return false;
-    for (int i = 0; i < match->arm_count; i++) {
-        const Expr* pattern = match->arms[i].pattern;
-        if (pattern && pattern->type == EXPR_LITERAL && pattern->data_type == TYPE_BOOL)
-            seen[pattern->as.literal.value.bool_value ? 1 : 0] = true;
-    }
-    return seen[0] && seen[1];
-}
-
-static void analyze_match_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
-    MatchStmt* ms = &stmt->as.match_stmt;
-    if (!ms->subject) {
-        report_semantic_error(stmt->line, stmt->column, "match: missing subject expression");
-        return;
-    }
-    sema_analyze_expr(analyzer, ms->subject);
-
-    /* Path-sensitive move merge across arms: each arm starts from the same
-     * pre-match snapshot; after the match a variable is treated as moved if
-     * any reachable arm (or fall-through) may have moved it. */
-    OwnStateSnapshot pre;
-    own_state_snapshot(&analyzer->memory->ownership, &pre);
-
-    OwnStateSnapshot acc;       /* accumulated union of reachable arms */
-    own_state_copy(&acc, &pre);
-
-    bool has_wildcard = false;
-    for (int i = 0; i < ms->arm_count; i++) {
-        if (ms->arms[i].pattern)  /* NULL == wildcard _  */
-            sema_analyze_expr(analyzer, ms->arms[i].pattern);
-        else
-            has_wildcard = true;
-
-        if (ms->arms[i].pattern && ms->subject->class_name &&
-            ms->arms[i].pattern->class_name &&
-            strcmp(ms->subject->class_name, ms->arms[i].pattern->class_name) != 0) {
-            report_type_error(ms->arms[i].pattern->line,
-                              ms->arms[i].pattern->column,
-                              "Match pattern belongs to a different enum type");
-        }
-
-        own_state_restore(&analyzer->memory->ownership, &pre);
-        if (ms->arms[i].body)
-            sema_analyze_stmt(analyzer, ms->arms[i].body);
-
-        if (!sema_branch_diverges(ms->arms[i].body)) {
-            OwnStateSnapshot arm_s;
-            own_state_snapshot(&analyzer->memory->ownership, &arm_s);
-            own_state_merge_union(&acc, &arm_s);
-            own_state_free(&arm_s);
-        }
-    }
-
-    own_state_restore(&analyzer->memory->ownership, &acc);
-    own_state_free(&acc);
-    own_state_free(&pre);
-
-    ms->is_exhaustive = has_wildcard || covers_both_bools(ms);
-    if (!has_wildcard && ms->subject->class_name) {
-        ClassSymbol* enum_type = lookup_class(analyzer->symbols,
-                                              ms->subject->class_name);
-        if (enum_type && enum_type->is_enum) {
-            int covered = 0;
-            for (int v = 0; v < enum_type->enum_variant_count; v++) {
-                for (int i = 0; i < ms->arm_count; i++) {
-                    if (ms->arms[i].variant_name &&
-                        strcmp(ms->arms[i].variant_name,
-                               enum_type->enum_variants[v]) == 0) {
-                        covered++;
-                        break;
-                    }
-                }
-            }
-            if (covered < enum_type->enum_variant_count) {
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                         "Non-exhaustive match on enum '%s' (%d of %d variants covered)",
-                         enum_type->name, covered, enum_type->enum_variant_count);
-                report_semantic_error(stmt->line, stmt->column, msg);
-            }
-            ms->is_exhaustive = true; /* or an error was reported */
-        }
-    }
-}
-
 static void analyze_return_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     ReturnStmt* ret = &stmt->as.return_stmt;
 
@@ -1006,9 +910,13 @@ void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         case STMT_WHILE:
             analyze_while_stmt(analyzer, stmt);
             break;
-        case STMT_FUNCTION:
+        case STMT_FUNCTION: {
+            const bool outer = analyzer->in_template;
+            analyzer->in_template |= stmt->as.function.type_param_count > 0;
             sema_analyze_function_stmt(analyzer, stmt);
+            analyzer->in_template = outer;
             break;
+        }
         case STMT_RETURN:
             analyze_return_stmt(analyzer, stmt);
             break;
@@ -1035,9 +943,13 @@ void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 report_semantic_error(stmt->line, stmt->column, msg);
             }
             break;
-        case STMT_CLASS:
+        case STMT_CLASS: {
+            const bool outer = analyzer->in_template;
+            analyzer->in_template |= stmt->as.class_stmt.type_param_count > 0;
             sema_analyze_class_stmt(analyzer, stmt);
+            analyzer->in_template = outer;
             break;
+        }
         case STMT_EXTERN:
             sema_analyze_extern_stmt(analyzer, stmt);
             break;
@@ -1051,7 +963,7 @@ void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             analyze_for_in_stmt(analyzer, stmt);
             break;
         case STMT_MATCH:
-            analyze_match_stmt(analyzer, stmt);
+            sema_analyze_match_stmt(analyzer, stmt);
             break;
         case STMT_THROW:
             sema_analyze_throw_stmt(analyzer, stmt);

@@ -305,6 +305,7 @@ static const char* expr_type_name(ExprType type) {
         case EXPR_LAMBDA: return "Lambda";
         case EXPR_GENERIC_INST: return "GenericInst";
         case EXPR_ARRAY_LITERAL: return "ArrayLiteral";
+        case EXPR_MATCH: return "Match";
         default: return "Unknown";
     }
 }
@@ -404,6 +405,10 @@ void debug_print_expr(Expr* expr, int indent) {
         case EXPR_UNARY:
             fprintf(out, " [%s]\n", operator_name(expr->as.unary.operator));
             debug_indent(indent + 1);
+            if (expr->as.unary.operator == TOKEN_AS) {
+                fprintf(out, "to: %s\n", datatype_to_string(expr->as.unary.cast_type));
+                debug_indent(indent + 1);
+            }
             fprintf(out, "operand:\n");
             debug_print_expr(expr->as.unary.operand, indent + 2);
             break;
@@ -461,8 +466,14 @@ void debug_print_expr(Expr* expr, int indent) {
             fprintf(out, " %s\n", expr->as.new_expr.class_name);
             if (expr->as.new_expr.arg_count > 0) {
                 debug_indent(indent + 1);
-                fprintf(out, "constructor args: (%d)\n", expr->as.new_expr.arg_count);
+                fprintf(out, "%s: (%d)\n",
+                        expr->as.new_expr.field_names ? "fields" : "constructor args",
+                        expr->as.new_expr.arg_count);
                 for (int i = 0; i < expr->as.new_expr.arg_count; i++) {
+                    if (expr->as.new_expr.field_names) {
+                        debug_indent(indent + 2);
+                        fprintf(out, "%s:\n", expr->as.new_expr.field_names[i]);
+                    }
                     debug_print_expr(expr->as.new_expr.arguments[i], indent + 2);
                 }
             }

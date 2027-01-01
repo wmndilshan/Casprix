@@ -165,7 +165,9 @@ void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     record_lambda_captures(analyzer, expr);
 
     analyzer->current_function_return_type = lambda->return_type;
-    analyzer->current_return_type_info = NULL;
+    TypeInfo* return_info = lambda->return_class_name
+        ? create_named_type(lambda->return_type, lambda->return_class_name) : NULL;
+    analyzer->current_return_type_info = return_info;
     analyzer->current_lambda_return_type = &lambda->return_type;
     analyzer->in_function = true;
     analyzer->loop_depth = 0;
@@ -207,6 +209,7 @@ void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     own_state_free(&outer_moves);
     analyzer->current_function_return_type = prev_return_type;
     analyzer->current_return_type_info = prev_return_info;
+    free_type_info(return_info);
     analyzer->current_lambda_return_type = prev_lambda_return_type;
     analyzer->in_function = prev_in_function;
     analyzer->loop_depth = prev_loop_depth;

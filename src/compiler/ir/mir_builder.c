@@ -314,13 +314,18 @@ MirValueId mir_build_get_field_ptr(MirBuilder* b, MirValueId base, int field_idx
     return mir_build_get_field_ptr_typed(b, base, field_idx, NULL);
 }
 
-MirValueId mir_build_get_elem_ptr(MirBuilder* b, MirValueId base, MirValueId idx) {
-    MirType* base_type = mir_function_value_type(b->func, base);
-    MirInst* inst = alloc_inst(b, MIR_GET_ELEM_PTR, base_type);
+MirValueId mir_build_get_elem_ptr_typed(MirBuilder* b, MirValueId base, MirValueId idx,
+                                        MirType* result_type) {
+    MirInst* inst = alloc_inst(b, MIR_GET_ELEM_PTR,
+        result_type ? result_type : mir_function_value_type(b->func, base));
     inst->as.gep.base = base;
     inst->as.gep.field_index = -1;
     inst->as.gep.index = idx;
     return emit(b, inst);
+}
+
+MirValueId mir_build_get_elem_ptr(MirBuilder* b, MirValueId base, MirValueId idx) {
+    return mir_build_get_elem_ptr_typed(b, base, idx, NULL);
 }
 
 /* ================================================================

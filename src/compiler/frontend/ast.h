@@ -195,7 +195,8 @@ typedef enum {
     EXPR_LAMBDA,         // Lambda: |x: Int, y: Int| => x + y
     EXPR_GENERIC_INST,   // Generic instantiation: List<Int>
     EXPR_AWAIT,          // Await expression: await future
-    EXPR_ARRAY_LITERAL   // Array literal: [1, 2, 3]
+    EXPR_ARRAY_LITERAL,  // Array literal: [1, 2, 3]
+    EXPR_MATCH           // A match that has a value
 } ExprType;
 
 typedef struct Expr Expr;
@@ -222,6 +223,7 @@ typedef struct {
     /* True when operator is TOKEN_BITAND and the source wrote `&mut`.
      * Distinguishes `&x` (shared borrow) from `&mut x` (exclusive borrow). */
     bool is_mut;
+    DataType cast_type; /* The T of `x as T`, when operator is TOKEN_AS */
 } UnaryExpr;
 
 typedef struct {
@@ -286,6 +288,8 @@ typedef struct {
                                // semantic analysis (0-based position among the
                                // class's constructors). -1 = unresolved or the
                                // class has a single constructor (legacy label).
+    char** field_names;        // Struct literal `P { x: 1 }`: the field each
+                               // argument is for. NULL for `new P(...)`.
 } NewExpr;
 
 typedef struct {
@@ -373,6 +377,8 @@ struct Expr {
         GenericInstExpr generic_inst;
         AwaitExpr await_expr;
         ArrayLiteralExpr array_literal;
+        struct Stmt* match;  // EXPR_MATCH. An assignment without a target in it
+                             // gives the expression its value
     } as;
 };
 
@@ -551,8 +557,7 @@ typedef struct {
 // Enum variant
 typedef struct {
     char* name;
-    DataType* payload_types;   // Payload types for variant (NULL if none)
-    char** payload_names;      // Optional payload field names
+    FieldDecl* payload;        // The values it carries; unnamed ones are "0", "1", ...
     int payload_count;
     int64_t tag_value;         // Explicit tag value (-1 for auto)
 } EnumVariant;
@@ -564,6 +569,7 @@ typedef struct {
     int variant_count;
     TypeParam* type_params;    // Generic type parameters
     int type_param_count;
+    char* template_name;       // `Option` in an instance of Option<T>, else NULL
 } EnumStmt;
 
 // Union field
@@ -591,10 +597,10 @@ typedef struct {
 
 // Match arm: pattern => body
 typedef struct {
-    Expr* pattern;         // NULL = wildcard (_)
-    char* variant_name;    // For enum variant matching (e.g. "Red")
-    Expr** bind_vars;      // Bound variables in the pattern
-    int bind_count;
+    /* NULL = wildcard (_). Parsed as an expression. In a pattern for an enum
+     * with payloads, semantic analysis turns a variant into the EXPR_NEW that
+     * would create it; a variable inside is `_` or a new binding. */
+    Expr* pattern;
     Stmt* body;
 } MatchArm;
 

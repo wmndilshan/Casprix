@@ -123,3 +123,9 @@ managed_case(match_wide_patterns
  _ => { return 8 } } }
 func main() -> int { return f(4294967297i64) + f(1i64) + f(4294967306i64) + f(10i64) }"
 15)
+
+# Documented as implemented once, although no program could use one.
+managed_reject(union_refused
+"union U { a: int, b: float }
+func main() -> int { return 0 }"
+"Unions are not supported yet: 'U'")

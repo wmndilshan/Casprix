@@ -1479,6 +1479,7 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
             generate_asm_variable(gen, expr, reg, symbols);
             break;
         case EXPR_AWAIT:
+        case EXPR_MATCH: /* refused by semantic analysis */
             /* Unreachable: the driver rejects async functions. */
             break;
         case EXPR_BINARY:
@@ -1519,6 +1520,14 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
                     // Bitwise complement: ~value
                     emit_asm(gen, "    not %s\n", reg);
                     asm_normalize_reg(gen, reg, expr->data_type);
+                    break;
+                case TOKEN_AS:
+                    if (type_is_integer(unary->operand->data_type) && type_is_integer(expr->data_type)) {
+                        asm_normalize_reg(gen, reg, expr->data_type);
+                        break;
+                    }
+                    fprintf(stderr, "legacy native backend rejects floating-point casts\n");
+                    gen->error_count++;
                     break;
                 case TOKEN_BITAND:
                 case TOKEN_QUESTION:
@@ -1781,6 +1790,11 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
             // ARC/Class-based new
             NewExpr* new_expr = &expr->as.new_expr;
             MethodSymbol* ctor = NULL;
+            if (new_expr->field_names) {
+                fprintf(stderr, "legacy native backend rejects struct literals\n");
+                gen->error_count++;
+                break;
+            }
 
             // Look up the class to get instance size
             ClassSymbol* class_sym = lookup_class(symbols, new_expr->class_name);
@@ -3158,6 +3172,8 @@ static void generate_asm_stmt(AssemblyGenerator* gen, Stmt* stmt, SymbolTable* s
             }
             break;
         case STMT_CLASS:
+            for (int i = 0; i < stmt->as.class_stmt.field_count; i++)
+                if (stmt->as.class_stmt.fields[i].type == TYPE_STATIC_ARRAY) reject_static_array(gen);
             generate_asm_class(gen, stmt, symbols);
             break;
         case STMT_EXTERN:
