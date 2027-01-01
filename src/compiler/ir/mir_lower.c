@@ -159,11 +159,10 @@ MirType* mir_lower_type(MirLowerCtx* ctx, DataType dt) {
     }
 }
 
-/* Enum values share TYPE_CLASS with objects but are plain 64-bit tags. */
+/* Enum values share TYPE_CLASS with objects but can be numbers. */
 MirType* mir_lower_named_type(MirLowerCtx* ctx, DataType dt, const char* class_name) {
-    if (dt == TYPE_CLASS && mir_lower_is_enum(ctx, class_name))
-        return mir_type_i64(ctx->module);
-    return mir_lower_type(ctx, dt);
+    MirType* number = dt == TYPE_CLASS ? mir_lower_enum_type(ctx, class_name) : NULL;
+    return number ? number : mir_lower_type(ctx, dt);
 }
 
 static MirType* lower_type_info(MirLowerCtx* ctx, TypeInfo* info) {
@@ -321,8 +320,10 @@ static MirValueId lower_variable(MirLowerCtx* ctx, Expr* expr) {
          * scope releases become null no-ops (safe across branches). */
         MirType* load_ty = var_type ? var_type : mir_type_i64(ctx->module);
         MirValueId loaded = mir_build_load(&ctx->builder, alloca_id, load_ty);
-        MirValueId cleared = mir_build_const_null(&ctx->builder,
-            mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+        MirValueId cleared = mir_type_is_integer(load_ty)
+            ? mir_build_const_int(&ctx->builder, 0, load_ty)
+            : mir_build_const_null(&ctx->builder,
+                                   mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
         mir_build_store(&ctx->builder, alloca_id, cleared);
         return mir_build_move(&ctx->builder, loaded);
     }
@@ -546,11 +547,19 @@ static MirValueId lower_unary(MirLowerCtx* ctx, Expr* expr) {
             return mir_build_not(&ctx->builder, operand);
         }
         case TOKEN_BITAND: {
+            /* A borrowed object is its address and a borrowed enum its number,
+             * not the address of the variable. */
+            const Expr* target = un->operand;
+            const bool is_number = target && target->data_type == TYPE_CLASS &&
+                mir_lower_enum_type(ctx, target->class_name);
+            const bool is_object = target && mir_lower_type_is_arc_class(
+                ctx, target->data_type, target->class_name);
+            if (is_number) return mir_lower_expr(ctx, un->operand);
             /* Prefer place-based borrows for locals so MIR_BORROW/_MUT
              * retain storage identity through mem2reg (address-taken
              * allocas are non-promotable). Loading first then borrowing
              * the rvalue loses place identity (Phase 0 DEF-009). */
-            if (un->operand && un->operand->type == EXPR_VARIABLE &&
+            if (un->operand && un->operand->type == EXPR_VARIABLE && !is_object &&
                 !un->operand->as.variable.is_move) {
                 MirType* var_type = NULL;
                 MirValueId place = mir_lower_var_get(ctx, un->operand->as.variable.name,
@@ -967,10 +976,20 @@ static MirValueId lower_array_temporary(MirLowerCtx* ctx, const TypeInfo* info, 
     return slot;
 }
 
+static const MirClass* known_class_type(MirLowerCtx* ctx, const char* name) {
+    const MirClass* type = class_type(ctx, name);
+    if (!type) mir_lower_error(ctx, "class '%s' has no known layout", name);
+    return type;
+}
+
+static MirValueId no_object(MirLowerCtx* ctx) {
+    return mir_build_const_null(&ctx->builder, mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
+}
+
 /* Name { field: value, ... } or Enum.Variant(value, ...). The values are evaluated in the order they are
  * written, before the object exists; then fields that are not named get their
  * initializers, as with `new`. */
-static MirValueId lower_struct_literal(MirLowerCtx* ctx, Expr* expr, const MirClass* type) {
+static MirValueId lower_struct_literal(MirLowerCtx* ctx, Expr* expr) {
     const NewExpr* literal = &expr->as.new_expr;
     ClassSymbol* cls = lookup_class(ctx->symtable, literal->class_name);
     int count = literal->arg_count;
@@ -978,6 +997,7 @@ static MirValueId lower_struct_literal(MirLowerCtx* ctx, Expr* expr, const MirCl
                                                       (size_t)(count + 1) * sizeof(MirValueId));
     bool* owned = (bool*)mir_arena_alloc(ctx->module->arena, (size_t)(count + 1) * sizeof(bool));
     int mark = mir_lower_temp_mark(ctx);
+    const MirClass* type;
     MirValueId obj;
 
     for (int i = 0; i < count; i++) {
@@ -989,20 +1009,30 @@ static MirValueId lower_struct_literal(MirLowerCtx* ctx, Expr* expr, const MirCl
             continue;
         }
         values[i] = mir_lower_expr(ctx, value);
-        if (!managed_value(ctx, value)) continue;
+        if (!managed_value(ctx, value)) {
+            values[i] = mir_lower_coerce(ctx, values[i],
+                mir_lower_named_type(ctx, field->type, field->class_name));
+            continue;
+        }
         /* A later value, or an initializer, may replace what this one was read from. */
         owned[i] = true;
         if (!mir_lower_expr_transfers_fresh_arc(ctx, value))
             mir_build_arc_retain(&ctx->builder, values[i]);
         mir_lower_temp_push(ctx, values[i]);
     }
+    if (cls->is_variant) {
+        obj = mir_lower_variant_word(ctx, cls, values);
+        if (obj != MIR_VALUE_NONE) return obj; /* its values are all numbers */
+    }
+    type = known_class_type(ctx, literal->class_name);
+    if (!type) return no_object(ctx);
     obj = mir_build_new(&ctx->builder, type);
     lower_field_defaults(ctx, cls, obj);
     mir_lower_temp_pop_to(ctx, mark);
     if (cls->is_variant)
         mir_build_store(&ctx->builder,
             mir_lower_class_field(ctx, obj, find_field(cls, ENUM_TAG_FIELD), NULL),
-            mir_build_const_int(&ctx->builder, cls->variant_index, mir_type_i64(ctx->module)));
+            mir_lower_variant_code(ctx, cls));
     for (int i = 0; i < count; i++) {
         FieldSymbol* field = find_field(cls, literal->field_names[i]);
         if (field->type == TYPE_STATIC_ARRAY) {
@@ -1017,8 +1047,7 @@ static MirValueId lower_struct_literal(MirLowerCtx* ctx, Expr* expr, const MirCl
         if (mir_lower_type_is_arc_class(ctx, field->type, field->class_name))
             mir_lower_store_arc_owned(ctx, place, values[i], owned[i]);
         else
-            mir_build_store(&ctx->builder, place, mir_lower_coerce(ctx, values[i],
-                mir_lower_named_type(ctx, field->type, field->class_name)));
+            mir_build_store(&ctx->builder, place, values[i]);
     }
     return obj;
 }
@@ -1026,14 +1055,11 @@ static MirValueId lower_struct_literal(MirLowerCtx* ctx, Expr* expr, const MirCl
 static MirValueId lower_new(MirLowerCtx* ctx, Expr* expr) {
     NewExpr* ne = &expr->as.new_expr;
 
-    const MirClass* type = class_type(ctx, ne->class_name);
+    const MirClass* type;
     MirValueId obj;
-    if (!type) {
-        mir_lower_error(ctx, "class '%s' has no known layout", ne->class_name);
-        return mir_build_const_null(&ctx->builder,
-                                    mir_type_ptr(ctx->module, mir_type_i8(ctx->module)));
-    }
-    if (ne->field_names) return lower_struct_literal(ctx, expr, type);
+    if (ne->field_names) return lower_struct_literal(ctx, expr);
+    type = known_class_type(ctx, ne->class_name);
+    if (!type) return no_object(ctx);
     obj = mir_build_new(&ctx->builder, type);
     lower_field_defaults(ctx, lookup_class(ctx->symtable, ne->class_name), obj);
     const char* ctor_method_name = find_constructor_method_name(ctx, ne->class_name);

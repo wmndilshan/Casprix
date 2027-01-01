@@ -1066,15 +1066,19 @@ static void c_emit_inst(MirBackend* self, MirInst* inst, MirFunction* func) {
                 fprintf(data->out, ");\n");
             }
             break;
+        case MIR_BITCAST: /* between a pointer and a number, see mir_build_bitcast */
+            c_type_name(inst->type, type_buf, sizeof(type_buf));
+            fprintf(data->out, "    cpx_v%u = (%s)(uintptr_t)cpx_v%u;\n", inst->result, type_buf,
+                    inst->as.unary.operand);
+            break;
         case MIR_CAST:
-        case MIR_BITCAST:
         case MIR_TRUNC:
         case MIR_ZEXT:
         case MIR_SEXT:
         case MIR_SITOFP:
         case MIR_FPTOSI:
             c_type_name(inst->type, type_buf, sizeof(type_buf));
-            if (c_integer_width(inst->type) && inst->opcode != MIR_BITCAST &&
+            if (c_integer_width(inst->type) &&
                 mir_type_is_float(mir_function_value_type(func, inst->as.unary.operand))) {
                 /* Out of range is undefined in C. */
                 fprintf(data->out, "    cpx_v%u = (%s)cpx_float_to_%s(", inst->result, type_buf,

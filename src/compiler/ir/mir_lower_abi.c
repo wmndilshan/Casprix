@@ -120,13 +120,6 @@ static MirValueId lower_slice_arg(MirLowerCtx* ctx, Expr* arg, MirValueId* len,
     return slice.data;
 }
 
-static bool is_managed_borrow(MirLowerCtx* ctx, const Expr* arg) {
-    const Expr* place;
-    if (arg->type != EXPR_UNARY || arg->as.unary.operator != TOKEN_BITAND) return false;
-    place = arg->as.unary.operand;
-    return place && mir_lower_type_is_arc_class(ctx, place->data_type, place->class_name);
-}
-
 void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
                          const MirCallSig* sig, int hidden, MirCallArgs* out) {
     size_t cap = (size_t)hidden + (size_t)count * 2u;
@@ -161,15 +154,6 @@ void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
             mir_lower_temp_push(ctx, held);
             continue;
         }
-        if (own != OWNERSHIP_OWNED && is_managed_borrow(ctx, arg)) {
-            /* Pass the object pointer, not the address of the local slot. */
-            value = mir_lower_expr(ctx, arg->as.unary.operand);
-            out->args[n++] = arg->as.unary.is_mut
-                ? mir_build_borrow_mut(&ctx->builder, value)
-                : mir_build_borrow(&ctx->builder, value);
-            continue;
-        }
-
         value = mir_lower_expr(ctx, arg);
         if (own == OWNERSHIP_OWNED &&
             mir_lower_type_is_arc_class(ctx, arg->data_type, arg->class_name)) {

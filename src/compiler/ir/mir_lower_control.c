@@ -313,18 +313,6 @@ static ClassSymbol* pattern_variant(MirLowerCtx* ctx, const Expr* pattern) {
     return cls && cls->is_variant ? cls : NULL;
 }
 
-static MirValueId load_field(MirLowerCtx* ctx, MirValueId object, const FieldSymbol* field) {
-    return mir_build_load(&ctx->builder, mir_lower_class_field(ctx, object, field, NULL),
-                          mir_lower_named_type(ctx, field->type, field->class_name));
-}
-
-static MirValueId load_tag(MirLowerCtx* ctx, MirValueId object, ClassSymbol* type) {
-    return mir_build_load(&ctx->builder,
-        mir_build_checked(&ctx->builder,
-            mir_lower_class_field(ctx, object, find_field(type, ENUM_TAG_FIELD), NULL)),
-        mir_type_i64(ctx->module));
-}
-
 /* Goes on in a new block if `cond` holds, and to `fail` if not. */
 static void require(MirLowerCtx* ctx, MirValueId cond, MirBlock* fail) {
     MirBlock* next = mir_function_add_block(ctx->builder.func, "match.test");
@@ -347,22 +335,21 @@ static MirValueId equals(MirLowerCtx* ctx, MirValueId value, Expr* pattern) {
     return mir_build_cmp_eq(&ctx->builder, value, wanted);
 }
 
-/* Continues where `value` matches, and goes to `fail` if it does not. `tag` is
- * the tag of an enum value if it has been read already. */
-static void lower_test(MirLowerCtx* ctx, Expr* pattern, MirValueId value, MirValueId tag,
+/* Continues where `value` matches, and goes to `fail` if it does not. `code` is
+ * the one of an enum value if it has been read already. */
+static void lower_test(MirLowerCtx* ctx, Expr* pattern, MirValueId value, MirValueId code,
                        MirBlock* fail) {
     ClassSymbol* variant;
     if (!pattern || pattern->type == EXPR_VARIABLE) return; /* _ or a new name */
     variant = pattern_variant(ctx, pattern);
     if (variant) {
-        if (tag == MIR_VALUE_NONE) tag = load_tag(ctx, value, variant->parent);
-        require(ctx, mir_build_cmp_eq(&ctx->builder, tag,
-                    mir_build_const_int(&ctx->builder, variant->variant_index,
-                                        mir_type_i64(ctx->module))), fail);
+        if (code == MIR_VALUE_NONE) code = mir_lower_enum_code(ctx, value, variant->parent);
+        require(ctx, mir_build_cmp_eq(&ctx->builder, code,
+                                      mir_lower_variant_code(ctx, variant)), fail);
         for (int i = 0; i < variant->field_count; i++) {
             Expr* part = pattern->as.new_expr.arguments[i];
             if (part->type != EXPR_VARIABLE)
-                lower_test(ctx, part, load_field(ctx, value, &variant->fields[i]),
+                lower_test(ctx, part, mir_lower_variant_value(ctx, value, variant, i),
                            MIR_VALUE_NONE, fail);
         }
     } else if (pattern->type == EXPR_BINARY &&
@@ -397,13 +384,13 @@ static void lower_bindings(MirLowerCtx* ctx, const Expr* pattern, MirValueId val
         MirType* type;
         bool managed;
         if (part->type == EXPR_NEW) {
-            lower_bindings(ctx, part, load_field(ctx, value, field));
+            lower_bindings(ctx, part, mir_lower_variant_value(ctx, value, variant, i));
             continue;
         }
         if (part->type != EXPR_VARIABLE || strcmp(part->as.variable.name, "_") == 0) continue;
         type = mir_lower_named_type(ctx, field->type, field->class_name);
         managed = mir_lower_type_is_arc_class(ctx, field->type, field->class_name);
-        content = load_field(ctx, value, field);
+        content = mir_lower_variant_value(ctx, value, variant, i);
         if (managed) mir_build_arc_retain(&ctx->builder, content);
         slot = mir_build_alloca(&ctx->builder, type);
         mir_build_store(&ctx->builder, slot, content);
@@ -428,7 +415,8 @@ void mir_lower_match(MirLowerCtx* ctx, Stmt* stmt) {
     MirValueId subject = mir_lower_expr(ctx, m->subject);
     ClassSymbol* type = m->subject->data_type == TYPE_CLASS && m->subject->class_name
         ? lookup_class(ctx->symtable, m->subject->class_name) : NULL;
-    MirValueId tag = type && type->has_payloads ? load_tag(ctx, subject, type) : MIR_VALUE_NONE;
+    MirValueId code = type && type->has_payloads
+        ? mir_lower_enum_code(ctx, subject, type) : MIR_VALUE_NONE;
     MirBlock* merge_bb = mir_function_add_block(ctx->builder.func, "match.merge");
     /* The subject is needed until an arm has been chosen. */
     bool held = patterns_may_call(m) ? mir_lower_hold(ctx, m->subject, subject)
@@ -452,7 +440,7 @@ void mir_lower_match(MirLowerCtx* ctx, Stmt* stmt) {
         if (next && arm->pattern->type == EXPR_VARIABLE) /* binds only inside a variant */
             require(ctx, equals(ctx, subject, arm->pattern), next);
         else if (next)
-            lower_test(ctx, arm->pattern, subject, tag, next);
+            lower_test(ctx, arm->pattern, subject, code, next);
         mir_lower_temp_pop_to(ctx, mark);
 
         ctx->arc_scope_depth++;

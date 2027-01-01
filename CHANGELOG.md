@@ -21,6 +21,11 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   regression test.
 - Added security, support, community conduct, and formatting policies.
 
+### Changed
+- Enum variants without values or with small ones, such as `None`, `Some(5)` and
+  `Ok(true)`, are stored in the 64 bits of the value and allocate nothing:
+  `docs/architecture/enums.md`, In Memory.
+
 ### Fixed
 - Using a reference that was never assigned crashed the program. It stops with a
   message now, with every backend except the legacy one:
@@ -35,6 +40,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   "Undefined class". Generic names without type arguments and unknown type names in
   signatures were accepted.
 - The last arm of a `match` ran for an enum object that is none of its variants.
+- Reading an object through a local borrow, `let r = &object`, read the variable's
+  own memory instead. Enums without values could not be passed to a `&` parameter.
 - The interpreter needed quadratic time to release many objects.
 - An index outside a fixed array stops the program. `--native` and
   `--mir-native-direct` read or wrote memory beside the array.

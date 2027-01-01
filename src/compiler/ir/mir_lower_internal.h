@@ -36,7 +36,23 @@ void mir_lower_error(MirLowerCtx* ctx, const char* format, ...);
 MirType* mir_lower_type(MirLowerCtx* ctx, DataType dt);
 /* Use this wherever the declared type name is known. */
 MirType* mir_lower_named_type(MirLowerCtx* ctx, DataType dt, const char* class_name);
-bool mir_lower_is_enum(MirLowerCtx* ctx, const char* type_name);
+
+/* mir_lower_enums.c */
+/* The type of the values if they are numbers, NULL if they are references or
+ * `name` is not an enum. */
+MirType* mir_lower_enum_type(MirLowerCtx* ctx, const char* name);
+/* What tells which variant a value is, and what it is for `variant`. Stops the
+ * program if the value is empty. */
+MirValueId mir_lower_enum_code(MirLowerCtx* ctx, MirValueId value, ClassSymbol* type);
+MirValueId mir_lower_variant_code(MirLowerCtx* ctx, ClassSymbol* variant);
+/* A value made without an object, or MIR_VALUE_NONE if `variant` needs one.
+ * `values` have the types of the fields. */
+MirValueId mir_lower_variant_word(MirLowerCtx* ctx, ClassSymbol* variant,
+                                  const MirValueId* values);
+/* Payload number `index` of a value that is known to be `variant`. */
+MirValueId mir_lower_variant_value(MirLowerCtx* ctx, MirValueId value, ClassSymbol* variant,
+                                   int index);
+
 MirType* mir_lower_declaration_storage_type(MirLowerCtx* ctx,
                                             DeclarationStmt* decl,
                                             Symbol* symbol);

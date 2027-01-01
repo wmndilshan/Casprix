@@ -266,6 +266,8 @@ bool add_class(SymbolTable* table, const char* name, const char* parent_name, in
     cls->template_name = NULL;
     cls->enum_variants = NULL;
     cls->enum_variant_count = 0;
+    cls->storage = ENUM_STORAGE_UNKNOWN;
+    cls->word_bits = 0;
 
     // Resolve parent if specified
     if (parent_name) {
@@ -285,6 +287,16 @@ bool add_class(SymbolTable* table, const char* name, const char* parent_name, in
 
     class_symbol->class_info = cls;
     return true;
+}
+
+ClassSymbol* lookup_variant(SymbolTable* table, const ClassSymbol* type, const char* variant) {
+    size_t length = strlen(type->name) + strlen(variant) + 2;
+    char* name = ALLOCATE(char, length);
+    ClassSymbol* cls;
+    snprintf(name, length, "%s.%s", type->name, variant);
+    cls = lookup_class(table, name);
+    free(name);
+    return cls;
 }
 
 ClassSymbol* lookup_class(SymbolTable* table, const char* name) {

@@ -54,7 +54,7 @@ every path; see [initialization](memory-safety.md#constructors).
 `Some(x)` or `Option.Some(x)`.
 
 **Recursive enums** such as `enum List { Nil, Cons(int, List) }` need no extra
-step, because a value is a reference.
+step: a variant that contains its own enum is an object.
 
 **Patterns.**
 
@@ -110,36 +110,86 @@ anywhere in the program or its modules replaces that meaning everywhere.
 
 An enum without values is an integer.
 
-An enum with values is a class with a hidden number, the tag, and each variant is a
-hidden subclass with the values as its fields:
+A value of an enum with values is one machine word. Each variant has one of two forms,
+fixed by its declaration and never by the numbers in it, so every function, field and
+array agrees on it.
+
+**In the word.** A variant without values, or with few small ones, needs no object:
+
+| Bits | Content |
+| --- | --- |
+| 0 | 1 |
+| 1 to 7 | Position of the variant in the declaration |
+| 8 and up | The values, the first one lowest: `bool` 1 bit; `i8`, `u8`, `char` 8; `i16`, `u16` 16; `int`, `i32`, `u32` and enums without values 32; an enum that is always in the word, as many bits as its largest variant |
+
+**As an object.** Every other variant is an object, and the word is its address:
 
 | Offset | Content |
 | --- | --- |
 | 0 | The class pointer every object has |
-| 8 | The tag: position of the variant in the declaration, 64 bits |
+| 8 | The tag: two times the position of the variant, 64 bits |
 | 16, 24, ... | The values of this variant, 8 bytes each |
 
-The object is as large as its own variant needs. Its class lists the references
-among its own values, so releasing an object or looking for cycles never touches
-values of another variant; there is no place where they could be.
+Objects are at addresses that divide by 16, so bit 0 tells the forms apart. The word 0
+is neither; it is the empty reference.
 
-- The compiler sets the tag when it makes the object, and nothing can assign it.
-  Reading a value is only possible in an arm, after the tag was compared. This
-  includes the last arm of a `match` that covers everything: an object that is none
-  of the variants stops the program.
+| Type | In the word | Object |
+| --- | --- | --- |
+| `Option<int>` | `None` = `0x3`, `Some(5)` = `0x501`, `Some(-1)` = `0xffffffff01` | never |
+| `Result<int, string>` | `Ok` | `Err` |
+| `Option<Option<int>>` | all values, 40 bits inside 48 | never |
+| `Option<i64>`, `Option<f64>`, `Option<Node>` | `None` | `Some` |
+| `enum Tree { Leaf(int), Add(Tree, Tree) }` | `Leaf` | `Add` |
+| `Rect(w: int, h: int)` | | 8 + 64 bits do not fit |
+
+An enum is always in the word if all its variants are. Its values are then numbers for
+the rest of the compiler: nothing counts, releases or scans them. Otherwise a variable
+can hold either form, and the functions that count references do nothing for an odd
+number (`arc_is_object` in [arc.h](../../runtime/memory/arc.h)).
+
+**What allocates.** A variant in the word never allocates, wherever the value goes: into
+a variable, a field, an array, a closure, a call or a result, with and without
+optimization. Each value of a variant that is an object is one allocation. These are:
+
+- variants with an `i64`, `u64`, `f32`, `f64`, string, object, array, function value or
+  pointer. An `i64` is never in the word, not even a small one: the form does not
+  depend on the number;
+- variants whose values need more than 56 bits, and all variants of an enum with more
+  than 128 of them;
+- variants that contain an enum which has objects itself, such as
+  `Some` of `Option<Option<string>>`. The inner value stays what it is.
+
+`?` allocates only if it returns an `Err` or `Some` that is an object, because it makes
+a new value of the function's own result type.
+
+**Checks.**
+
+- The compiler writes the position when it makes the value, and nothing can assign it.
+  Reading a value is only possible in an arm, after the variant was compared. This
+  includes the last arm of a `match` that covers everything: a value that is none of
+  the variants stops the program.
+- An object is as large as its own variant needs. Its class lists the references among
+  its own values, so releasing it or looking for cycles never touches values of another
+  variant; there is no place where they could be.
 - Sizes and offsets are those of class fields, with the same limits
   ([sema_classes.c](../../src/compiler/sema/sema_classes.c)). The MIR verifier
   refuses an object whose references lie outside it, and the direct backend
   checks it again.
-- Matching has no MIR instruction of its own. It is checked loads, comparisons,
-  branches and a trap, which every pass and backend knows.
+- Matching has no MIR instruction of its own. It is shifts, checked loads, comparisons,
+  branches and a trap, which every pass and backend knows. A number becomes a
+  reference, or back, with `bitcast`; the direct backend refuses every other use of it.
 
-Each value of an enum with values is one allocation, also `None`.
+**Calls.** A value is passed and returned like an integer or a pointer of 64 bits, on
+Windows and System V alike, in a register or on the stack. C code has to treat it as
+opaque. In a debugger, an odd number in place of an address is a variant in the word.
+
+The code is in [mir_lower_enums.c](../../src/compiler/ir/mir_lower_enums.c).
 
 ## Ownership
 
-Values behave like objects of a class
-([memory management](memory-management.md)).
+A variant in the word has nothing to own; a copy of it is as good as the first. Objects
+behave like those of a class ([memory management](memory-management.md)). The rules for
+programs are the same for both, so `move` also ends the life of a variable with a number.
 
 - A variant takes a share of each object put into it, or the object itself with
   `move`. If computing a later value throws or returns, the earlier ones are released.

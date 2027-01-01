@@ -163,7 +163,7 @@ void* mem_arc_retain(MemoryManager* mm, void* obj) {
 }
 
 void mem_arc_release(MemoryManager* mm, void* obj) {
-    if (!obj) return;
+    if (!arc_is_object(obj)) return;
 
     ArcHeader* header = arc_get_header(obj);
 

@@ -167,8 +167,6 @@ void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr);
 /* sema_enums.c */
 void sema_preregister_enum(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_enum_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
-ClassSymbol* sema_variant_class(SemanticAnalyzer* analyzer, const ClassSymbol* type,
-                                const char* variant);
 void sema_make_variant(Expr* expr, const ClassSymbol* variant, Expr** arguments, int arg_count);
 bool sema_check_variant_arity(const Expr* expr, const ClassSymbol* variant, int arg_count);
 void sema_analyze_variant_access(SemanticAnalyzer* analyzer, Expr* expr, ClassSymbol* type);

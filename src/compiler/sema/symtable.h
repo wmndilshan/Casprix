@@ -69,6 +69,9 @@ struct ClassSymbol {
     int variant_index; // Tag of an is_variant class
     char** enum_variants;
     int enum_variant_count;
+    /* Chosen by mir_lower_enums.c for enums with payloads and their variants. */
+    enum { ENUM_STORAGE_UNKNOWN, ENUM_STORAGE_OBJECT, ENUM_STORAGE_WORD } storage;
+    int word_bits;     // Bits in use if the enum is ENUM_STORAGE_WORD
     bool is_template;  // Declared with type parameters: only its instances are types
     const char* template_name; // `Option` for an instance of Option<T>; borrowed from the AST
 };
@@ -186,6 +189,8 @@ bool add_method_to_class(ClassSymbol* class_sym, const char* name, DataType retu
                          DataType* param_types, const OwnershipMode* param_ownerships,
                          int param_count, bool is_constructor, bool is_static, AccessModifier access);
 FieldSymbol* find_field(ClassSymbol* class_sym, const char* name);
+/* The class "Enum.Variant", or NULL. */
+ClassSymbol* lookup_variant(SymbolTable* table, const ClassSymbol* type, const char* variant);
 MethodSymbol* find_method(ClassSymbol* class_sym, const char* name);
 /* True if the class itself declares the method. */
 bool class_own_method(const ClassSymbol* class_sym, const char* name);
