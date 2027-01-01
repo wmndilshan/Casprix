@@ -133,6 +133,7 @@ bool analyze_program(SemanticAnalyzer* analyzer, Stmt** statements, int count) {
                     report_repeated_function(statements, i);
                 Symbol* function_symbol = lookup_symbol(analyzer->symbols, func->name);
                 sema_record_function_signature(function_symbol, func);
+                if (function_symbol) function_symbol->is_template = func->type_param_count > 0;
                 if (param_types) free(param_types);
                 break;
             }
@@ -147,7 +148,7 @@ bool analyze_program(SemanticAnalyzer* analyzer, Stmt** statements, int count) {
     for (int i = 0; i < count; i++) {
         if (statements[i]) {
             /* Skip externs — already fully handled in pass 1 */
-            if (statements[i]->type == STMT_EXTERN) continue;
+            if (statements[i]->type == STMT_EXTERN || statements[i]->instantiated) continue;
             report_set_file(statements[i]->file);
             sema_analyze_stmt(analyzer, statements[i]);
         }

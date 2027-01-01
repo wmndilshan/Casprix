@@ -1,0 +1,235 @@
+/* Memory safety below the language: what the checks do with values that no
+ * checked program can produce, and the MIR passes that remove or make them.
+ * check_invalid_enum.cmake does the enum part for the native backends. */
+#include "compiler/frontend/lexer.h"
+#include "compiler/frontend/parser.h"
+#include "compiler/ir/mir.h"
+#include "compiler/ir/mir_borrow.h"
+#include "compiler/ir/mir_opt.h"
+#include "compiler/ir/mir_pipeline.h"
+#include "compiler/sema/semantic.h"
+#include "support/error.h"
+#include "vm/cvm_engine.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+
+#define CHECK(x) do { if (!(x)) { \
+    fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); failures++; } } while (0)
+
+static const char PROGRAM[] =
+    "enum E { A(int), B(string), C }\n"
+    "class N { mut v: int\n mut next: N }\n"
+    "func make(n: int) -> E { return E.A(n) }\n"
+    "func use(e: E) -> int { match e { A(x) => { return x } B(s) => { return 2 } C => { return 3 } } }\n"
+    "func read(n: N) -> int { return n.v }\n"
+    "func node() -> N { return new N() }\n"
+    "func main() -> int { return 0 }\n";
+
+static MirModule* compile(int opt_level) {
+    char* source = malloc(sizeof(PROGRAM));
+    Lexer lexer;
+    Parser parser;
+    SemanticAnalyzer sema;
+    MirPipelineOptions options;
+    MirPipelineResult result;
+    Stmt** program;
+    int count = 0;
+    if (!source) abort();
+    memcpy(source, PROGRAM, sizeof(PROGRAM));
+    had_error = false;
+    init_lexer(&lexer, source);
+    init_parser(&parser, &lexer);
+    program = parse(&parser, &count);
+    parser_destroy(&parser);
+    init_semantic_analyzer(&sema);
+    memset(&result, 0, sizeof(result));
+    if (program && analyze_program(&sema, program, count) && !had_error) {
+        mir_pipeline_options_init(&options);
+        options.optimize = opt_level > 0;
+        options.opt_level = opt_level;
+        result = mir_pipeline_prepare(program, count, sema.symbols, &options);
+    }
+    free_semantic_analyzer(&sema);
+    for (int i = 0; i < count; i++) free_stmt(program[i]);
+    free(program);
+    free(source);
+    return result.module;
+}
+
+static CvmReg call(CvmState* vm, const char* name, CvmReg argument) {
+    vm->trap_code = 0;
+    return cvm_call_function(vm, mir_module_find_function(vm->module, name), &argument, 1);
+}
+
+/* Two machines at once: the failure of one must not reach the other. */
+static void test_spoiled_values(int opt_level) {
+    MirModule* module = compile(opt_level);
+    CvmState* vm;
+    CvmState* other;
+    CvmReg value, kept;
+    CHECK(module != NULL);
+    if (!module) return;
+    vm = cvm_state_create(module, NULL);
+    other = cvm_state_create(module, NULL);
+    value = call(vm, "make", 42);
+    kept = call(other, "make", 7);
+    CHECK(vm->trap_code == 0 && value != 0 && kept != 0);
+
+    for (int i = 0; i < 4; i++) {
+        static const int64_t tags[] = { 3, -1, INT64_MAX, INT64_MIN };
+        int64_t* tag = (int64_t*)((char*)(uintptr_t)value + 8);
+        const int64_t valid = *tag;
+        *tag = tags[i];
+        (void)call(vm, "use", value);
+        CHECK(vm->trap_code == CVM_TRAP_INVALID_ENUM);
+        *tag = valid;
+    }
+    (void)call(vm, "use", 0);
+    CHECK(vm->trap_code == CVM_TRAP_NULL_OBJECT);
+    (void)call(vm, "read", 0);
+    CHECK(vm->trap_code == CVM_TRAP_NULL_OBJECT);
+    CHECK(other->trap_code == 0 && call(other, "use", kept) == 7 && other->trap_code == 0);
+    cvm_state_destroy(vm);
+    cvm_state_destroy(other);
+    mir_module_destroy(module);
+}
+
+/* The machine finds its objects by a hash table. Free many of them in an order
+ * that is neither the one of their creation nor its reverse. */
+static void test_object_list(void) {
+    enum { COUNT = 3000, STEP = 1237 };
+    static CvmReg objects[COUNT];
+    MirModule* module = compile(0);
+    MirFunction* drop;
+    MirParam param = { 0 };
+    MirBuilder b;
+    CvmState* vm;
+    if (!module) return;
+    param.name = "object";
+    param.type = mir_type_ptr(module, mir_type_i8(module));
+    drop = mir_module_add_function(module, "give_back", mir_type_void(module), &param, 1);
+    mir_builder_init(&b, module, drop);
+    mir_builder_set_block(&b, mir_function_add_block(drop, "entry"));
+    mir_build_arc_release(&b, drop->params[0].value_id);
+    mir_build_ret_void(&b);
+
+    vm = cvm_state_create(module, NULL);
+    for (int i = 0; i < COUNT; i++) objects[i] = call(vm, "node", 0);
+    CHECK(vm->live_alloc_count == COUNT && vm->trap_code == 0);
+    for (int i = 0; i < COUNT / 2; i++) (void)call(vm, "give_back", objects[i * STEP % COUNT]);
+    CHECK(vm->live_alloc_count == COUNT - COUNT / 2 && vm->trap_code == 0);
+    for (int i = COUNT / 2; i < COUNT; i++) /* a function releases its arguments */
+        CHECK(call(vm, "read", objects[i * STEP % COUNT]) == 0 && vm->trap_code == 0);
+    CHECK(vm->live_alloc_count == 0);
+    cvm_state_destroy(vm);
+    mir_module_destroy(module);
+}
+
+static MirFunction* new_function(MirModule* module, MirBuilder* b) {
+    MirParam params[2] = { { 0 }, { 0 } };
+    MirFunction* f;
+    params[0].name = "object";
+    params[0].type = mir_type_ptr(module, mir_type_i8(module));
+    params[1].name = "flag";
+    params[1].type = mir_type_bool(module);
+    f = mir_module_add_function(module, "f", mir_type_void(module), params, 2);
+    mir_builder_init(b, module, f);
+    mir_builder_set_block(b, mir_function_add_block(f, "entry"));
+    return f;
+}
+
+static MirValueId checked_field(MirBuilder* b, MirValueId object) {
+    return mir_build_checked(b, mir_build_get_field_ptr(b, object, 1));
+}
+
+/* A check on one branch says nothing about the other one or the join. */
+static void test_null_check_removal(void) {
+    MirModule* module = mir_module_create("checks");
+    MirBuilder b;
+    MirFunction* f = new_function(module, &b);
+    const MirValueId object = f->params[0].value_id;
+    MirBlock* yes = mir_function_add_block(f, "yes");
+    MirBlock* no = mir_function_add_block(f, "no");
+    MirBlock* join = mir_function_add_block(f, "join");
+    mir_build_condbr(&b, f->params[1].value_id, yes, no);
+    mir_builder_set_block(&b, yes);
+    (void)checked_field(&b, object);
+    (void)checked_field(&b, object); /* the only one that is not needed */
+    mir_build_br(&b, join);
+    mir_builder_set_block(&b, no);
+    (void)checked_field(&b, object);
+    mir_build_br(&b, join);
+    mir_builder_set_block(&b, join);
+    (void)checked_field(&b, object);
+    mir_build_ret_void(&b);
+    CHECK(mir_pass_null_checks(f) == 1);
+    CHECK(!yes->last->prev->as.gep.checked && yes->first->as.gep.checked);
+    CHECK(no->first->as.gep.checked && join->first->as.gep.checked);
+    mir_module_destroy(module);
+}
+
+/* A value made and moved in each round is a new one; one from before the loop
+ * is not. */
+static int loop_move_errors(bool made_in_loop) {
+    MirModule* module = mir_module_create("loop");
+    MirBuilder b;
+    MirFunction* f = new_function(module, &b);
+    MirBlock* loop = mir_function_add_block(f, "loop");
+    MirBlock* end = mir_function_add_block(f, "end");
+    MirValueId value = MIR_VALUE_NONE;
+    MirBorrowChecker checker;
+    int errors;
+    if (!made_in_loop) value = mir_build_obj_alloc(&b, "T", 16);
+    mir_build_br(&b, loop);
+    mir_builder_set_block(&b, loop);
+    if (made_in_loop) value = mir_build_obj_alloc(&b, "T", 16);
+    (void)mir_build_move(&b, value);
+    mir_build_condbr(&b, f->params[1].value_id, loop, end);
+    mir_builder_set_block(&b, end);
+    mir_build_ret_void(&b);
+    mir_borrow_init(&checker, module);
+    errors = mir_borrow_check_module(&checker, module);
+    mir_borrow_destroy(&checker);
+    mir_module_destroy(module);
+    return errors;
+}
+
+/* The list of borrows has no limit behind which conflicts go unseen. */
+static int many_borrow_errors(bool conflict) {
+    MirModule* module = mir_module_create("borrows");
+    MirBuilder b;
+    MirFunction* f = new_function(module, &b);
+    MirValueId object = mir_build_obj_alloc(&b, "T", 16);
+    MirValueId first, second;
+    MirBorrowChecker checker;
+    int errors;
+    for (int i = 0; i < 600; i++) (void)mir_build_borrow(&b, f->params[0].value_id);
+    first = mir_build_borrow_mut(&b, object);
+    second = conflict ? mir_build_borrow_mut(&b, object) : first;
+    (void)mir_build_load(&b, first, mir_type_i64(module));
+    (void)mir_build_load(&b, second, mir_type_i64(module));
+    mir_build_ret_void(&b);
+    mir_borrow_init(&checker, module);
+    errors = mir_borrow_check_module(&checker, module);
+    mir_borrow_destroy(&checker);
+    mir_module_destroy(module);
+    return errors;
+}
+
+int main(void) {
+    test_spoiled_values(0);
+    test_spoiled_values(2);
+    test_object_list();
+    test_null_check_removal();
+    CHECK(loop_move_errors(true) == 0);
+    CHECK(loop_move_errors(false) > 0);
+    CHECK(many_borrow_errors(false) == 0);
+    CHECK(many_borrow_errors(true) > 0);
+    printf("memory safety: %s\n", failures ? "FAILED" : "ok");
+    return failures != 0;
+}

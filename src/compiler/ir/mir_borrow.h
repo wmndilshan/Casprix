@@ -25,7 +25,6 @@
 #include <stdbool.h>
 
 /* Maximum number of tracked borrows per function */
-#define MIR_MAX_BORROWS  512
 #define MIR_MAX_ERRORS   64
 
 /* Borrow kind */
@@ -81,7 +80,8 @@ typedef struct {
     MirModule*          module;
 
     /* Active borrows */
-    MirBorrow           borrows[MIR_MAX_BORROWS];
+    MirBorrow*          borrows;
+    int                 borrow_capacity;
     int                 borrow_count;
 
     /* Liveness data (per function, reallocated) */

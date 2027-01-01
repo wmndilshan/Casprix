@@ -55,6 +55,7 @@ interpreter. **Bold**: a defect of the legacy backend that gives no useful error
 | Borrowed slices | yes | yes | yes | yes | yes | yes |
 | Array bounds checks | yes | yes | yes | yes | yes | **not checked** |
 | Fixed array bounds checks | yes | yes | yes | yes | yes | refused |
+| Empty reference checks | yes | yes | yes | yes | yes | **not checked** |
 | Division by zero stops | yes | yes | yes | yes | yes | yes |
 | Strings | yes | yes | yes | yes | yes | yes |
 | String buffers | yes | yes | yes | yes | yes | refused |
@@ -94,7 +95,7 @@ functions with thousands of statements, deep nesting and many parameters.
 | `--execute`, both forms | VERIFIED_WITH_LIMITATIONS | Cannot call C functions |
 | direct, both forms | VERIFIED_WITH_LIMITATIONS | No floating point; frames up to 65,520 bytes |
 | `--emit-c` | VERIFIED through `--native` | The same generated code |
-| legacy | FAILING for bounds checks | Kept working for what it does, not extended; leaks some temporaries |
+| legacy | FAILING for bounds and empty reference checks | Kept working for what it does, not extended; leaks some temporaries |
 | GUI programs | VERIFIED by hand | Windows only. The demo in `examples/gui` was opened, typed into and clicked through with `--native` in December 2026, and looks the same with the legacy backend. The tests only link GUI programs and check the layout without a window. A page taller than the window squeezes the header. Elsewhere the driver reports that there is no GUI runtime |
 | `--jit` | EXPLICITLY_UNSUPPORTED | Reports that it cannot lower the program |
 | `async`, `await` | EXPLICITLY_UNSUPPORTED | Checked by the front end; no backend implements them |

@@ -147,6 +147,7 @@ SEMA_SOURCES = \
     $(SRC_DIR)/compiler/sema/sema_stmts.c \
     $(SRC_DIR)/compiler/sema/sema_types.c \
     $(SRC_DIR)/compiler/sema/sema_closures.c \
+    $(SRC_DIR)/compiler/sema/sema_construct.c \
     $(SRC_DIR)/compiler/sema/sema_strbuf.c \
     $(SRC_DIR)/compiler/sema/symtable.c \
     $(SRC_DIR)/compiler/sema/ownership_check.c \
@@ -182,6 +183,7 @@ MIR_SOURCES = \
     $(SRC_DIR)/compiler/ir/mir_lower_control.c \
     $(SRC_DIR)/compiler/ir/mir_opt.c \
     $(SRC_DIR)/compiler/ir/mir_arc_opt.c \
+    $(SRC_DIR)/compiler/ir/mir_null_checks.c \
     $(SRC_DIR)/compiler/ir/mir_arc_report.c \
     $(SRC_DIR)/compiler/ir/mir_consteval.c \
     $(SRC_DIR)/compiler/ir/mir_borrow.c \

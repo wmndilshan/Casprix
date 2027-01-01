@@ -526,6 +526,19 @@ if(BUILD_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_mir_back
         TIMEOUT 30 LABELS "vm;memory;metadata")
 endif()
 
+if(BUILD_COMPILER AND TARGET casprix_compiler)
+    add_executable(test_memory_safety
+        compiler/test_memory_safety.c
+        $<TARGET_OBJECTS:casprix_cvm_exec_objs>)
+    target_include_directories(test_memory_safety PRIVATE
+        ${CMAKE_SOURCE_DIR}/runtime ${CMAKE_SOURCE_DIR}/runtime/memory)
+    target_link_libraries(test_memory_safety PRIVATE
+        casprix_compiler casprix_compile_options casprix_include_dirs)
+    add_test(NAME compiler_memory_safety COMMAND test_memory_safety)
+    set_tests_properties(compiler_memory_safety PROPERTIES
+        TIMEOUT 60 LABELS "compiler;vm;mir;ownership")
+endif()
+
 # ── JIT capacity bail-out test ─────────────────────────────────────────────────
 # Verifies jit_function_is_supported() refuses functions that exceed the
 # trampoline's argument capacity or the fixed register map, so JIT tier-up
@@ -791,6 +804,20 @@ if(BUILD_COMPILER AND TARGET casprix)
             ENVIRONMENT "CASPRIX_RUNTIME_LIB=$<TARGET_FILE:casprix_runtime>;CASPRIX_SOURCE_ROOT=${CMAKE_SOURCE_DIR}")
     endif()
 
+    if(BUILD_RUNTIME AND TARGET casprix_runtime)
+        add_test(NAME compiler_invalid_enum
+            COMMAND ${CMAKE_COMMAND}
+                -DCASPRIX_EXE=$<TARGET_FILE:casprix>
+                -DSOURCE_ROOT=${CMAKE_SOURCE_DIR}
+                -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/ctest/invalid_enum
+                -DC_COMPILER=${CMAKE_C_COMPILER}
+                -DHOST_WINDOWS=${WIN32}
+                ${_own_args}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/compiler/check_invalid_enum.cmake)
+        set_tests_properties(compiler_invalid_enum PROPERTIES
+            TIMEOUT 300 LABELS "compiler;native;mir;backend")
+    endif()
+
     add_test(NAME compiler_cvm_cycle_reclaim
         COMMAND ${CMAKE_COMMAND}
             -DCASPRIX_EXE=$<TARGET_FILE:casprix>
@@ -991,6 +1018,10 @@ if(BUILD_COMPILER AND TARGET casprix)
     add_managed_regression(struct_literals    check_struct_literals.cmake    5)
     add_managed_regression(payload_enums      check_payload_enums.cmake      8)
     add_managed_regression(enum_errors        check_enum_errors.cmake        2)
+    add_managed_regression(initialization     check_initialization.cmake     4)
+    add_managed_regression(empty_references   check_empty_references.cmake   3)
+    add_managed_regression(type_resolution    check_type_resolution.cmake    2)
+    add_managed_regression(loop_ownership     check_loop_ownership.cmake     4)
 
     # Random whole programs against a Python model of the language. The CVM run,
     # which is the cheapest, also checks that a spoiled copy of each is rejected.

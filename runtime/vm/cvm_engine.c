@@ -80,6 +80,16 @@ static void cvm_diag(CvmState* vm, const char* fmt, ...) {
     (void)cpx_io_write_all_fd(2, buf, n);
 }
 
+static void cvm_trap_null_object(CvmState* vm, const MirFunction* func) {
+    cvm_diag(vm, "[CVM] " MIR_NULL_MESSAGE " in %s\n", func->name);
+    vm->trap_code = CVM_TRAP_NULL_OBJECT;
+}
+
+static void cvm_trap_unreachable(CvmState* vm, const MirFunction* func, const MirInst* inst) {
+    cvm_diag(vm, "[CVM] %s in %s\n", mir_trap_message(inst->as.trap), func->name);
+    vm->trap_code = inst->as.trap == MIR_TRAP_ENUM ? CVM_TRAP_INVALID_ENUM : 4;
+}
+
 static void cvm_trap_unsupported_inst(CvmState* vm, MirFunction* func,
                                       MirBlock* block, MirInst* inst,
                                       const char* dispatch) {
@@ -396,21 +406,116 @@ static void cvm_arc_release_managed(CvmState* vm, void* obj);
 static MemoryManager* cvm_mm(void);
 static void cvm_collect_cycles(void);
 
+/* The two lists of objects of a VM. Objects leave them in any order, so each
+ * list has a hash table with the places of its entries. A pointer can be in a
+ * list more than once. */
+typedef struct {
+    void*** items;
+    int*    count;
+    int*    cap;   /* a power of two; the table has twice as many slots */
+    int**   slots;
+} CvmPtrList;
+
+static CvmPtrList cvm_heap_list(CvmState* vm) {
+    return (CvmPtrList){ &vm->heap_objs, &vm->heap_obj_count, &vm->heap_obj_cap,
+                         &vm->heap_obj_slots };
+}
+
+static CvmPtrList cvm_live_list(CvmState* vm) {
+    return (CvmPtrList){ &vm->live_allocs, &vm->live_alloc_count, &vm->live_alloc_cap,
+                         &vm->live_alloc_slots };
+}
+
+static unsigned cvm_ptr_slot(const void* ptr, unsigned mask) {
+    const uint64_t mixed = (uint64_t)(uintptr_t)ptr * UINT64_C(0x9E3779B97F4A7C15);
+    return (unsigned)(mixed >> 32) & mask;
+}
+
+static void cvm_ptr_index(CvmPtrList list, int at) {
+    const unsigned mask = (unsigned)*list.cap * 2u - 1u;
+    unsigned slot = cvm_ptr_slot((*list.items)[at], mask);
+    while ((*list.slots)[slot]) slot = (slot + 1u) & mask;
+    (*list.slots)[slot] = at + 1;
+}
+
+static bool cvm_ptr_add(CvmPtrList list, void* ptr) {
+    if (*list.count >= *list.cap) {
+        const int cap = *list.cap ? *list.cap * 2 : 16;
+        int* slots = (int*)calloc((size_t)cap * 2u, sizeof(int));
+        void** items = slots ? (void**)realloc(*list.items, (size_t)cap * sizeof(void*)) : NULL;
+        if (!items) {
+            free(slots);
+            return false;
+        }
+        free(*list.slots);
+        *list.slots = slots;
+        *list.items = items;
+        *list.cap = cap;
+        for (int i = 0; i < *list.count; i++) cvm_ptr_index(list, i);
+    }
+    (*list.items)[*list.count] = ptr;
+    cvm_ptr_index(list, (*list.count)++);
+    return true;
+}
+
+static bool cvm_ptr_has(CvmPtrList list, const void* ptr) {
+    const unsigned mask = (unsigned)*list.cap * 2u - 1u;
+    if (*list.count == 0) return false;
+    for (unsigned slot = cvm_ptr_slot(ptr, mask); (*list.slots)[slot]; slot = (slot + 1u) & mask)
+        if ((*list.items)[(*list.slots)[slot] - 1] == ptr) return true;
+    return false;
+}
+
+static void cvm_ptr_remove(CvmPtrList list, const void* ptr) {
+    const unsigned mask = (unsigned)*list.cap * 2u - 1u;
+    int* slots = *list.slots;
+    unsigned hole, next;
+    int at, last;
+    if (*list.count == 0) return;
+    hole = cvm_ptr_slot(ptr, mask);
+    while (slots[hole] && (*list.items)[slots[hole] - 1] != ptr) hole = (hole + 1u) & mask;
+    if (!slots[hole]) return;
+    at = slots[hole] - 1;
+    last = --*list.count;
+    if (at != last) { /* the last entry moves into the gap */
+        unsigned slot = cvm_ptr_slot((*list.items)[last], mask);
+        while (slots[slot] != last + 1) slot = (slot + 1u) & mask;
+        slots[slot] = at + 1;
+    }
+    /* Close the hole: an entry behind it must stay reachable from its slot. */
+    for (next = (hole + 1u) & mask; slots[next]; next = (next + 1u) & mask) {
+        const int entry = slots[next] - 1;
+        const unsigned home = cvm_ptr_slot((*list.items)[entry == at ? last : entry], mask);
+        if (((next - home) & mask) < ((next - hole) & mask)) continue;
+        slots[hole] = slots[next];
+        hole = next;
+    }
+    slots[hole] = 0;
+    (*list.items)[at] = (*list.items)[last];
+}
+
 static void* cvm_track_managed_ptr(CvmState* vm, void* mem) {
     if (!vm || !mem) return mem;
-    if (vm->heap_obj_count >= vm->heap_obj_cap) {
-        int new_cap = vm->heap_obj_cap ? vm->heap_obj_cap * 2 : 16;
-        void** grown = (void**)realloc(vm->heap_objs,
-                                       (size_t)new_cap * sizeof(void*));
-        if (!grown) {
-            arc_release(mem);
-            vm->trap_code = 1;
-            return NULL;
-        }
-        vm->heap_objs = grown;
-        vm->heap_obj_cap = new_cap;
+    if (vm->owns_all && cvm_ptr_has(cvm_heap_list(vm), mem)) return mem;
+    if (!cvm_ptr_add(cvm_heap_list(vm), mem)) {
+        arc_release(mem);
+        vm->trap_code = 1;
+        return NULL;
     }
-    vm->heap_objs[vm->heap_obj_count++] = mem;
+    return mem;
+}
+
+/* A new object belongs to the VM, which also has to know how long it lives. */
+static void* cvm_track_new_object(CvmState* vm, void* mem) {
+    if (!cvm_ptr_add(cvm_heap_list(vm), mem)) {
+        arc_release(mem);
+        return NULL;
+    }
+    if (!cvm_ptr_add(cvm_live_list(vm), mem)) {
+        cvm_ptr_remove(cvm_heap_list(vm), mem);
+        arc_release(mem);
+        return NULL;
+    }
     return mem;
 }
 
@@ -1223,6 +1328,10 @@ op_obj_alloc: {
 
 op_get_field_ptr: {
     uintptr_t base = (uintptr_t)REG(inst->as.gep.base);
+    if (CVM_UNLIKELY(!base && inst->as.gep.checked)) {
+        cvm_trap_null_object(vm, func);
+        goto done;
+    }
     if (CVM_UNLIKELY(!cvm_field_index_ok(func, inst->as.gep.base, inst->as.gep.field_index))) {
         vm->trap_code = 6;
         goto done;
@@ -1277,8 +1386,7 @@ op_ret_void:
     goto done;
 
 op_unreachable:
-    cvm_diag(vm, "[CVM] unreachable reached in %s\n", func->name);
-    vm->trap_code = 4;
+    cvm_trap_unreachable(vm, func, inst);
     goto done;
 
 op_call: {
@@ -1480,6 +1588,9 @@ done:
                 }
                 case MIR_GET_FIELD_PTR: {
                     uint8_t* b = (uint8_t*)(uintptr_t)REG(inst->as.gep.base);
+                    if (!b && inst->as.gep.checked) {
+                        cvm_trap_null_object(vm, func); goto done_sw;
+                    }
                     if (!cvm_field_index_ok(func, inst->as.gep.base, inst->as.gep.field_index)) {
                         vm->trap_code = 6; goto done_sw;
                     }
@@ -1560,7 +1671,7 @@ done:
                     retval = 0;
                     goto done_sw;
                 case MIR_UNREACHABLE:
-                    vm->trap_code = 4;
+                    cvm_trap_unreachable(vm, func, inst);
                     goto done_sw;
                 case MIR_NOP:
                 case MIR_DEBUGLOC:
@@ -2005,33 +2116,21 @@ CvmState* cvm_state_create(MirModule* module, CvmJitBridge* jit) {
 }
 
 static void cvm_heap_object_untrack(CvmState* vm, void* obj) {
-    if (!vm || !obj) return;
-    for (int i = 0; i < vm->heap_obj_count; i++) {
-        if (vm->heap_objs[i] == obj) {
-            vm->heap_objs[i] = vm->heap_objs[vm->heap_obj_count - 1];
-            vm->heap_obj_count--;
-            return;
-        }
-    }
+    if (vm && obj) cvm_ptr_remove(cvm_heap_list(vm), obj);
 }
 
 static void cvm_live_alloc_untrack(CvmState* vm, void* obj) {
-    if (!vm || !obj) return;
-    for (int i = 0; i < vm->live_alloc_count; i++) {
-        if (vm->live_allocs[i] == obj) {
-            vm->live_allocs[i] = vm->live_allocs[vm->live_alloc_count - 1];
-            vm->live_alloc_count--;
-            return;
-        }
-    }
+    if (vm && obj) cvm_ptr_remove(cvm_live_list(vm), obj);
 }
 
 static void cvm_arc_release_managed(CvmState* vm, void* obj) {
     MemoryManager* mm;
+    bool dies;
     if (!obj) return;
     /* MIR ARC_RELEASE / DROP accounts for one ownership action. Always remove
      * the allocation from emergency-cleanup tracking — even if other strong
-     * owners remain — so VM shutdown cannot release foreign references.
+     * owners remain — so VM shutdown cannot release foreign references. If
+     * there can be none, it stays until it dies.
      *
      * Ordinary managed releases use mem_arc_release so a surviving scanned
      * object is registered as a cycle suspect. Destructor, cycle-clear, and
@@ -2041,8 +2140,9 @@ static void cvm_arc_release_managed(CvmState* vm, void* obj) {
         if (vm) vm->trap_code = 1;
         return;
     }
+    dies = arc_strong_count(obj) <= 1;
     mem_arc_release(mm, obj);
-    cvm_heap_object_untrack(vm, obj);
+    if (dies || !vm || !vm->owns_all) cvm_heap_object_untrack(vm, obj);
 }
 
 /* Shared per-class layout (managed field offsets). */
@@ -2393,23 +2493,7 @@ static void* cvm_heap_object_alloc_array(CvmState* vm, int64_t length,
     hdr->owner_vm = vm;
     *(CvmObjHeader**)mem = hdr;
     *(int64_t*)((char*)mem + 8) = length;
-    if (vm->heap_obj_count >= vm->heap_obj_cap) {
-        int new_cap = vm->heap_obj_cap ? vm->heap_obj_cap * 2 : 16;
-        void** grown = (void**)realloc(vm->heap_objs, (size_t)new_cap * sizeof(void*));
-        if (!grown) { arc_release(mem); return NULL; }
-        vm->heap_objs = grown;
-        vm->heap_obj_cap = new_cap;
-    }
-    vm->heap_objs[vm->heap_obj_count++] = mem;
-    if (vm->live_alloc_count >= vm->live_alloc_cap) {
-        int new_cap = vm->live_alloc_cap ? vm->live_alloc_cap * 2 : 16;
-        void** grown = (void**)realloc(vm->live_allocs, (size_t)new_cap * sizeof(void*));
-        if (!grown) { cvm_heap_object_untrack(vm, mem); arc_release(mem); return NULL; }
-        vm->live_allocs = grown;
-        vm->live_alloc_cap = new_cap;
-    }
-    vm->live_allocs[vm->live_alloc_count++] = mem;
-    return mem;
+    return cvm_track_new_object(vm, mem);
 }
 
 static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
@@ -2456,33 +2540,90 @@ static void* cvm_heap_object_alloc_ex(CvmState* vm, size_t size,
         *(CvmObjHeader**)mem = hdr;
     }
 
-    if (vm->heap_obj_count >= vm->heap_obj_cap) {
-        int new_cap = vm->heap_obj_cap ? vm->heap_obj_cap * 2 : 16;
-        void** grown = (void**)realloc(vm->heap_objs,
-                                      (size_t)new_cap * sizeof(void*));
-        if (!grown) {
-            arc_release(mem);
-            return NULL;
-        }
-        vm->heap_objs = grown;
-        vm->heap_obj_cap = new_cap;
-    }
-    vm->heap_objs[vm->heap_obj_count++] = mem;
+    return cvm_track_new_object(vm, mem);
+}
 
-    if (vm->live_alloc_count >= vm->live_alloc_cap) {
-        int new_cap = vm->live_alloc_cap ? vm->live_alloc_cap * 2 : 16;
-        void** grown = (void**)realloc(vm->live_allocs,
-                                      (size_t)new_cap * sizeof(void*));
+/* References from fields and elements, for cvm_reclaim_residual. The scan
+ * callback of an object has no room for a context. */
+static struct {
+    void** items;
+    size_t count, cap;
+    bool   failed;
+} g_cvm_edges;
+
+static void cvm_edge_add(void* child) {
+    if (g_cvm_edges.count == g_cvm_edges.cap) {
+        const size_t cap = g_cvm_edges.cap ? g_cvm_edges.cap * 2 : 64;
+        void** grown = (void**)realloc(g_cvm_edges.items, cap * sizeof(void*));
         if (!grown) {
-            cvm_heap_object_untrack(vm, mem);
-            arc_release(mem);
-            return NULL;
+            g_cvm_edges.failed = true;
+            return;
         }
-        vm->live_allocs = grown;
-        vm->live_alloc_cap = new_cap;
+        g_cvm_edges.items = grown;
+        g_cvm_edges.cap = cap;
     }
-    vm->live_allocs[vm->live_alloc_count++] = mem;
-    return mem;
+    g_cvm_edges.items[g_cvm_edges.count++] = child;
+}
+
+static int cvm_compare_ptr(const void* a, const void* b) {
+    const uintptr_t x = (uintptr_t)*(void* const*)a, y = (uintptr_t)*(void* const*)b;
+    return (x > y) - (x < y);
+}
+
+typedef struct {
+    void*     obj;
+    long long owed;
+} CvmResidual;
+
+static int cvm_compare_residual(const void* a, const void* b) {
+    return cvm_compare_ptr(&((const CvmResidual*)a)->obj, &((const CvmResidual*)b)->obj);
+}
+
+/* A program that trapped leaves objects behind in any state of ownership. An
+ * object on the list may belong to a variable that is gone, or already to a
+ * field, which will release it with its own object. Only the shares that no
+ * field holds are given back here, and all of them are counted first. Somebody
+ * outside may hold shares too, unless the VM owns everything: then an entry
+ * stands for one share only. */
+static void cvm_reclaim_residual(CvmState* vm) {
+    const size_t count = (size_t)vm->heap_obj_count;
+    CvmResidual* left = count ? (CvmResidual*)malloc(count * sizeof(*left)) : NULL;
+    size_t edge = 0, objects = 0;
+    if (!left) return;
+    for (size_t i = 0; i < count; i++) left[i] = (CvmResidual){ vm->heap_objs[i], 1 };
+    vm->heap_obj_count = 0;
+    memset(&g_cvm_edges, 0, sizeof(g_cvm_edges));
+    for (int i = 0; i < vm->live_alloc_count; i++) {
+        const ArcHeader* header = arc_get_header(vm->live_allocs[i]);
+        if (header && header->destructor == cvm_class_dtor)
+            cvm_class_scan(vm->live_allocs[i], cvm_edge_add);
+        else if (header && header->destructor == cvm_array_dtor)
+            cvm_array_scan(vm->live_allocs[i], cvm_edge_add);
+    }
+    if (!g_cvm_edges.failed) {
+        qsort(left, count, sizeof(*left), cvm_compare_residual);
+        if (g_cvm_edges.count)
+            qsort(g_cvm_edges.items, g_cvm_edges.count, sizeof(void*), cvm_compare_ptr);
+        for (size_t i = 0, next; i < count; i = next) {
+            void* obj = left[i].obj;
+            long long owed = arc_strong_count(obj);
+            for (next = i; next < count && left[next].obj == obj; next++) {}
+            while (edge < g_cvm_edges.count &&
+                   (uintptr_t)g_cvm_edges.items[edge] < (uintptr_t)obj) edge++;
+            for (; edge < g_cvm_edges.count && g_cvm_edges.items[edge] == obj; edge++) owed--;
+            if (!vm->owns_all && owed > (long long)(next - i)) owed = (long long)(next - i);
+            /* A release of its own shows the collector a cycle nobody uses. */
+            if (owed <= 0) {
+                (void)arc_retain(obj);
+                owed = 1;
+            }
+            left[objects++] = (CvmResidual){ obj, owed };
+        }
+        for (size_t i = 0; i < objects; i++)
+            while (left[i].owed-- > 0) mem_arc_release(cvm_mm(), left[i].obj);
+    }
+    free(g_cvm_edges.items);
+    free(left);
 }
 
 void cvm_state_destroy(CvmState* vm) {
@@ -2495,15 +2636,7 @@ void cvm_state_destroy(CvmState* vm) {
      * children (e.g. strings owned solely by a cyclic class) from heap_objs. */
     cvm_collect_cycles();
     unreclaimed = vm->live_alloc_count;
-    /* Emergency reclaim: one residual ownership per MIR-unaccounted object. */
-    while (vm->heap_obj_count > 0) {
-        void* obj = vm->heap_objs[vm->heap_obj_count - 1];
-        MemoryManager* mm = cvm_mm();
-        vm->heap_obj_count--;
-        if (!obj) continue;
-        if (!mm) continue;
-        mem_arc_release(mm, obj);
-    }
+    if (cvm_mm()) cvm_reclaim_residual(vm);
     /* Residual releases can drop the last external root of a cycle. */
     cvm_collect_cycles();
     /* Sever owner_vm back-pointers on any surviving objects before freeing vm
@@ -2520,7 +2653,9 @@ void cvm_state_destroy(CvmState* vm) {
             hdr->owner_vm = NULL;
     }
     free(vm->heap_objs);
+    free(vm->heap_obj_slots);
     free(vm->live_allocs);
+    free(vm->live_alloc_slots);
     free(vm->globals);
     free(vm->profiles);
     free(vm);

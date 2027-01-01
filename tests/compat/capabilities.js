@@ -148,6 +148,9 @@ func main() -> int { return at([1, 2], 5) }` },
     { name: 'Fixed array bounds checks', trap: true, expect: { legacy: 'refused' }, source: `func at(i: int) -> int { let a: [int; 3] = [1, 2, 3]
  return a[i] }
 func main() -> int { return at(3) }` },
+    { name: 'Empty reference checks', trap: true, expect: { legacy: 'broken' }, source: `class N { mut next: N
+ v: int }
+func main() -> int { return new N().next.v }` },
     { name: 'Division by zero stops', trap: true, source: `func d(a: int, b: int) -> int { return a / b }
 func main() -> int { return d(4, 0) }` },
     { name: 'Strings', source: `func main() -> int { let s: string = "ab" + "cd"

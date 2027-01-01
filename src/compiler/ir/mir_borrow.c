@@ -36,6 +36,7 @@ void mir_borrow_init(MirBorrowChecker* bc, MirModule* module) {
 }
 
 void mir_borrow_destroy(MirBorrowChecker* bc) {
+    free(bc->borrows);
     free(bc->liveness);
     free(bc->moved);
     memset(bc, 0, sizeof(MirBorrowChecker));
@@ -116,7 +117,13 @@ static bool is_moved(MirBorrowChecker* bc, MirValueId id) {
  * ================================================================ */
 
 static void track_borrow(MirBorrowChecker* bc, MirInst* inst, MirBorrowKind kind) {
-    if (bc->borrow_count >= MIR_MAX_BORROWS) return;
+    if (bc->borrow_count >= bc->borrow_capacity) {
+        const int capacity = bc->borrow_capacity ? bc->borrow_capacity * 2 : 64;
+        MirBorrow* grown = realloc(bc->borrows, (size_t)capacity * sizeof(*grown));
+        if (!grown) abort();
+        bc->borrows = grown;
+        bc->borrow_capacity = capacity;
+    }
     MirBorrow* b = &bc->borrows[bc->borrow_count++];
     b->borrow_id = inst->result;
     b->source_id = inst->as.transfer.source;
@@ -377,11 +384,6 @@ static void borrow_check_inst_operands(MirBorrowChecker* bc, MirInst* inst) {
                 borrow_operand_moved(bc, inst, inst->as.call.args[i], "call argument used after move");
             break;
 
-        case MIR_PHI:
-            for (int i = 0; i < inst->as.phi.n_edges; i++)
-                borrow_operand_moved(bc, inst, inst->as.phi.edges[i].value, "phi operand used after move");
-            break;
-
         case MIR_COPY: case MIR_BORROW: case MIR_BORROW_MUT:
             borrow_operand_moved(bc, inst, inst->as.transfer.source, "transfer source used after move");
             break;
@@ -499,6 +501,8 @@ int mir_borrow_check_function(MirBorrowChecker* bc, MirFunction* func) {
                     temp_state[src] = true;
                 }
             }
+            /* In a loop, every round computes the value again. */
+            if (inst->result != MIR_VALUE_NONE) temp_state[inst->result] = false;
         }
 
         // Check if Out state changed
@@ -617,6 +621,13 @@ int mir_borrow_check_function(MirBorrowChecker* bc, MirFunction* func) {
 
         for (MirInst* inst = bb->first; inst; inst = inst->next) {
             borrow_check_inst_operands(bc, inst);
+            /* A phi reads each value at the end of the block it comes from. */
+            for (int i = 0; inst->opcode == MIR_PHI && i < inst->as.phi.n_edges; i++) {
+                const MirPhiEdge* edge = &inst->as.phi.edges[i];
+                if (edge->value != MIR_VALUE_NONE && block_out[edge->block->id][edge->value])
+                    emit_error(bc, MIR_BERR_USE_AFTER_MOVE, "phi operand used after move",
+                               inst->src_line, inst->src_col, edge->value, MIR_VALUE_NONE);
+            }
 
             /* Storing a borrow result into memory extends the loan for the
              * lifetime of that storage (conservative: rest of function). */
@@ -659,6 +670,7 @@ int mir_borrow_check_function(MirBorrowChecker* bc, MirFunction* func) {
                                        inst->src_line, inst->src_col, inst->result,
                                        bb, inst, live_out, num_vals);
             }
+            if (inst->result != MIR_VALUE_NONE) temp_state[inst->result] = false;
         }
     }
 

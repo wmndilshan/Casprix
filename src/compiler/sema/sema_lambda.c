@@ -161,6 +161,9 @@ void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     bool prev_in_finally = analyzer->in_finally;
     const Expr* result = NULL;
     OwnStateSnapshot outer_moves;
+    InitFlagSnap outer_init;
+    SemaLoop* outer_loop = analyzer->memory->loop;
+    int outer_lambda = analyzer->memory->lambda_scope;
 
     record_lambda_captures(analyzer, expr);
 
@@ -172,13 +175,15 @@ void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     analyzer->in_function = true;
     analyzer->loop_depth = 0;
     analyzer->in_finally = false;
-    /* The body works on the closure's own copies: moving one out does not move
-     * the binding it was captured from. */
+    /* The body runs later, or never: what it assigns says nothing about here. */
     own_state_snapshot(&analyzer->memory->ownership, &outer_moves);
+    sema_init_flags_capture(analyzer->symbols, &outer_init);
+    analyzer->memory->loop = NULL;
 
     enter_scope(analyzer->symbols, &analyzer->scope_depth);
+    analyzer->memory->lambda_scope = analyzer->scope_depth;
     for (int i = 0; i < lambda->param_count; i++) {
-        if (!sema_declare_parameter(analyzer, &lambda->parameters[i])) {
+        if (!sema_declare_parameter(analyzer, &lambda->parameters[i], expr->line, expr->column)) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Duplicate lambda parameter '%s'",
                      lambda->parameters[i].name);
@@ -207,6 +212,10 @@ void sema_analyze_lambda_expr(SemanticAnalyzer* analyzer, Expr* expr) {
 
     own_state_restore(&analyzer->memory->ownership, &outer_moves);
     own_state_free(&outer_moves);
+    sema_init_flags_restore(&outer_init);
+    sema_init_flags_free(&outer_init);
+    analyzer->memory->loop = outer_loop;
+    analyzer->memory->lambda_scope = outer_lambda;
     analyzer->current_function_return_type = prev_return_type;
     analyzer->current_return_type_info = prev_return_info;
     free_type_info(return_info);

@@ -375,8 +375,10 @@ int mir_pass_copy_propagate(MirFunction* func) {
  * ARC ops, drops).
  * ================================================================ */
 
-static bool has_side_effects(MirOpcode op) {
-    switch (op) {
+static bool has_side_effects(const MirInst* inst) {
+    switch (inst->opcode) {
+        case MIR_GET_FIELD_PTR:
+            return inst->as.gep.checked;
         case MIR_STORE:
         case MIR_CALL: case MIR_CALL_INDIRECT:
         case MIR_BR: case MIR_CONDBR: case MIR_SWITCH:
@@ -405,7 +407,7 @@ int mir_pass_dead_code_eliminate(MirFunction* func) {
                 remove_inst(bb, inst);
                 changes++;
             } else if (inst->result != MIR_VALUE_NONE &&
-                       !has_side_effects(inst->opcode) &&
+                       !has_side_effects(inst) &&
                        uses[inst->result] == 0) {
                 mir_drop_uses(inst, uses);
                 remove_inst(bb, inst);

@@ -367,6 +367,7 @@ void mir_lower_throw(MirLowerCtx* ctx, Stmt* stmt) {
         return;
     }
     object = mir_lower_expr(ctx, expr);
+    mir_lower_require_object(ctx, expr, object);
     if (!mir_lower_expr_transfers_fresh_arc(ctx, expr))
         mir_build_arc_retain(&ctx->builder, object);
     id = number_of(ctx, expr, object);

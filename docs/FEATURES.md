@@ -10,6 +10,7 @@ This file summarizes **language surface**, **compiler pipelines**, and **CLI usa
 - Closures (surface and capture rules still evolving in places)
 - Generics syntax (monomorphization exists in-tree but is **not yet wired** into the driver pipeline)
 - Enums with values, generic enums, nested patterns with coverage checks, `match` with a value, `?` ([rules](architecture/enums.md))
+- Checks of initialization, moves through loops and branches, and empty references ([rules and limits](architecture/memory-safety.md))
 - Arrays, `string`, control flow (`if` / `while` / `for` / `match`)
 - **Linear `StringView`**: non-owning borrow of `string` data with move-only semantics; checked in semantic / escape / drop passes (see [STDLIB_STRINGS_AND_REGEX.md](STDLIB_STRINGS_AND_REGEX.md))
 - **Borrow checking (Phase 1):** `&` / `&mut` place borrows with lexical loan lifetimes; overlapping mutable borrows rejected. See `docs/research/phase1_compiler_correctness/01_semantic_contract.md`

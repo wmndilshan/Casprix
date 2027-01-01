@@ -576,7 +576,9 @@ static char* parse_type_arguments(Parser* parser, const char* base, int line, in
         }
     } while (match(parser, TOKEN_COMMA));
     consume_generic_close(parser, "Expected '>' after generic type arguments");
-    name = mentions_open ? NULL : generics_request(base, args, count, line, column);
+    /* Box<Box<T>>: the inner arguments have been read, and were open. */
+    if (mentions_open && count > 0) args[0]->base = TYPE_ERROR;
+    name = generics_request(base, args, count, line, column);
     mentions_open = outer_mentions_open || !name;
     for (int i = 0; i < count; i++) free_type_info(args[i]);
     return name ? name : strdup(base);
@@ -1848,7 +1850,7 @@ static Stmt* for_statement(Parser* parser) {
         consume(parser, TOKEN_LBRACE, "Expected '{' before for-in body");
         Stmt* body = block_statement(parser);
 
-        Stmt* stmt = ALLOCATE(Stmt, 1);
+        Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
         stmt->type   = STMT_FOR_IN;
         stmt->line   = line;
         stmt->column = col;
@@ -1915,7 +1917,7 @@ static Stmt* throw_statement(Parser* parser) {
     int col  = parser->previous.column;
     Expr* val = expression(parser);
     match(parser, TOKEN_SEMICOLON);
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type   = STMT_THROW;
     stmt->line   = line;
     stmt->column = col;
@@ -1977,7 +1979,7 @@ static Stmt* match_statement(Parser* parser) {
     consume(parser, TOKEN_RBRACE, "Expected '}' after match arms");
     parser->head_depth = outer_head;
 
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type   = STMT_MATCH;
     stmt->line   = line;
     stmt->column = col;
@@ -2057,7 +2059,7 @@ static Stmt* try_statement(Parser* parser) {
         finally_body = block_statement(parser);
     }
 
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type   = STMT_TRY;
     stmt->line   = line;
     stmt->column = col;
@@ -2191,7 +2193,7 @@ static Stmt* statement(Parser* parser) {
         int line = parser->previous.line;
         int col = parser->previous.column;
         match(parser, TOKEN_SEMICOLON);
-        Stmt* stmt = ALLOCATE(Stmt, 1);
+        Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
         stmt->type = STMT_BREAK;
         stmt->line = line;
         stmt->column = col;
@@ -2203,7 +2205,7 @@ static Stmt* statement(Parser* parser) {
         int line = parser->previous.line;
         int col = parser->previous.column;
         match(parser, TOKEN_SEMICOLON);
-        Stmt* stmt = ALLOCATE(Stmt, 1);
+        Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
         stmt->type = STMT_CONTINUE;
         stmt->line = line;
         stmt->column = col;
@@ -3160,7 +3162,7 @@ static Stmt* trait_statement(Parser* parser) {
 
     consume(parser, TOKEN_RBRACE, "Expected '}' after trait body");
 
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type   = STMT_TRAIT;
     stmt->line   = line;
     stmt->column = col;
@@ -3376,7 +3378,7 @@ static Stmt* impl_declaration(Parser* parser) {
         return NULL;
     }
 
-    Stmt* stmt = ALLOCATE(Stmt, 1);
+    Stmt* stmt = (Stmt*)calloc(1, sizeof(Stmt));
     stmt->type = STMT_IMPL;
     stmt->line = line;
     stmt->column = col;
@@ -3536,8 +3538,21 @@ bool parse_generic_instances(Stmt*** statements, int* stmt_count) {
         generics_bind(-1);
     }
 
-    /* The instances take the place of their template. One that is never used
-     * stays, and is checked as far as that is possible without types. */
+    for (int i = 0; i < generics_open_use_count(); i++) {
+        const GenericOpenUse* use = generics_open_use(i);
+        const GenericTemplate* from = generics_find_template(use->base);
+        char message[320];
+        if (!from || from->param_count == use->arg_count) continue;
+        snprintf(message, sizeof(message), "'%.200s' has %d type parameter(s), but got %d",
+                 use->base, from->param_count, use->arg_count);
+        report_set_file(use->file);
+        report_error(use->line, use->column, message);
+        report_set_file(0);
+    }
+
+    /* The instances are compiled in place of their template. The template stays,
+     * because generic code that nothing uses may still name it; if it has no
+     * instance, it is checked as far as that is possible without types. */
     if (generics_instance_count() > 0) {
         const int total = ok ? generics_instance_count() : INSTANCE_LIMIT;
         Stmt** merged = ALLOCATE(Stmt*, *stmt_count + total);
@@ -3545,7 +3560,6 @@ bool parse_generic_instances(Stmt*** statements, int* stmt_count) {
         for (int s = 0; s < *stmt_count; s++) {
             Stmt* stmt = (*statements)[s];
             const char* name = NULL;
-            bool used = false;
             if (stmt && stmt->type == STMT_FUNCTION && stmt->as.function.type_param_count > 0)
                 name = stmt->as.function.name;
             else if (stmt && stmt->type == STMT_CLASS && stmt->as.class_stmt.type_param_count > 0)
@@ -3556,11 +3570,9 @@ bool parse_generic_instances(Stmt*** statements, int* stmt_count) {
                 if (!made[i] || strcmp(generics_instance(i)->base, name) != 0) continue;
                 merged[count++] = made[i];
                 made[i] = NULL;
-                used = true;
+                stmt->instantiated = true;
             }
-            /* Generic code that nothing uses may still name the enum. */
-            if (used && stmt->type != STMT_ENUM) free_stmt(stmt);
-            else merged[count++] = stmt;
+            merged[count++] = stmt;
         }
         for (int i = 0; i < total; i++)
             if (made[i]) free_stmt(made[i]);

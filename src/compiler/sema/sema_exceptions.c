@@ -113,21 +113,30 @@ static void analyze_catch(SemanticAnalyzer* analyzer, const TryStmt* try_stmt, i
  * `join` what is true when nothing was thrown. After the block, the second
  * one counts, together with what the block itself did. */
 static void analyze_finally(SemanticAnalyzer* analyzer, Stmt* body, SemaJoin* join,
-                            const InitFlagSnap* before, const OwnMoveState* possible) {
+                            const InitFlagSnap* before, const OwnMoveState* possible,
+                            int breaks_before, int continues_before) {
     OwnershipChecker* checker = &analyzer->memory->ownership;
     OwnMoveLog log;
     bool outer_finally = analyzer->in_finally;
     int outer_loops = analyzer->loop_depth;
+    SemaLoop* loop = analyzer->memory->loop;
 
     own_state_restore(checker, possible);
     sema_init_flags_restore(before);
     analyzer->in_finally = true;
     analyzer->loop_depth = 0;
+    analyzer->memory->loop = NULL;
     own_log_begin(checker, &log);
     sema_analyze_stmt(analyzer, body);
     own_log_end(checker, &log);
     analyzer->in_finally = outer_finally;
     analyzer->loop_depth = outer_loops;
+    analyzer->memory->loop = loop;
+    /* A break or continue in the statement ran this block on its way out. */
+    if (loop && loop->break_count > breaks_before)
+        own_state_merge_union(&loop->breaks, &log.moves);
+    if (loop && loop->continue_count > continues_before)
+        own_state_merge_union(&loop->continues, &log.moves);
 
     if (join->reached) {
         OwnStateSnapshot after;
@@ -149,6 +158,9 @@ void sema_analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     InitFlagSnap before;
     OwnMoveLog log;
     SemaJoin join = { 0 };
+    const SemaLoop* loop = analyzer->memory->loop;
+    const int breaks_before = loop ? loop->break_count : 0;
+    const int continues_before = loop ? loop->continue_count : 0;
 
     if (!backend_unwinds(analyzer, stmt)) return;
     if (t->catch_count == 0 && !t->finally_body)
@@ -177,7 +189,8 @@ void sema_analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 
     if (t->finally_body) {
-        analyze_finally(analyzer, t->finally_body, &join, &before, &possible);
+        analyze_finally(analyzer, t->finally_body, &join, &before, &possible,
+                        breaks_before, continues_before);
     } else if (join.reached) {
         own_state_restore(checker, &join.moves);
         sema_init_flags_restore(&join.init);

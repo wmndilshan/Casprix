@@ -89,6 +89,7 @@ void sema_preregister_enum(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
     type->has_payloads = has_payloads;
     type->is_enum = !has_payloads;
+    type->is_template = decl->type_param_count > 0;
     type->template_name = decl->template_name;
     type->enum_variant_count = decl->variant_count;
     if (decl->variant_count > 0) type->enum_variants = ALLOCATE(char*, decl->variant_count);

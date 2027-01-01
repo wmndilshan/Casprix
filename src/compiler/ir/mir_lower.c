@@ -658,6 +658,18 @@ MirValueId mir_lower_class_field(MirLowerCtx* ctx, MirValueId object, const Fiel
     return mir_build_get_field_ptr_typed(&ctx->builder, object, field->offset / 8, ptr_type);
 }
 
+/* `this` was checked by the caller, and a new object exists. */
+static bool never_empty(const Expr* expr) {
+    return expr->type == EXPR_THIS || expr->type == EXPR_NEW;
+}
+
+void mir_lower_require_object(MirLowerCtx* ctx, const Expr* expr, MirValueId object) {
+    if (never_empty(expr)) return;
+    (void)mir_build_checked(&ctx->builder,
+        mir_build_get_field_ptr_typed(&ctx->builder, object, 0,
+            mir_type_ptr(ctx->module, mir_type_i64(ctx->module))));
+}
+
 /* Address of `member_name` inside the already lowered `object_value`. */
 MirValueId mir_lower_field_ptr(MirLowerCtx* ctx, const Expr* object, MirValueId object_value,
                                const char* member_name, MirType* ptr_type) {
@@ -670,7 +682,8 @@ MirValueId mir_lower_field_ptr(MirLowerCtx* ctx, const Expr* object, MirValueId 
                         member_name ? member_name : "?", class_name ? class_name : "?");
         return object_value;
     }
-    return mir_lower_class_field(ctx, object_value, field, ptr_type);
+    const MirValueId place = mir_lower_class_field(ctx, object_value, field, ptr_type);
+    return never_empty(object) ? place : mir_build_checked(&ctx->builder, place);
 }
 
 static MirCallSig method_signature(const MethodSymbol* method) {
@@ -796,6 +809,7 @@ static MirValueId lower_member_access(MirLowerCtx* ctx, Expr* expr) {
         int mark = mir_lower_temp_mark(ctx);
         if (!class_name) class_name = "Object";
         self = mir_lower_expr(ctx, ma->object);
+        mir_lower_require_object(ctx, ma->object, self);
         held = mir_lower_hold(ctx, ma->object, self);
         if (held) mir_lower_temp_push(ctx, self);
         result = lower_method_call(ctx, expr, self, cls, class_name, ma->member_name,

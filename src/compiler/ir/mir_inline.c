@@ -698,6 +698,7 @@ static bool inline_call_site(MirModule* module, MirFunction* caller,
      * MIR_UNREACHABLE instead of leaving a broken 0-edge phi. */
     if (ret_phi && ret_phi->as.phi.n_edges == 0) {
         ret_phi->opcode = MIR_UNREACHABLE;
+        ret_phi->as.trap = MIR_TRAP_UNREACHABLE;
         ret_phi->result = MIR_VALUE_NONE;
     }
 

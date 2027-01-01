@@ -106,6 +106,7 @@ static void register_class(SemanticAnalyzer* analyzer, Stmt** statements, int co
     class_sym = lookup_class(analyzer->symbols, decl->name);
     if (!class_sym) return;
     class_sym->decl = stmt;
+    class_sym->is_template = decl->type_param_count > 0;
     if (decl->is_abstract) class_sym->is_abstract = true;
 
     for (int i = 0; i < decl->field_count; i++) {

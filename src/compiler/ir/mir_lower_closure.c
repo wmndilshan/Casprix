@@ -345,8 +345,9 @@ MirValueId mir_lower_closure_call(MirLowerCtx* ctx, Expr* expr) {
         params[i + 1] = mir_lower_named_type(ctx, types[i], type->param_types[i]->type_name);
     code_type = mir_type_func(ctx->module, result, params, count + 1);
     code = mir_build_load(&ctx->builder,
-        mir_build_get_field_ptr_typed(&ctx->builder, object, CODE_FIELD,
-                                      mir_type_ptr(ctx->module, code_type)),
+        mir_build_checked(&ctx->builder,
+            mir_build_get_field_ptr_typed(&ctx->builder, object, CODE_FIELD,
+                                          mir_type_ptr(ctx->module, code_type))),
         code_type);
     value = mir_build_call_indirect(&ctx->builder, code, args.args, args.count, result);
     mir_lower_finish_call(ctx, &args);

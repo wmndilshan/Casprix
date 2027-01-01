@@ -36,6 +36,7 @@ static bool collect_inst(MirInst* inst, uint64_t* use, uint64_t* def, uint32_t w
             return true;
         case MIR_BR:
         case MIR_RET_VOID:
+        case MIR_UNREACHABLE:
         case MIR_NOP:
         case MIR_DEBUGLOC:
         case MIR_CONST_INT:

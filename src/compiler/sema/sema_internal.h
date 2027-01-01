@@ -11,6 +11,29 @@
 #include "compiler/sema/type_compat.h"
 #include "support/error.h"
 
+/* The moves that leave a loop's body other than through its end. */
+typedef struct SemaLoop {
+    int              scope_depth; /* of the variables that outlive one round */
+    int              break_count;
+    int              continue_count;
+    OwnStateSnapshot breaks;      /* moved at any break */
+    OwnStateSnapshot continues;   /* moved at any continue */
+    struct SemaLoop* outer;
+} SemaLoop;
+
+/* A field that the constructor being analyzed has to give a value. */
+typedef struct {
+    const ClassSymbol* owner;
+    const FieldSymbol* field;
+    Symbol*            state; /* its is_initialized follows the paths */
+} RequiredField;
+
+typedef struct {
+    RequiredField* fields;
+    int            count;
+    bool           defaults_only; /* field initializers: a constructor follows */
+} SemaConstruction;
+
 /* What the memory-model checks know about the function being analyzed. */
 struct SemaMemory {
     EscapeAnalyzer   escape;
@@ -19,6 +42,10 @@ struct SemaMemory {
     /* StringView bindings of the function. Escape promotion runs after the
      * local scopes are gone and recovers the view/parent pairs from here. */
     LinearViewLog    views;
+    SemaLoop*        loop;         /* the innermost loop, or NULL */
+    SemaConstruction* construction; /* NULL outside of constructors */
+    int              lambda_scope; /* scope of the innermost lambda's parameters, 0 if none */
+    bool             in_main;      /* runs once, so it may leave module variables moved */
 };
 
 /* Capture / restore / merge definite-initialization flags across CFG joins.
@@ -50,6 +77,9 @@ typedef struct {
 /* sema_types.c */
 bool sema_reject_unsupported_integer_type(DataType type, int line, int column);
 bool sema_reject_unsupported_type_info(const TypeInfo* info, int line, int column);
+/* Reports a name that is no type, or a generic one without its arguments. */
+bool sema_check_type_name(SemanticAnalyzer* analyzer, const char* name, int line, int column);
+bool sema_report_template(SemanticAnalyzer* analyzer, const char* name, int line, int column);
 DataType sema_get_result_type(DataType t1, DataType t2);
 bool sema_dyn_packable_type(DataType type);
 TypeInfo* sema_function_type(const Parameter* params, int param_count, TypeInfo* return_type);
@@ -93,6 +123,23 @@ bool sema_branch_diverges(Stmt* s);
 void sema_require_return(const char* name, DataType return_type, Stmt* body,
                          int line, int column);
 bool sema_stmt_has_move(Stmt* s);
+bool sema_expr_has_move(Expr* e);
+/* A break or continue at this point of the innermost loop. */
+void sema_leave_round(SemanticAnalyzer* analyzer, bool is_break);
+/* A function can be called again and would find the module variable empty. */
+void sema_check_module_moves(SemanticAnalyzer* analyzer, int line, int column);
+
+/* sema_construct.c */
+void sema_construction_begin(SemanticAnalyzer* analyzer, SemaConstruction* construction,
+                             const MethodSymbol* method);
+void sema_construction_free(SemaConstruction* construction);
+/* The object is complete here: it is returned or used as a whole. */
+void sema_require_constructed(SemanticAnalyzer* analyzer, int line, int column, const char* before);
+bool sema_check_field_read(SemanticAnalyzer* analyzer, const Expr* expr, const FieldSymbol* field);
+void sema_field_written(SemanticAnalyzer* analyzer, const Expr* target);
+void sema_parent_constructed(SemanticAnalyzer* analyzer, ClassSymbol* parent);
+bool sema_field_has_default(const ClassSymbol* cls, const char* field);
+bool sema_field_needs_value(SemanticAnalyzer* analyzer, const FieldSymbol* field);
 
 /* sema_exprs.c */
 void sema_analyze_expr(SemanticAnalyzer* analyzer, Expr* expr);
@@ -144,7 +191,8 @@ void sema_analyze_throw_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_try_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 
 /* sema_decls.c */
-bool sema_declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param);
+bool sema_declare_parameter(SemanticAnalyzer* analyzer, const Parameter* param,
+                            int line, int column);
 void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);
 void sema_analyze_extern_stmt(SemanticAnalyzer* analyzer, Stmt* stmt);

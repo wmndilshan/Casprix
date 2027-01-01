@@ -112,7 +112,7 @@ static bool opcode_supported_mir_x86_64_direct(MirOpcode op) {
         case MIR_CALL:
         case MIR_ALLOCA: case MIR_LOAD: case MIR_STORE: case MIR_GLOBAL_ADDR:
         case MIR_GET_FIELD_PTR: case MIR_GET_ELEM_PTR:
-        case MIR_RET: case MIR_RET_VOID:
+        case MIR_RET: case MIR_RET_VOID: case MIR_UNREACHABLE:
             return true;
         default:
             return false;
@@ -1276,6 +1276,9 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 }
                 break;
             }
+            case MIR_UNREACHABLE:
+                terminated = true;
+                break;
             case MIR_RET_VOID:
                 if (func->return_type->kind != MIR_TYPE_VOID) {
                     free(defined);
@@ -1527,6 +1530,7 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                    inst->opcode != MIR_STORE &&
                    inst->opcode != MIR_RET && inst->opcode != MIR_RET_VOID &&
                    inst->opcode != MIR_BR && inst->opcode != MIR_CONDBR &&
+                   inst->opcode != MIR_UNREACHABLE &&
                    !((inst->opcode == MIR_CALL || inst->opcode == MIR_CALL_INDIRECT) && inst->type &&
                      inst->type->kind == MIR_TYPE_VOID) &&
                    inst->opcode != MIR_ARC_RETAIN &&
@@ -1544,7 +1548,7 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
     }
     {
         MirOpcode term = block->last ? block->last->opcode : MIR_NOP;
-        if (term != MIR_RET && term != MIR_RET_VOID &&
+        if (term != MIR_RET && term != MIR_RET_VOID && term != MIR_UNREACHABLE &&
             term != MIR_BR && term != MIR_CONDBR) {
             free(defined);
             return direct_fail(diag, block->last, "unsupported block terminator");

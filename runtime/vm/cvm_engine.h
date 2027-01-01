@@ -68,6 +68,8 @@ typedef struct CvmJitBridge CvmJitBridge;
 #define CVM_TRAP_REMAINDER_BY_ZERO    11
 #define CVM_TRAP_INTEGER_OVERFLOW     12
 #define CVM_TRAP_INVALID_SHIFT        13
+#define CVM_TRAP_NULL_OBJECT          14
+#define CVM_TRAP_INVALID_ENUM         15
 
 /* ─────────────────────────────────────────────────────────────
  * Register type
@@ -151,8 +153,10 @@ typedef struct {
      * Removed on MIR ARC_RELEASE/DROP. Destroy releases one strong ref
      * per remaining entry — never drains foreign owners. */
     void**          heap_objs;
+    bool            owns_all; /* set by a host that keeps no object of the program */
     int             heap_obj_count;
     int             heap_obj_cap;
+    int*            heap_obj_slots; /* hash table: place of a pointer in heap_objs, plus one */
 
     /* All CVM allocations still physically alive from this VM. Used only to
      * invalidate per-object owner_vm back-pointers on VM destroy so nested
@@ -160,6 +164,7 @@ typedef struct {
     void**          live_allocs;
     int             live_alloc_count;
     int             live_alloc_cap;
+    int*            live_alloc_slots;
 
     /* Stable, addressable storage for MIR module globals. Each MIR global is
      * represented by one machine-word slot; aggregate globals hold a pointer

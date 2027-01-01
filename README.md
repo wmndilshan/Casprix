@@ -138,6 +138,8 @@ casprix example.cpx -o example
   `match` with literals, ranges, wildcards, nested patterns, coverage checks and a
   value:
   [Enums](docs/architecture/enums.md).
+- Compile-time checks for values used before assignment or after `move`, and run-time
+  checks for empty references: [rules and limits](docs/architecture/memory-safety.md).
 - Fixed-width numeric types and `as` conversions between them, fixed arrays,
   ranges, slices, and `for-in`.
 - Postfix `?` on enums like `Result<T, E>` and `Option<T>`.

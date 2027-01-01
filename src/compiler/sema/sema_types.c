@@ -22,6 +22,28 @@ bool sema_reject_unsupported_type_info(const TypeInfo* info, int line, int colum
     return rejected;
 }
 
+bool sema_report_template(SemanticAnalyzer* analyzer, const char* name, int line, int column) {
+    char msg[320];
+    if (analyzer->in_template) return false; /* its arguments may be open there */
+    snprintf(msg, sizeof(msg), "'%s' is generic; write the type arguments, as in '%s<int>'",
+             name, name);
+    report_semantic_error(line, column, msg);
+    return true;
+}
+
+bool sema_check_type_name(SemanticAnalyzer* analyzer, const char* name, int line, int column) {
+    const ClassSymbol* cls;
+    char msg[256];
+    /* Array, StringView and the like are built in and have no class. */
+    if (!name || strcmp(name, "Array") == 0 || strncmp(name, "String", 6) == 0) return true;
+    cls = lookup_class(analyzer->symbols, name);
+    if (cls) return !cls->is_template || !sema_report_template(analyzer, name, line, column);
+    if (analyzer->in_template || lookup_trait(analyzer->symbols, name)) return true;
+    snprintf(msg, sizeof(msg), "Undefined type '%s'", name);
+    report_semantic_error(line, column, msg);
+    return false;
+}
+
 // Determine the result type of a binary operation between two numeric types
 // Uses promotion rules: wider type wins, float > int, signed > unsigned at same width
 DataType sema_get_result_type(DataType t1, DataType t2) {

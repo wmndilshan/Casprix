@@ -411,21 +411,6 @@ static int score_constructor(MethodSymbol* ctor, Expr** args, int arg_count) {
     return exact;
 }
 
-static bool has_default(const ClassSymbol* cls, const char* field) {
-    for (int i = 0; i < cls->method_count; i++) {
-        if (strcmp(cls->methods[i].name, FIELD_DEFAULTS_METHOD) != 0) continue;
-        const ClassStmt* decl = &cls->decl->as.class_stmt;
-        for (int m = 0; m < decl->method_count; m++) {
-            if (strcmp(decl->methods[m].name, FIELD_DEFAULTS_METHOD) != 0) continue;
-            const BlockStmt* body = &decl->methods[m].body->as.block;
-            for (int s = 0; s < body->stmt_count; s++)
-                if (strcmp(body->statements[s]->as.assignment.target->as.member.member_name, field) == 0)
-                    return true;
-        }
-    }
-    return false;
-}
-
 /* The value a struct literal or an enum variant gives a field, under the rules
  * of an assignment. */
 static void check_field_value(SemanticAnalyzer* analyzer, const FieldSymbol* field, Expr* value) {
@@ -486,7 +471,7 @@ static void analyze_struct_literal(SemanticAnalyzer* analyzer, Expr* expr, Class
     }
     for (const ClassSymbol* c = cls; c; c = c->parent) {
         for (int f = 0; f < c->field_count; f++) {
-            bool given = c->fields[f].is_static || has_default(c, c->fields[f].name);
+            bool given = c->fields[f].is_static || sema_field_has_default(c, c->fields[f].name);
             for (int i = 0; !given && i < literal->arg_count; i++)
                 given = strcmp(literal->field_names[i], c->fields[f].name) == 0;
             if (given) continue;
@@ -504,10 +489,9 @@ static void require_enum_fields(SemanticAnalyzer* analyzer, const Expr* expr,
     for (const ClassSymbol* c = cls; c; c = c->parent) {
         for (int f = 0; f < c->field_count; f++) {
             const FieldSymbol* field = &c->fields[f];
-            const ClassSymbol* type = field->type == TYPE_CLASS && field->class_name
-                ? lookup_class(analyzer->symbols, field->class_name) : NULL;
             char msg[400];
-            if (!type || !type->has_payloads || field->is_static || has_default(c, field->name))
+            if (field->is_static || !sema_field_needs_value(analyzer, field) ||
+                sema_field_has_default(c, field->name))
                 continue;
             snprintf(msg, sizeof(msg), "Field '%s' of '%s' would have no value: give it an initial "
                      "value, write a constructor, or use '%s { ... }'", field->name, c->name, cls->name);
@@ -543,6 +527,12 @@ void sema_analyze_new_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         char msg[256];
         snprintf(msg, sizeof(msg), "Undefined class '%s'", new_expr->class_name);
         report_semantic_error(expr->line, expr->column, msg);
+        expr->data_type = TYPE_ERROR;
+        return;
+    }
+
+    if (class_sym->is_template &&
+        sema_report_template(analyzer, class_sym->name, expr->line, expr->column)) {
         expr->data_type = TYPE_ERROR;
         return;
     }

@@ -15,6 +15,8 @@ static struct {
     int template_count, template_capacity;
     GenericInstance* instances;
     int instance_count, instance_capacity;
+    GenericOpenUse* open_uses;
+    int open_use_count;
     const TypeParam* open;
     int open_count;
     int bound;
@@ -141,6 +143,23 @@ static bool mentions_open_param(const TypeInfo* type) {
     return mentions_open_param(type->element_type) || mentions_open_param(type->return_type);
 }
 
+static void note_open_use(const char* base, int arg_count, int line, int column) {
+    for (int i = 0; i < g.open_use_count; i++)
+        if (g.open_uses[i].arg_count == arg_count && strcmp(g.open_uses[i].base, base) == 0) return;
+    g.open_uses = checked(realloc(g.open_uses,
+                                  (size_t)(g.open_use_count + 1) * sizeof(*g.open_uses)));
+    g.open_uses[g.open_use_count++] = (GenericOpenUse){
+        copy_text(base, strlen(base)), arg_count, line, column, report_file() };
+}
+
+int generics_open_use_count(void) {
+    return g.open_use_count;
+}
+
+const GenericOpenUse* generics_open_use(int index) {
+    return &g.open_uses[index];
+}
+
 char* generics_request(const char* base, TypeInfo* const* args, int arg_count,
                        int line, int column) {
     Text spelling = { 0 };
@@ -149,7 +168,10 @@ char* generics_request(const char* base, TypeInfo* const* args, int arg_count,
     int serial = 0;
 
     for (int i = 0; i < arg_count; i++)
-        if (mentions_open_param(args[i])) return NULL;
+        if (mentions_open_param(args[i])) {
+            note_open_use(base, arg_count, line, column);
+            return NULL;
+        }
     append(&spelling, base);
     append(&spelling, "<");
     for (int i = 0; i < arg_count; i++) {
@@ -229,6 +251,8 @@ void generics_reset(void) {
         free(entry->name);
         free(entry->spelling);
     }
+    for (int i = 0; i < g.open_use_count; i++) free(g.open_uses[i].base);
+    free(g.open_uses);
     free(g.templates);
     free(g.instances);
     memset(&g, 0, sizeof(g));

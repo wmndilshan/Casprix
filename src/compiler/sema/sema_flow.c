@@ -322,23 +322,23 @@ void sema_require_return(const char* name, DataType return_type, Stmt* body,
     report_type_error(line, column, msg);
 }
 
-static bool expr_has_move(Expr* e);
-
 static bool any_has_move(Expr** exprs, int count) {
     for (int i = 0; i < count; i++)
-        if (expr_has_move(exprs[i])) return true;
+        if (sema_expr_has_move(exprs[i])) return true;
     return false;
 }
 
-static bool expr_has_move(Expr* e) {
+bool sema_expr_has_move(Expr* e) {
     if (!e) return false;
     if (e->type == EXPR_VARIABLE && e->as.variable.is_move) return true;
     switch (e->type) {
         case EXPR_BINARY:
-            return expr_has_move(e->as.binary.left) || expr_has_move(e->as.binary.right);
-        case EXPR_UNARY:  return expr_has_move(e->as.unary.operand);
+            return sema_expr_has_move(e->as.binary.left) || sema_expr_has_move(e->as.binary.right);
+        case EXPR_UNARY:  return sema_expr_has_move(e->as.unary.operand);
         case EXPR_CALL:
-            return expr_has_move(e->as.call.callee) ||
+            return (e->as.call.callee && e->as.call.callee->type == EXPR_VARIABLE &&
+                    strcmp(e->as.call.callee->as.variable.name, "drop") == 0) ||
+                   sema_expr_has_move(e->as.call.callee) ||
                    any_has_move(e->as.call.arguments, e->as.call.arg_count);
         case EXPR_NEW:
             return any_has_move(e->as.new_expr.arguments, e->as.new_expr.arg_count);
@@ -347,11 +347,11 @@ static bool expr_has_move(Expr* e) {
         case EXPR_STATIC_ACCESS:
             return any_has_move(e->as.static_access.arguments, e->as.static_access.arg_count);
         case EXPR_MEMBER_ACCESS:
-            return expr_has_move(e->as.member.object) ||
+            return sema_expr_has_move(e->as.member.object) ||
                    any_has_move(e->as.member.arguments, e->as.member.arg_count);
         case EXPR_INDEX:
-            return expr_has_move(e->as.index.array) || expr_has_move(e->as.index.index);
-        case EXPR_AWAIT: return expr_has_move(e->as.await_expr.expression);
+            return sema_expr_has_move(e->as.index.array) || sema_expr_has_move(e->as.index.index);
+        case EXPR_AWAIT: return sema_expr_has_move(e->as.await_expr.expression);
         case EXPR_ARRAY_LITERAL:
             return any_has_move(e->as.array_literal.elements,
                                 e->as.array_literal.element_count);
@@ -367,34 +367,34 @@ bool sema_stmt_has_move(Stmt* s) {
     if (!s) return false;
     switch (s->type) {
         case STMT_DECLARATION:
-        case STMT_CONST_DECL:   return expr_has_move(s->as.declaration.initializer);
-        case STMT_ASSIGNMENT:   return expr_has_move(s->as.assignment.target) ||
-                                       expr_has_move(s->as.assignment.value);
-        case STMT_PRINT:        return expr_has_move(s->as.print.expression);
-        case STMT_EXPR:         return expr_has_move(s->as.expr_stmt.expression);
-        case STMT_RETURN:       return expr_has_move(s->as.return_stmt.value);
-        case STMT_THROW:        return expr_has_move(s->as.throw_stmt.value);
+        case STMT_CONST_DECL:   return sema_expr_has_move(s->as.declaration.initializer);
+        case STMT_ASSIGNMENT:   return sema_expr_has_move(s->as.assignment.target) ||
+                                       sema_expr_has_move(s->as.assignment.value);
+        case STMT_PRINT:        return sema_expr_has_move(s->as.print.expression);
+        case STMT_EXPR:         return sema_expr_has_move(s->as.expr_stmt.expression);
+        case STMT_RETURN:       return sema_expr_has_move(s->as.return_stmt.value);
+        case STMT_THROW:        return sema_expr_has_move(s->as.throw_stmt.value);
         case STMT_IF:
-            return expr_has_move(s->as.if_stmt.condition) ||
+            return sema_expr_has_move(s->as.if_stmt.condition) ||
                    sema_stmt_has_move(s->as.if_stmt.then_branch) ||
                    sema_stmt_has_move(s->as.if_stmt.else_branch);
         case STMT_WHILE:
-            return expr_has_move(s->as.while_stmt.condition) ||
+            return sema_expr_has_move(s->as.while_stmt.condition) ||
                    sema_stmt_has_move(s->as.while_stmt.body);
         case STMT_FOR:
-            return expr_has_move(s->as.for_stmt.initializer) ||
-                   expr_has_move(s->as.for_stmt.condition) ||
+            return sema_expr_has_move(s->as.for_stmt.initializer) ||
+                   sema_expr_has_move(s->as.for_stmt.condition) ||
                    sema_stmt_has_move(s->as.for_stmt.increment) ||
                    sema_stmt_has_move(s->as.for_stmt.body);
         case STMT_FOR_IN:
-            return expr_has_move(s->as.for_in_stmt.iterable) ||
+            return sema_expr_has_move(s->as.for_in_stmt.iterable) ||
                    sema_stmt_has_move(s->as.for_in_stmt.body);
         case STMT_BLOCK:
             for (int i = 0; i < s->as.block.stmt_count; i++)
                 if (sema_stmt_has_move(s->as.block.statements[i])) return true;
             return false;
         case STMT_MATCH:
-            if (expr_has_move(s->as.match_stmt.subject)) return true;
+            if (sema_expr_has_move(s->as.match_stmt.subject)) return true;
             for (int i = 0; i < s->as.match_stmt.arm_count; i++)
                 if (sema_stmt_has_move(s->as.match_stmt.arms[i].body)) return true;
             return false;
@@ -404,5 +404,33 @@ bool sema_stmt_has_move(Stmt* s) {
             return sema_stmt_has_move(s->as.try_stmt.try_body) ||
                    sema_stmt_has_move(s->as.try_stmt.finally_body);
         default: return false;
+    }
+}
+
+void sema_leave_round(SemanticAnalyzer* analyzer, bool is_break) {
+    SemaLoop* loop = analyzer->memory->loop;
+    const OwnMoveState* now = &analyzer->memory->ownership.move_state;
+    OwnStateSnapshot* out;
+    if (!loop) return;
+    if (is_break) loop->break_count++;
+    else loop->continue_count++;
+    out = is_break ? &loop->breaks : &loop->continues;
+    own_state_merge_union(out, now);
+    /* The variables of the body end here. */
+    for (int i = out->count - 1; i >= 0; i--)
+        if (out->entries[i].scope_depth > loop->scope_depth)
+            out->entries[i] = out->entries[--out->count];
+}
+
+void sema_check_module_moves(SemanticAnalyzer* analyzer, int line, int column) {
+    const OwnMoveState* now = &analyzer->memory->ownership.move_state;
+    if (analyzer->memory->in_main || analyzer->memory->lambda_scope) return;
+    for (int i = 0; i < now->count; i++) {
+        char msg[256];
+        if (!now->entries[i].moved || now->entries[i].scope_depth != 0) continue;
+        snprintf(msg, sizeof(msg), "Module variable '%s' is still moved when the function ends "
+                 "(moved at line %d); give it a new value first",
+                 ((const Symbol*)now->entries[i].sym)->name, now->entries[i].move_line);
+        report_semantic_error(line, column, msg);
     }
 }

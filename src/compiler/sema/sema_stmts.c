@@ -50,6 +50,9 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             "Invalid variable declaration");
         return;
     }
+    if (decl->type == TYPE_CLASS)
+        unsupported_type |= !sema_check_type_name(analyzer, decl->class_name,
+                                                  stmt->line, stmt->column);
     if (unsupported_type) return;
 
     /* Immutable local bindings must be initialized at their declaration.
@@ -459,6 +462,7 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         }
     }
 
+    if (!analyzer->memory->lambda_scope) sema_field_written(analyzer, assign->target);
     sema_validate_assignment_target_mutability(analyzer, stmt);
 }
 
@@ -483,58 +487,87 @@ static void analyze_print_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 }
 
-/* Analyse a loop body with a fixpoint so cross-iteration moves are caught.
- * The move-set lattice is monotone (a variable never becomes un-moved within
- * the analysis), so one priming pass captures every body-carried move into the
- * loop-head state; a second (final) pass from that widened head then reports a
- * cross-iteration reuse exactly once, alongside any genuine single-iteration
- * error. Loops whose body contains no `move` skip straight to a single
- * ordinary pass.
- *
- * The loop may execute zero times, so the exit state is union(entry, body). */
-static void analyze_loop_body_fixpoint(SemanticAnalyzer* analyzer, Stmt* body) {
-    if (!body) return;
+static void free_loop_exits(SemaLoop* loop) {
+    own_state_free(&loop->breaks);
+    own_state_free(&loop->continues);
+}
 
-    bool prev_suppress = analyzer->memory->ownership.suppress_diagnostics;
+/* One round from the state at the head of the loop. Leaves the state in which
+ * the next round would start, and stores the one in which the loop ends. */
+static void analyze_round(SemanticAnalyzer* analyzer, SemaLoop* loop, Expr* condition,
+                          const char* condition_error, const char* fresh, Stmt* body, Stmt* step,
+                          OwnStateSnapshot* exit) {
+    OwnershipChecker* checker = &analyzer->memory->ownership;
+    InitFlagSnap entry_init;
+    const OwnStateSnapshot nothing = { 0 };
+    const bool endless = condition && condition->type == EXPR_LITERAL &&
+                         condition->as.literal.type == TYPE_BOOL &&
+                         condition->as.literal.value.bool_value;
 
-    if (!sema_stmt_has_move(body)) {
-        sema_analyze_stmt(analyzer, body);
-        return;
+    if (condition) {
+        sema_analyze_expr(analyzer, condition);
+        if (condition->data_type != TYPE_ERROR && condition->data_type != TYPE_BOOL)
+            report_type_error(condition->line, condition->column, condition_error);
     }
+    *exit = nothing;
+    if (!endless) own_state_snapshot(checker, exit);
 
-    OwnStateSnapshot entry;
-    own_state_snapshot(&analyzer->memory->ownership, &entry);
-
-    /* Priming pass — silent; widen the loop head with body-carried moves. */
-    analyzer->memory->ownership.suppress_diagnostics = true;
+    /* The body may not run at all, so nothing it assigns is definite. */
+    sema_init_flags_capture(analyzer->symbols, &entry_init);
+    if (fresh) mark_unmoved(checker, fresh);
+    loop->break_count = loop->continue_count = 0;
+    analyzer->memory->loop = loop;
+    analyzer->loop_depth++;
     sema_analyze_stmt(analyzer, body);
-    analyzer->memory->ownership.suppress_diagnostics = prev_suppress;
+    analyzer->loop_depth--;
+    analyzer->memory->loop = loop->outer;
+    sema_init_flags_restore(&entry_init);
 
-    OwnStateSnapshot after_prime;
-    own_state_snapshot(&analyzer->memory->ownership, &after_prime);
+    if (sema_branch_diverges(body)) own_state_restore(checker, &nothing);
+    own_state_merge_union(&checker->move_state, &loop->continues);
+    if (step) sema_analyze_stmt(analyzer, step);
+    own_state_merge_union(exit, &loop->breaks);
+    sema_init_flags_restore(&entry_init);
+    sema_init_flags_free(&entry_init);
+    free_loop_exits(loop);
+}
 
-    OwnStateSnapshot head;
-    own_state_copy(&head, &entry);
-    own_state_merge_union(&head, &after_prime);
-    own_state_free(&after_prime);
+/* `fresh` is a variable that gets a new value in every round.
+ *
+ * Whether a variable is moved at the end of a round depends on its own state
+ * at the start only, so one silent round finds every move that reaches the
+ * next round, and the second one sees all states that can occur. */
+static void analyze_loop(SemanticAnalyzer* analyzer, Expr* condition, const char* condition_error,
+                         const char* fresh, Stmt* body, Stmt* step) {
+    OwnershipChecker* checker = &analyzer->memory->ownership;
+    const bool silent = checker->suppress_diagnostics;
+    SemaLoop loop = { 0 };
+    OwnStateSnapshot exit;
+    bool settled = !sema_expr_has_move(condition) && !sema_stmt_has_move(body) &&
+                   !sema_stmt_has_move(step);
 
-    /* Final pass — diagnostics enabled, from the widened head state. */
-    own_state_restore(&analyzer->memory->ownership, &head);
-    sema_analyze_stmt(analyzer, body);
-
-    OwnStateSnapshot after_final;
-    own_state_snapshot(&analyzer->memory->ownership, &after_final);
-
-    /* Exit state: union(entry, post-body) — the body may not run at all. */
-    OwnStateSnapshot exit_s;
-    own_state_copy(&exit_s, &entry);
-    own_state_merge_union(&exit_s, &after_final);
-    own_state_restore(&analyzer->memory->ownership, &exit_s);
-
-    own_state_free(&after_final);
-    own_state_free(&exit_s);
-    own_state_free(&head);
-    own_state_free(&entry);
+    loop.scope_depth = analyzer->scope_depth;
+    loop.outer = analyzer->memory->loop;
+    if (!settled) {
+        OwnStateSnapshot entry;
+        own_state_snapshot(checker, &entry);
+        checker->suppress_diagnostics = true;
+        analyze_round(analyzer, &loop, condition, condition_error, fresh, body, step, &exit);
+        checker->suppress_diagnostics = silent;
+        own_state_merge_union(&checker->move_state, &entry);
+        /* Nothing new reaches the head: keeps nested silent rounds linear. */
+        settled = silent && own_state_equal(&checker->move_state, &entry);
+        own_state_free(&entry);
+        if (settled) {
+            own_state_restore(checker, &exit);
+            own_state_free(&exit);
+            return;
+        }
+        own_state_free(&exit);
+    }
+    analyze_round(analyzer, &loop, condition, condition_error, fresh, body, step, &exit);
+    own_state_restore(checker, &exit);
+    own_state_free(&exit);
 }
 
 static void analyze_if_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
@@ -651,39 +684,10 @@ static void analyze_for_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         loop_var->is_initialized = true;
     }
 
-    // Analyze condition
-    if (for_stmt->condition) {
-        sema_analyze_expr(analyzer, for_stmt->condition);
-        if (for_stmt->condition->data_type != TYPE_ERROR &&
-            for_stmt->condition->data_type != TYPE_BOOL) {
-            report_type_error(for_stmt->condition->line, for_stmt->condition->column,
-                "Loop condition must be boolean");
-        }
-    }
+    analyze_loop(analyzer, for_stmt->condition, "Loop condition must be boolean", NULL,
+                 for_stmt->body, for_stmt->increment);
 
-    /* A for-loop may execute zero times. Writes that exist only in the
-     * increment or body do not initialize storage after the loop. */
-    InitFlagSnap loop_entry;
-    sema_init_flags_capture(analyzer->symbols, &loop_entry);
-
-    // Analyze increment
-    if (for_stmt->increment) {
-        sema_analyze_stmt(analyzer, for_stmt->increment);
-    }
-
-    // Enter loop - increment loop_depth for break/continue validation
-    analyzer->loop_depth++;
-
-    // Analyze body (fixpoint for cross-iteration move detection)
-    if (for_stmt->body) {
-        analyze_loop_body_fixpoint(analyzer, for_stmt->body);
-    }
-
-    // Exit loop
-    analyzer->loop_depth--;
-    sema_init_flags_restore(&loop_entry);
-    sema_init_flags_free(&loop_entry);
-
+    validate_scope_end(&analyzer->memory->ownership, analyzer->scope_depth);
     exit_scope(analyzer->symbols, &analyzer->scope_depth);
 }
 
@@ -696,30 +700,8 @@ static void analyze_while_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         return;
     }
 
-    sema_analyze_expr(analyzer, while_stmt->condition);
-
-    if (while_stmt->condition->data_type != TYPE_ERROR &&
-        while_stmt->condition->data_type != TYPE_BOOL) {
-        report_type_error(while_stmt->condition->line, while_stmt->condition->column,
-            "While condition must be boolean");
-    }
-
-    /* A while-loop may execute zero times. Restore the entry initialization
-     * state so a write that occurs only in the body is not definite. */
-    InitFlagSnap loop_entry;
-    sema_init_flags_capture(analyzer->symbols, &loop_entry);
-
-    // Enter loop - increment loop_depth for break/continue validation
-    analyzer->loop_depth++;
-
-    if (while_stmt->body) {
-        analyze_loop_body_fixpoint(analyzer, while_stmt->body);
-    }
-
-    // Exit loop
-    analyzer->loop_depth--;
-    sema_init_flags_restore(&loop_entry);
-    sema_init_flags_free(&loop_entry);
+    analyze_loop(analyzer, while_stmt->condition, "While condition must be boolean", NULL,
+                 while_stmt->body, NULL);
 }
 
 static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
@@ -750,14 +732,9 @@ static void analyze_for_in_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         }
     }
 
-    InitFlagSnap loop_entry;
-    sema_init_flags_capture(analyzer->symbols, &loop_entry);
-    analyzer->loop_depth++;
-    if (fi->body) analyze_loop_body_fixpoint(analyzer, fi->body);
-    analyzer->loop_depth--;
-    sema_init_flags_restore(&loop_entry);
-    sema_init_flags_free(&loop_entry);
+    analyze_loop(analyzer, NULL, NULL, fi->var_name, fi->body, NULL);
 
+    validate_scope_end(&analyzer->memory->ownership, analyzer->scope_depth);
     exit_scope(analyzer->symbols, &analyzer->scope_depth);
 }
 
@@ -775,8 +752,12 @@ static void analyze_return_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         return;
     }
 
+    if (ret->value) sema_analyze_expr(analyzer, ret->value);
+    sema_check_module_moves(analyzer, stmt->line, stmt->column);
+    if (!analyzer->memory->lambda_scope)
+        sema_require_constructed(analyzer, stmt->line, stmt->column, "when the constructor returns");
+
     if (ret->value) {
-        sema_analyze_expr(analyzer, ret->value);
 
         if (analyzer->current_lambda_return_type && *analyzer->current_lambda_return_type == TYPE_ERROR) {
             *analyzer->current_lambda_return_type = ret->value->data_type;
@@ -942,6 +923,7 @@ void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                          : "'%s' statement outside of loop", stmt_name);
                 report_semantic_error(stmt->line, stmt->column, msg);
             }
+            sema_leave_round(analyzer, stmt->type == STMT_BREAK);
             break;
         case STMT_CLASS: {
             const bool outer = analyzer->in_template;

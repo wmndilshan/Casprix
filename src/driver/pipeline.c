@@ -464,6 +464,7 @@ parse_program:
                 result = 74; goto done;
             }
 
+            vm->owns_all = true;
             int64_t rc = cvm_run(vm, entry, /*args=*/NULL, /*n_args=*/0);
             int trap = vm->trap_code;
             if (g_config.verbose) {

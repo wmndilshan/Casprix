@@ -49,6 +49,16 @@ bool generics_is_open_param(const char* name);
 char* generics_request(const char* base, TypeInfo* const* args, int arg_count,
                        int line, int column);
 
+/* The first use of a template, with that many arguments, that mentions an open
+ * parameter. It makes no instance, but the number has to be right. */
+typedef struct {
+    char* base;
+    int arg_count;
+    int line, column, file;
+} GenericOpenUse;
+int generics_open_use_count(void);
+const GenericOpenUse* generics_open_use(int index);
+
 /* What the identifier stands for in the instance being parsed, or NULL. */
 const TypeInfo* generics_bound_type(const Token* token);
 

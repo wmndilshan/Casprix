@@ -171,8 +171,9 @@ static IterSource lower_iter_source(MirLowerCtx* ctx, Expr* iterable, DataType e
         MirValueId array = mir_lower_expr(ctx, iterable);
         own_iterated_array(ctx, iterable, array);
         src.length = mir_build_load(&ctx->builder,
-            mir_build_get_field_ptr_typed(&ctx->builder, array, 1,
-                                          mir_type_ptr(ctx->module, i64_ty)), i64_ty);
+            mir_build_checked(&ctx->builder,
+                mir_build_get_field_ptr_typed(&ctx->builder, array, 1,
+                                              mir_type_ptr(ctx->module, i64_ty))), i64_ty);
         src.data = mir_build_get_field_ptr_typed(&ctx->builder, array, 2,
             mir_lower_heap_array_data_ptr_type(ctx, iterable, elem_dt, class_name));
     }
@@ -318,7 +319,10 @@ static MirValueId load_field(MirLowerCtx* ctx, MirValueId object, const FieldSym
 }
 
 static MirValueId load_tag(MirLowerCtx* ctx, MirValueId object, ClassSymbol* type) {
-    return load_field(ctx, object, find_field(type, ENUM_TAG_FIELD));
+    return mir_build_load(&ctx->builder,
+        mir_build_checked(&ctx->builder,
+            mir_lower_class_field(ctx, object, find_field(type, ENUM_TAG_FIELD), NULL)),
+        mir_type_i64(ctx->module));
 }
 
 /* Goes on in a new block if `cond` holds, and to `fail` if not. */
@@ -434,18 +438,20 @@ void mir_lower_match(MirLowerCtx* ctx, Stmt* stmt) {
     for (int i = 0; i < m->arm_count; i++) {
         MatchArm* arm = &m->arms[i];
         /* A wildcard takes what is left. So does the last arm of a match that
-         * covers every value. */
+         * covers every value; but memory can hold an enum that is none of its
+         * variants, and then the payload is not what the arm expects. */
         bool takes_rest = !arm->pattern || (m->is_exhaustive && i + 1 == m->arm_count);
-        MirBlock* next = takes_rest ? NULL
-            : mir_function_add_block(ctx->builder.func, "match.next");
+        bool verify = takes_rest && arm->pattern && type && type->enum_variants;
+        MirBlock* next = takes_rest && !verify ? NULL
+            : mir_function_add_block(ctx->builder.func, verify ? "match.invalid" : "match.next");
         int outer_depth = ctx->arc_scope_depth;
         int outer_vars = ctx->var_map_count;
         int mark = mir_lower_temp_mark(ctx);
 
         if (held) mir_lower_temp_push(ctx, subject);
-        if (!takes_rest && arm->pattern->type == EXPR_VARIABLE) /* binds only inside a variant */
+        if (next && arm->pattern->type == EXPR_VARIABLE) /* binds only inside a variant */
             require(ctx, equals(ctx, subject, arm->pattern), next);
-        else if (!takes_rest)
+        else if (next)
             lower_test(ctx, arm->pattern, subject, tag, next);
         mir_lower_temp_pop_to(ctx, mark);
 
@@ -460,6 +466,10 @@ void mir_lower_match(MirLowerCtx* ctx, Stmt* stmt) {
         mir_lower_arc_scope_pop_to(ctx, outer_depth);
         ctx->var_map_count = outer_vars;
 
+        if (verify) {
+            mir_builder_set_block(&ctx->builder, next);
+            mir_build_unreachable(&ctx->builder, MIR_TRAP_ENUM);
+        }
         if (takes_rest) {
             (void)mir_lower_continue_in(ctx, merge_bb);
             return;
