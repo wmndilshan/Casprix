@@ -176,6 +176,7 @@ MIR_SOURCES = \
     $(SRC_DIR)/compiler/ir/mir_lower_abi.c \
     $(SRC_DIR)/compiler/ir/mir_lower_strbuf.c \
     $(SRC_DIR)/compiler/ir/mir_lower_closure.c \
+    $(SRC_DIR)/compiler/ir/mir_lower_enums.c \
     $(SRC_DIR)/compiler/ir/mir_extern.c \
     $(SRC_DIR)/compiler/ir/mir_lower_exceptions.c \
     $(SRC_DIR)/compiler/ir/mir_lower_globals.c \

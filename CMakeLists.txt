@@ -240,6 +240,7 @@ set(MIR_SOURCES
     src/compiler/ir/mir_lower_abi.c
     src/compiler/ir/mir_lower_strbuf.c
     src/compiler/ir/mir_lower_closure.c
+    src/compiler/ir/mir_lower_enums.c
     src/compiler/ir/mir_extern.c
     src/compiler/ir/mir_opt.c
     src/compiler/ir/mir_arc_opt.c

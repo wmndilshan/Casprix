@@ -12,7 +12,7 @@ program checks, and what neither does. Releasing memory is described in
 | Changing or moving what is borrowed | When compiling |
 | Using an empty reference | When running; the program stops |
 | Index outside an array | When running; the program stops |
-| An enum object that is none of its variants | When running; the program stops |
+| An enum value that is none of its variants | When running; the program stops |
 | A wrong pointer given to or coming from C | Not at all |
 
 A program that stops prints one line on standard error, such as
@@ -121,10 +121,10 @@ Borrows last until the end of the scope, not until the last use. This is not the
 borrow checker of Rust: two variables may refer to the same object and both can
 change it. What is guaranteed is that neither sees freed memory.
 
-## Enum Objects
+## Enum Values
 
-The compiler writes the tag, and no statement can change it. A `match` still compares
-it in the last arm, so that broken memory stops the program with
+The compiler writes the variant into the value, and no statement can change it. A `match`
+still compares it in the last arm, so that broken memory stops the program with
 `invalid enum value` instead of being read as the wrong variant. Enums without
 values are numbers; they come only from variants, or from a C function declared to return
 one. An invalid number from C runs the last arm of a `match` that covers everything.

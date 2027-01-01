@@ -431,6 +431,29 @@ static MirModule* case_layout(const char* class_name, int offset) {
     return module;
 }
 
+/* A number of type `from` that becomes an object pointer. */
+static MirModule* case_bitcast(MirTypeKind from) {
+    MirModule* module = mir_module_create("bitcast");
+    MirType* i64 = mir_type_i64(module);
+    MirType* number = from == MIR_TYPE_U64 ? mir_type_u64(module)
+        : from == MIR_TYPE_I64 ? i64 : mir_type_i32(module);
+    MirType* pointer = mir_type_ptr(module, mir_type_i8(module));
+    MirFunction* func = mir_module_add_function(module, "main", i64, NULL, 0);
+    MirBuilder b;
+    MirValueId value;
+    mir_function_add_block(func, "entry");
+    mir_builder_init(&b, module, func);
+    mir_builder_set_block(&b, func->entry_block);
+    value = mir_build_bitcast(&b, mir_build_const_int(&b, 3, number), pointer);
+    mir_build_arc_release(&b, value); /* does nothing for an odd number */
+    mir_build_ret(&b, mir_build_const_int(&b, 5, i64));
+    return module;
+}
+
+static MirModule* case_number_reference(void) {
+    return case_bitcast(MIR_TYPE_U64);
+}
+
 static void run_named(const char* name, MirModule* (*build)(void),
                       const char* needle, int64_t result, int destroys, int opt) {
     char full[80];
@@ -450,6 +473,7 @@ int main(void) {
         run_named("nested_fields", case_nested_fields, "casprix_native_obj_alloc", 11, 2, opt);
         run_named("cycle", case_cycle, "casprix_native_arc_release", 2, 2, opt);
         run_named("pressure", case_pressure, "casprix_native_obj_alloc", 78, 1, opt);
+        run_named("number_reference", case_number_reference, "casprix_native_arc_release", 5, 0, opt);
         run_named("drop_exec", case_drop, "casprix_native_arc_release", 13, 1, opt);
     }
     CHECK(expect_reject("hidden", case_layout("$var", 16)));
@@ -457,6 +481,8 @@ int main(void) {
     CHECK(expect_reject("payload_outside", case_layout("Option.Some", 24)));
     CHECK(expect_reject("payload_unaligned", case_layout("Option.Some", 12)));
     CHECK(expect_reject("payload_negative", case_layout("Option.Some", -8)));
+    CHECK(expect_reject("bitcast_i32", case_bitcast(MIR_TYPE_I32)));
+    CHECK(expect_reject("bitcast_i64", case_bitcast(MIR_TYPE_I64)));
     {
         MirModule* variant = case_layout("Option.Some", 16);
         CHECK(mir_backend_caps_validate(variant, MIR_CAP_MIR_X86_64_DIRECT, stderr));

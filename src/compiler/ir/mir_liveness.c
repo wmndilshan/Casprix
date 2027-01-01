@@ -90,6 +90,7 @@ static bool collect_inst(MirInst* inst, uint64_t* use, uint64_t* def, uint32_t w
         case MIR_OBJ_ALLOC:
         case MIR_CONST_NULL:
             break;
+        case MIR_BITCAST:
         case MIR_ZEXT:
         case MIR_SEXT:
         case MIR_TRUNC:

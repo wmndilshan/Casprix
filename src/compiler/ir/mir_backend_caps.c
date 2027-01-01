@@ -105,7 +105,7 @@ static bool opcode_supported_mir_x86_64_direct(MirOpcode op) {
         case MIR_BAND: case MIR_BOR: case MIR_BXOR: case MIR_BNOT:
         case MIR_LOGIC_NOT:
         case MIR_SHL: case MIR_SHR: case MIR_USHR:
-        case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
+        case MIR_BITCAST: case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
         case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT: case MIR_CMP_LE:
         case MIR_CMP_GT: case MIR_CMP_GE:
         case MIR_BR: case MIR_CONDBR: case MIR_PHI:
@@ -305,6 +305,7 @@ static bool direct_class_object(MirFunction* func, MirValueId id, unsigned char*
         case MIR_LOAD:
         case MIR_CALL:
         case MIR_CALL_INDIRECT:
+        case MIR_BITCAST: /* a small enum value, see mir_lower_enums.c */
             seen[id] = 2;
             return true;
         case MIR_COPY:
@@ -666,7 +667,9 @@ static int direct_ptr_class(MirFunction* func, MirValueId id, unsigned char* sta
                 : (def->opcode == MIR_GET_FIELD_PTR || def->opcode == MIR_GET_ELEM_PTR)
                     ? def->as.gep.base
                     : def->as.transfer.source;
-            int cls = direct_ptr_class(func, src, state);
+            /* A number that became a pointer is the address of nothing here. */
+            int cls = mir_type_is_integer(mir_function_value_type(func, src))
+                ? 2 : direct_ptr_class(func, src, state);
             state[id] = (unsigned char)cls;
             return cls;
         }
@@ -1101,6 +1104,10 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                     return direct_fail(diag, inst, "logical negation of a non-boolean");
                 }
                 break;
+            case MIR_BITCAST:
+                operands[0] = inst->as.unary.operand;
+                operand_count = 1;
+                break;
             case MIR_NEG: case MIR_BNOT:
             case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
                 operands[0] = inst->as.unary.operand;
@@ -1464,8 +1471,17 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                     return direct_fail(diag, inst, "unary integer operand type mismatch");
                 }
                 break;
+            case MIR_BITCAST:
+                if (!(direct_class_pointer(lhs_type) && result_type->kind == MIR_TYPE_U64) &&
+                    !(lhs_type && lhs_type->kind == MIR_TYPE_U64 &&
+                      direct_class_pointer(result_type))) {
+                    free(defined);
+                    return direct_fail(diag, inst, "bit cast between other types than u64 and pointer");
+                }
+                break;
             case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC: {
-                unsigned src_width = direct_int_width(lhs_type);
+                unsigned src_width = lhs_type && lhs_type->kind == MIR_TYPE_BOOL &&
+                    inst->opcode == MIR_ZEXT ? 8 : direct_int_width(lhs_type);
                 unsigned dst_width = direct_int_width(result_type);
                 if (!src_width || !dst_width) {
                     free(defined);
@@ -1569,7 +1585,7 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
             switch (inst->opcode) {
                 case MIR_COPY: case MIR_MOVE: case MIR_BORROW: case MIR_BORROW_MUT:
                 case MIR_NEG: case MIR_BNOT: case MIR_LOGIC_NOT:
-                case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
+                case MIR_BITCAST: case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
                 case MIR_CONDBR: case MIR_RET:
                 case MIR_ARC_RETAIN: case MIR_ARC_RELEASE:
                     uses[0] = (inst->opcode == MIR_COPY || inst->opcode == MIR_MOVE ||

@@ -66,6 +66,12 @@ function(managed_check_run cell tag expect)
        NOT STEP_ERR MATCHES "CVM_ARC_STATS live_objects=0 .*unreclaimed=0")
         message(FATAL_ERROR "${cell} reported no clean statistics\n${STEP_REPORT}")
     endif()
+    # A native program that never makes an object prints no statistics.
+    if(DEFINED MANAGED_ALLOCATIONS AND
+       (STEP_ERR MATCHES "${tag}" OR NOT MANAGED_ALLOCATIONS EQUAL 0) AND
+       NOT STEP_ERR MATCHES "${tag} [^\n]*allocations=${MANAGED_ALLOCATIONS}[^0-9]")
+        message(FATAL_ERROR "${cell} did not make ${MANAGED_ALLOCATIONS} objects\n${STEP_REPORT}")
+    endif()
     if(STEP_ERR MATCHES "LeakSanitizer|detected memory leaks|AddressSanitizer")
         message(FATAL_ERROR "${cell} reported a sanitizer error\n${STEP_REPORT}")
     endif()

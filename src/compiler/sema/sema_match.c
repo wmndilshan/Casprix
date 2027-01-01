@@ -224,7 +224,7 @@ static void check_pattern(SemanticAnalyzer* analyzer, Expr* pattern, const TypeI
                           "Match pattern belongs to a different enum type");
         return;
     }
-    variant = sema_variant_class(analyzer, cls, named.name);
+    variant = lookup_variant(analyzer->symbols, cls, named.name);
     if (!variant) {
         match_error(pattern, "'%s' is not a variant of enum '%s'", named.name, cls->name);
         return;
@@ -369,7 +369,7 @@ static bool useful(SemanticAnalyzer* analyzer, const Row* rows, int row_count,
     if (named && cls && cls->has_payloads) {
         for (int i = 0; i < cls->enum_variant_count; i++)
             if (useful_for(analyzer, rows, row_count, types, columns, wanted,
-                           sema_variant_class(analyzer, cls, cls->enum_variants[i]), NULL, NULL))
+                           lookup_variant(analyzer->symbols, cls, cls->enum_variants[i]), NULL, NULL))
                 return true;
         return false;
     }
@@ -426,7 +426,7 @@ static void check_coverage(SemanticAnalyzer* analyzer, Stmt* stmt) {
         for (int i = 0; i < cls->enum_variant_count; i++) {
             Expr value;
             const ClassSymbol* variant = cls->has_payloads
-                ? sema_variant_class(analyzer, cls, cls->enum_variants[i]) : NULL;
+                ? lookup_variant(analyzer->symbols, cls, cls->enum_variants[i]) : NULL;
             memset(&value, 0, sizeof(value));
             value.type = EXPR_LITERAL;
             value.as.literal.type = TYPE_I64;
@@ -607,10 +607,10 @@ static bool result_variants(SemanticAnalyzer* analyzer, const ClassSymbol* type,
                             ClassSymbol** success, ClassSymbol** failure) {
     bool is_result;
     if (!type || !type->has_payloads || type->enum_variant_count != 2) return false;
-    *success = sema_variant_class(analyzer, type, "Ok");
+    *success = lookup_variant(analyzer->symbols, type, "Ok");
     is_result = *success != NULL;
-    if (!is_result) *success = sema_variant_class(analyzer, type, "Some");
-    *failure = sema_variant_class(analyzer, type, is_result ? "Err" : "None");
+    if (!is_result) *success = lookup_variant(analyzer->symbols, type, "Some");
+    *failure = lookup_variant(analyzer->symbols, type, is_result ? "Err" : "None");
     return *success && *failure && (*success)->field_count == 1 &&
            (*failure)->field_count == (is_result ? 1 : 0);
 }

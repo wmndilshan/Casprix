@@ -301,17 +301,31 @@ static bool emit_divmod(DirectEmit* em, MirInst* inst) {
     return emit_store_normalized(em, inst->result, type);
 }
 
+/* The count of a shift if the same block says that it is a constant, or -1. */
+static int64_t constant_count(const MirInst* shift) {
+    for (const MirInst* def = shift->prev; def; def = def->prev)
+        if (def->result == shift->as.binary.rhs)
+            return def->opcode == MIR_CONST_INT ? def->as.imm_i64 : -1;
+    return -1;
+}
+
 static bool emit_shift(DirectEmit* em, MirFunction* func, MirInst* inst) {
     MirType* type = inst->type;
     MirType* count_type = mir_function_value_type(func, inst->as.binary.rhs);
     unsigned width = integer_width(type);
     bool count_signed = count_type && integer_width(count_type) &&
                         !mir_type_is_unsigned(count_type);
-    unsigned id = em->seq++;
+    const int64_t count = constant_count(inst);
+    unsigned id;
     const char* mnemonic = "shl";
     if (!width) return false;
     if (inst->opcode == MIR_SHR) mnemonic = "sar";
     else if (inst->opcode == MIR_USHR) mnemonic = "shr";
+    if (count >= 0 && count < (int64_t)width)
+        return emit_load(em->out, "rax", inst->as.binary.lhs) &&
+               fprintf(em->out, "    %s rax, %d\n", mnemonic, (int)count) >= 0 &&
+               emit_store_normalized(em, inst->result, type);
+    id = em->seq++;
     if (!emit_load(em->out, "r10", inst->as.binary.lhs)) return false;
     if (!emit_load(em->out, "r11", inst->as.binary.rhs)) return false;
     if (count_signed) {
@@ -332,7 +346,7 @@ static bool emit_shift(DirectEmit* em, MirFunction* func, MirInst* inst) {
 
 static bool emit_convert(DirectEmit* em, MirFunction* func, MirInst* inst) {
     MirType* src = mir_function_value_type(func, inst->as.unary.operand);
-    unsigned src_width = integer_width(src);
+    unsigned src_width = src && src->kind == MIR_TYPE_BOOL ? 8 : integer_width(src);
     if (!src_width || !inst->type) return false;
     if (!emit_load(em->out, "rax", inst->as.unary.operand)) return false;
     if (inst->opcode == MIR_ZEXT) {
@@ -517,6 +531,9 @@ static bool emit_instruction(DirectEmit* em, MirFunction* func, MirInst* inst) {
             return emit_divmod(em, inst);
         case MIR_SHL: case MIR_SHR: case MIR_USHR:
             return emit_shift(em, func, inst);
+        case MIR_BITCAST:
+            return emit_load(em->out, "rax", inst->as.unary.operand) &&
+                   emit_store_id(em->out, inst->result);
         case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
             return emit_convert(em, func, inst);
         case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_CMP_LT:

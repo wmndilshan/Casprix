@@ -91,8 +91,8 @@ bool mir_lower_expr_heap_array_elem_type(MirLowerCtx* ctx, Expr* expr, DataType*
 MirType* mir_lower_elem_ptr_type(MirLowerCtx* ctx, DataType elem_dt, const char* class_name) {
     if (mir_lower_scalar_elem_type(elem_dt))
         return mir_type_ptr(ctx->module, mir_lower_type(ctx, elem_dt));
-    if (elem_dt == TYPE_CLASS && mir_lower_is_enum(ctx, class_name))
-        return mir_type_ptr(ctx->module, mir_type_i64(ctx->module));
+    if (elem_dt == TYPE_CLASS && mir_lower_enum_type(ctx, class_name))
+        return mir_type_ptr(ctx->module, mir_lower_enum_type(ctx, class_name));
     /* Say that managed elements are pointers. The array may come from anywhere,
      * so a backend cannot find the stride by looking for its allocation. */
     if (mir_lower_type_is_arc_class(ctx, elem_dt, NULL))
@@ -409,7 +409,7 @@ MirValueId mir_lower_array_literal(MirLowerCtx* ctx, Expr* expr) {
     MirType* elem_mir_ty = (!is_managed && mir_lower_scalar_elem_type(elem_dt))
         ? mir_lower_type(ctx, elem_dt)
         : (!is_managed && elem_dt == TYPE_CLASS && count > 0)
-            ? mir_type_i64(ctx->module) /* enum values */
+            ? mir_lower_enum_type(ctx, array->elements[0]->class_name)
             : mir_type_i8(ctx->module);
     MirType* data_ptr_ty = mir_type_ptr(ctx->module, elem_mir_ty);
     /* Offset 0: runtime metadata pointer.

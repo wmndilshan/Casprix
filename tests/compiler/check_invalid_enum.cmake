@@ -1,15 +1,21 @@
-# An enum object whose tag names no variant, which only broken memory can
-# produce. The test spoils the tag in the generated code: the `match` must then
+# An enum value that names no variant, which only broken memory can produce: an
+# object with a wrong tag, and a number with a wrong variant in its low byte.
+# The test spoils it in the generated code: the `match` must then
 # stop the program instead of running its last arm. test_memory_safety does the
 # same for the interpreter.
 include("${CMAKE_CURRENT_LIST_DIR}/test_step.cmake")
 set(WORKING_DIRECTORY "${SOURCE_ROOT}")
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
-set(source "${OUTPUT_DIR}/tag.cpx")
-file(WRITE "${source}" "enum E { A, B, C, D, F, G, H(int) }
-func use(e: E) -> int { return match e { A => 1, B => 2, C => 3, D => 4, F => 5, G => 6, H(x) => x } }
+foreach(form IN ITEMS object number)
+    set(type i64)
+    if(form STREQUAL "number")
+        set(type int)
+    endif()
+    file(WRITE "${OUTPUT_DIR}/${form}.cpx" "enum E { A, B, C, D, F, G, H(${type}) }
+func use(e: E) -> int { return match e { A => 1, B => 2, C => 3, D => 4, F => 5, G => 6, H(x) => x as int } }
 func main() -> int { return use(E.H(42)) }
 ")
+endforeach()
 separate_arguments(sanitizers NATIVE_COMMAND "${SANITIZER_FLAGS}")
 set(nasm_format elf64)
 set(link_flags -no-pie -lm -lpthread)
@@ -24,26 +30,45 @@ function(must_run what expect)
     endif()
 endfunction()
 
+foreach(form IN ITEMS object number)
 foreach(level IN ITEMS 0 2)
     foreach(kind IN ITEMS c asm)
-        set(base "${OUTPUT_DIR}/tag_${kind}${level}")
+        set(source "${OUTPUT_DIR}/${form}.cpx")
+        set(valid 12) # the tag of variant 6; there is no variant 7
+        set(invalid 14)
+        if(form STREQUAL "number")
+            set(valid 13)
+            set(invalid 15)
+            if(level EQUAL 2) # folded with its payload, 42
+                set(valid 10765)
+                set(invalid 10767)
+            endif()
+        endif()
+        set(base "${OUTPUT_DIR}/${form}_${kind}${level}")
         if(kind STREQUAL "c")
             set(generated "${base}.c")
             set(main "main(void) {")
-            set(tag "INT64_C(6)")
-            set(wrong "INT64_C(99)")
+            set(tag "UINT64_C(${valid})")
+            set(wrong "UINT64_C(${invalid})")
             test_step(60 "${CASPRIX_EXE}" --emit-c --opt-level=${level} -o "${base}" "${source}")
         else()
             set(generated "${base}.asm")
             set(main "\nmain:")
-            set(tag "0x0000000000000006")
-            set(wrong "0x0000000000000063")
+            math(EXPR tag "${valid}" OUTPUT_FORMAT HEXADECIMAL)
+            math(EXPR wrong "${invalid}" OUTPUT_FORMAT HEXADECIMAL)
+            foreach(which IN ITEMS tag wrong)
+                string(SUBSTRING "${${which}}" 2 -1 digits)
+                string(LENGTH "${digits}" length)
+                math(EXPR length "16 - ${length}")
+                string(REPEAT "0" ${length} zeros)
+                set(${which} "0x${zeros}${digits}")
+            endforeach()
             test_step(60 "${CASPRIX_EXE}" --mir-native-direct --keep-asm --opt-level=${level}
                 -o "${base}" "${source}")
         endif()
         must_run("${kind} O${level} compile" 0)
         file(READ "${generated}" text)
-        # The first such number in main is the tag of the new object.
+        # The first such number in main makes the value.
         string(FIND "${text}" "${main}" start)
         string(SUBSTRING "${text}" ${start} -1 text_of_main)
         string(FIND "${text_of_main}" "${tag}" at)
@@ -78,4 +103,5 @@ foreach(level IN ITEMS 0 2)
             endif()
         endforeach()
     endforeach()
+endforeach()
 endforeach()

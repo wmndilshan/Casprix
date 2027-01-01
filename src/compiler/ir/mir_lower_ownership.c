@@ -12,12 +12,6 @@
 #include "mir_lower_internal.h"
 #include <stdlib.h>
 
-bool mir_lower_is_enum(MirLowerCtx* ctx, const char* type_name) {
-    ClassSymbol* type = type_name && ctx->symtable
-        ? lookup_class(ctx->symtable, type_name) : NULL;
-    return type && type->is_enum;
-}
-
 bool mir_lower_type_is_arc_class(MirLowerCtx* ctx, DataType dt,
                                  const char* class_name) {
     /* Heap arrays and classes/strings are ARC-managed slots.
@@ -26,7 +20,7 @@ bool mir_lower_type_is_arc_class(MirLowerCtx* ctx, DataType dt,
     if (dt != TYPE_CLASS && dt != TYPE_STRING && dt != TYPE_STRBUF &&
         dt != TYPE_ARRAY && dt != TYPE_FUNC)
         return false;
-    return dt != TYPE_CLASS || !mir_lower_is_enum(ctx, class_name);
+    return dt != TYPE_CLASS || !mir_lower_enum_type(ctx, class_name);
 }
 
 void mir_lower_own_slot(MirLowerCtx* ctx, MirValueId alloca_id) {

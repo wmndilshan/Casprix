@@ -694,6 +694,8 @@ void       mir_phi_add_edge(MirInst* phi_inst, MirBlock* block, MirValueId value
 
 /* Type conversion */
 MirValueId mir_build_cast(MirBuilder* b, MirValueId val, MirType* target);
+/* The same 64 bits as a pointer or an unsigned number. */
+MirValueId mir_build_bitcast(MirBuilder* b, MirValueId val, MirType* target);
 MirValueId mir_build_zext(MirBuilder* b, MirValueId val, MirType* target);
 MirValueId mir_build_sext(MirBuilder* b, MirValueId val, MirType* target);
 MirValueId mir_build_trunc(MirBuilder* b, MirValueId val, MirType* target);

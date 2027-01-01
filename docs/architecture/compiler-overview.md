@@ -82,6 +82,7 @@ src/
       mir_lower_globals.c     Module variables and static class fields
       mir_lower_arrays.c      Arrays, slices and element access
       mir_lower_control.c     Branches, loops, match
+      mir_lower_enums.c       How values of enums with payloads are stored
       mir_lower_abi.c         Parameter, argument and result conventions
       mir_lower_closure.c     Function values, captures, indirect calls
       mir_lower_strbuf.c      strbuf constructors and methods

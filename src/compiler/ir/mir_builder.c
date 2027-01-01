@@ -477,6 +477,9 @@ static MirValueId build_convert(MirBuilder* b, MirOpcode op,
 MirValueId mir_build_cast(MirBuilder* b, MirValueId val, MirType* target) {
     return build_convert(b, MIR_CAST, val, target);
 }
+MirValueId mir_build_bitcast(MirBuilder* b, MirValueId val, MirType* target) {
+    return build_convert(b, MIR_BITCAST, val, target);
+}
 MirValueId mir_build_zext(MirBuilder* b, MirValueId val, MirType* target) {
     return build_convert(b, MIR_ZEXT, val, target);
 }

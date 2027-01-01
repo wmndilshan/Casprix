@@ -66,6 +66,11 @@ static bool find_origins(MirFunction* func, Origins* o) {
     return true;
 }
 
+/* A small enum value in the type of a reference; see mir_lower_enums.c. */
+static bool is_number(const Origins* o, MirValueId value) {
+    return o->defs[value] && o->defs[value]->opcode == MIR_BITCAST;
+}
+
 /* A value that holds no reference to anything, so it is in no cycle. */
 static bool refers_to_nothing(const Origins* o, MirValueId value) {
     const MirInst* def = o->defs[value];
@@ -75,6 +80,7 @@ static bool refers_to_nothing(const Origins* o, MirValueId value) {
         return true;
     if (!def) return false;
     return def->opcode == MIR_CONST_NULL || def->opcode == MIR_CONST_STRING ||
+           is_number(o, value) ||
            (def->opcode == MIR_OBJ_ALLOC &&
             (def->as.obj_alloc.alloc_kind == MIR_ALLOC_CLASS ||
              def->as.obj_alloc.alloc_kind == MIR_ALLOC_ARRAY) &&
@@ -121,6 +127,12 @@ int mir_pass_arc_elision(MirFunction* func) {
     for (MirBlock* bb = func->block_list; bb; bb = bb->next_block) {
         for (MirInst* retain = bb->first; retain; retain = retain->next) {
             MirInst* release;
+            if ((retain->opcode == MIR_ARC_RETAIN || retain->opcode == MIR_ARC_RELEASE) &&
+                is_number(&origins, retain->as.refop.ptr)) {
+                erase(retain);
+                changes++;
+                continue;
+            }
             if (retain->opcode != MIR_ARC_RETAIN) continue;
             release = matching_release(&origins, retain);
             if (!release) continue;

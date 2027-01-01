@@ -155,6 +155,33 @@ static void test_deep_chain_iterative(void) {
     printf("PASS deep 10,000-node cycle collected iteratively\n");
 }
 
+/* Managed places can hold small enum values, which are odd numbers and not
+ * addresses (arc_is_object). They take part in a cycle here. */
+static void test_numbers_in_managed_places(void) {
+    void* const some = (void*)(uintptr_t)0xffffffff01u;
+    void* const none = (void*)(uintptr_t)3;
+    const int offsets[2] = { 8, 16 };
+    void* arr = casprix_native_array_alloc(3, 8, 1);
+    void* node = casprix_native_obj_alloc(24, 2, offsets, "Node");
+    const int before = casprix_native_live_objects();
+    assert(!arc_is_object(some) && !arc_is_object(none) && !arc_is_object(NULL));
+    assert(arc_is_object(arr) && arc_is_object(node));
+    casprix_native_arc_retain(some);
+    casprix_native_arc_release(some);
+    store_elem(arr, 0, some);
+    store_elem(arr, 1, node);
+    store_elem(arr, 2, none);
+    store_field(node, 8, none);
+    store_field(node, 16, arr);
+    store_elem(arr, 0, none); /* number over number */
+    casprix_native_arc_release(node);
+    (void)casprix_native_collect_cycles();
+    assert(casprix_native_live_objects() == before);
+    casprix_native_arc_release(arr);
+    (void)casprix_native_collect_cycles();
+    assert(casprix_native_live_objects() == before - 2);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {
         if (strcmp(argv[1], "oob_pos") == 0) {
@@ -183,5 +210,6 @@ int main(int argc, char** argv) {
     test_managed_lengths_and_cycles();
     test_shared_refs();
     test_deep_chain_iterative();
+    test_numbers_in_managed_places();
     return 0;
 }

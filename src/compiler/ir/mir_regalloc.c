@@ -125,7 +125,7 @@ static void extend_inst_uses(Interval* iv, uint32_t n, MirInst* inst, int pos) {
             extend_use(iv, n, inst->as.binary.rhs, pos);
             break;
         case MIR_NEG: case MIR_BNOT: case MIR_LOGIC_NOT:
-        case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
+        case MIR_BITCAST: case MIR_ZEXT: case MIR_SEXT: case MIR_TRUNC:
             extend_use(iv, n, inst->as.unary.operand, pos);
             break;
         default:

@@ -18,17 +18,6 @@ static void enum_error(const Stmt* stmt, const char* format, const char* a, cons
     report_semantic_error(stmt->line, stmt->column, msg);
 }
 
-ClassSymbol* sema_variant_class(SemanticAnalyzer* analyzer, const ClassSymbol* type,
-                                const char* variant) {
-    size_t length = strlen(type->name) + strlen(variant) + 2;
-    char* name = ALLOCATE(char, length);
-    ClassSymbol* cls;
-    snprintf(name, length, "%s.%s", type->name, variant);
-    cls = lookup_class(analyzer->symbols, name);
-    free(name);
-    return cls;
-}
-
 /* The class "Enum.Variant". */
 static void register_variant(SemanticAnalyzer* analyzer, const ClassSymbol* type,
                              const EnumVariant* variant, int index) {
@@ -181,7 +170,7 @@ bool sema_check_variant_arity(const Expr* expr, const ClassSymbol* variant, int 
 /* Enum.Variant(values) for an enum with payloads. */
 void sema_analyze_variant_access(SemanticAnalyzer* analyzer, Expr* expr, ClassSymbol* type) {
     StaticAccessExpr access = expr->as.static_access;
-    ClassSymbol* variant = sema_variant_class(analyzer, type, access.member_name);
+    ClassSymbol* variant = lookup_variant(analyzer->symbols, type, access.member_name);
     char msg[320];
     if (!variant) {
         bool is_template = type->field_count == 0; /* no tag */
