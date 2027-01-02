@@ -122,14 +122,15 @@ static bool add_sizes(size_t lhs, size_t rhs, size_t* out) {
     return true;
 }
 
-static inline ArcHeader* get_header(void* obj) {
+static inline ArcHeader* get_header(const void* obj) {
     assert(obj != NULL);
-    return ARC_OBJ_TO_HEADER(obj);
+    if (((uintptr_t)obj & (sizeof(ArcHeader*) - 1)) != 0)
+        arc_abort_count_error("not the address of an object");
+    return ARC_OBJ_TO_HEADER((void*)obj);
 }
 
 static inline const ArcHeader* get_header_const(const void* obj) {
-    assert(obj != NULL);
-    return ARC_OBJ_TO_HEADER((void*)obj);
+    return get_header(obj);
 }
 
 static bool arc_header_is_deallocating(const ArcHeader* header) {
@@ -258,7 +259,7 @@ static bool arc_release_impl(void* obj) {
     ArcHeader* header;
     int32_t current;
 
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return false;
     }
 
@@ -385,8 +386,8 @@ void* arc_alloc_full_aligned(size_t size, size_t alignment,
 void* arc_retain(void* obj) {
     ArcHeader* header;
 
-    if (!arc_is_object(obj)) {
-        return obj;
+    if (!obj) {
+        return NULL;
     }
 
     header = get_header(obj);
@@ -404,7 +405,7 @@ void* arc_retain(void* obj) {
 }
 
 void arc_release(void* obj) {
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return;
     }
 
@@ -413,7 +414,7 @@ void arc_release(void* obj) {
 }
 
 bool arc_release_survived(void* obj) {
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return false;
     }
 
@@ -424,7 +425,7 @@ bool arc_release_survived(void* obj) {
 int32_t arc_strong_count(const void* obj) {
     const ArcHeader* header;
 
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return 0;
     }
 
@@ -438,7 +439,7 @@ ArcWeak arc_weak_create(void* obj) {
     ArcWeak weak = { NULL };
     ArcHeader* header;
 
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return weak;
     }
 
@@ -515,28 +516,28 @@ bool arc_weak_is_alive(ArcWeak weak) {
 // --- Object Info ---
 
 ArcHeader* arc_get_header(void* obj) {
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return NULL;
     }
     return get_header(obj);
 }
 
 const ArcHeader* arc_get_header_const(const void* obj) {
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return NULL;
     }
     return get_header_const(obj);
 }
 
 bool arc_is_deallocating(const void* obj) {
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return false;
     }
     return arc_header_is_deallocating(get_header_const(obj));
 }
 
 bool arc_is_cycle_finalizing(const void* obj) {
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return false;
     }
     return (get_header_const(obj)->flags & ARC_FLAG_CYCLE_FINALIZE) != 0;
@@ -544,21 +545,21 @@ bool arc_is_cycle_finalizing(const void* obj) {
 
 void arc_set_cycle_clear(void* obj, arc_cycle_clear_fn clear_fn) {
     ArcHeader* header;
-    if (!arc_is_object(obj)) return;
+    if (!obj) return;
     header = get_header(obj);
     if (!header) return;
     header->cycle_clear = clear_fn;
 }
 
 bool arc_is_moved(const void* obj) {
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return false;
     }
     return (arc_atomic_load_u32(&get_header_const(obj)->flags) & ARC_FLAG_MOVED) != 0;
 }
 
 void arc_mark_moved(void* obj) {
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return;
     }
     arc_atomic_fetch_or_u32(&get_header(obj)->flags, ARC_FLAG_MOVED);
@@ -567,7 +568,7 @@ void arc_mark_moved(void* obj) {
 void arc_mark_acyclic(void* obj) {
     ArcHeader* header;
 
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return;
     }
 
@@ -577,7 +578,7 @@ void arc_mark_acyclic(void* obj) {
 }
 
 size_t arc_allocation_alignment(const void* obj) {
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return 0;
     }
     return get_header_const(obj)->alignment;
@@ -586,7 +587,7 @@ size_t arc_allocation_alignment(const void* obj) {
 bool arc_cycle_collect(void* obj) {
     ArcHeader* header;
 
-    if (!arc_is_object(obj)) {
+    if (!obj) {
         return false;
     }
 

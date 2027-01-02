@@ -82,8 +82,8 @@ static void native_array_scan(void* obj, void (*visit)(void* field_ptr)) {
     if (!info || !info->managed_elems) return;
     len = array_length_of(obj);
     for (int64_t i = 0; i < len; i++) {
-        void* child = *(void**)((char*)obj + 16 + (size_t)i * sizeof(void*));
-        if (arc_is_object(child)) visit(child);
+        void* child = arc_object(*(void**)((char*)obj + 16 + (size_t)i * sizeof(void*)));
+        if (child) visit(child);
     }
 }
 
@@ -97,9 +97,9 @@ static void native_array_cycle_clear(void* obj,
     len = array_length_of(obj);
     for (int64_t i = 0; i < len; i++) {
         void** slot = (void**)((char*)obj + 16 + (size_t)i * sizeof(void*));
-        void* child = *slot;
+        void* child = arc_object(*slot);
         *slot = NULL;
-        if (!arc_is_object(child)) continue;
+        if (!child) continue;
         casprix_cycle_clear_managed_child(child, collect_white_child);
     }
 }
@@ -119,9 +119,9 @@ static void native_array_dtor(void* obj) {
         MemoryManager* mm = casprix_native_mm();
         for (int64_t i = 0; i < len; i++) {
             void** slot = (void**)((char*)obj + 16 + (size_t)i * sizeof(void*));
-            void* child = *slot;
+            void* child = arc_object(*slot);
             *slot = NULL;
-            if (!arc_is_object(child)) continue;
+            if (!child) continue;
             mem_arc_release(mm, child);
         }
     }

@@ -70,8 +70,10 @@ struct ClassSymbol {
     char** enum_variants;
     int enum_variant_count;
     /* Chosen by mir_lower_enums.c for enums with payloads and their variants. */
-    enum { ENUM_STORAGE_UNKNOWN, ENUM_STORAGE_OBJECT, ENUM_STORAGE_WORD } storage;
+    enum { ENUM_STORAGE_UNKNOWN, ENUM_STORAGE_OBJECT, ENUM_STORAGE_WORD,
+           ENUM_STORAGE_TAGGED } storage;
     int word_bits;     // Bits in use if the enum is ENUM_STORAGE_WORD
+    int reference_tag; // Bits beside the address if the variant is ENUM_STORAGE_TAGGED
     bool is_template;  // Declared with type parameters: only its instances are types
     const char* template_name; // `Option` for an instance of Option<T>; borrowed from the AST
 };

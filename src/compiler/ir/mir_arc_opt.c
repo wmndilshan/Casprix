@@ -66,9 +66,15 @@ static bool find_origins(MirFunction* func, Origins* o) {
     return true;
 }
 
-/* A small enum value in the type of a reference; see mir_lower_enums.c. */
+/* A small enum value in the type of a reference, which is odd. One that carries an
+ * address is not; see mir_lower_enums.c. */
 static bool is_number(const Origins* o, MirValueId value) {
-    return o->defs[value] && o->defs[value]->opcode == MIR_BITCAST;
+    const MirInst* def = o->defs[value];
+    if (!def) return false;
+    if (def->opcode == MIR_CONST_INT) return (def->as.imm_i64 & 1) != 0;
+    if (def->opcode == MIR_BITCAST) return is_number(o, def->as.unary.operand);
+    return def->opcode == MIR_BOR &&
+           (is_number(o, def->as.binary.lhs) || is_number(o, def->as.binary.rhs));
 }
 
 /* A value that holds no reference to anything, so it is in no cycle. */

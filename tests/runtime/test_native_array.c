@@ -14,6 +14,7 @@
 
 #include <assert.h>
 #include <stdint.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,7 +157,7 @@ static void test_deep_chain_iterative(void) {
 }
 
 /* Managed places can hold small enum values, which are odd numbers and not
- * addresses (arc_is_object). They take part in a cycle here. */
+ * addresses (arc_object). They take part in a cycle here. */
 static void test_numbers_in_managed_places(void) {
     void* const some = (void*)(uintptr_t)0xffffffff01u;
     void* const none = (void*)(uintptr_t)3;
@@ -164,8 +165,8 @@ static void test_numbers_in_managed_places(void) {
     void* arr = casprix_native_array_alloc(3, 8, 1);
     void* node = casprix_native_obj_alloc(24, 2, offsets, "Node");
     const int before = casprix_native_live_objects();
-    assert(!arc_is_object(some) && !arc_is_object(none) && !arc_is_object(NULL));
-    assert(arc_is_object(arr) && arc_is_object(node));
+    assert(!arc_object(some) && !arc_object(none) && !arc_object(NULL));
+    assert(arc_object(arr) == arr && arc_object(node) == node);
     casprix_native_arc_retain(some);
     casprix_native_arc_release(some);
     store_elem(arr, 0, some);
@@ -180,6 +181,42 @@ static void test_numbers_in_managed_places(void) {
     casprix_native_arc_release(arr);
     (void)casprix_native_collect_cycles();
     assert(casprix_native_live_objects() == before - 2);
+}
+
+static void* tagged(void* obj, unsigned tag) {
+    return (void*)((uintptr_t)obj | tag);
+}
+
+/* References that carry a variant count, are scanned and keep their object like plain
+ * ones. All of them mean the same object. */
+static void test_tagged_references(void) {
+    const int offsets[2] = { 8, 16 };
+    const int before = casprix_native_live_objects();
+    void* node = casprix_native_obj_alloc(24, 2, offsets, "Node");
+    void* arr = casprix_native_array_alloc(3, 8, 1);
+    ArcWeak weak;
+    for (unsigned tag = 2; tag <= ARC_TAG_BITS; tag += 2) {
+        assert(arc_object(tagged(node, tag)) == node && !arc_object(tagged(NULL, tag)));
+        casprix_native_arc_retain(tagged(node, tag));
+        assert(arc_strong_count(node) == (int)(tag / 2 + 1));
+        casprix_native_arc_release(tagged(node, tag == 6 ? 2 : tag + 2));
+        casprix_native_arc_release(tagged(NULL, tag));
+        store_elem(arr, tag / 2 - 1, tagged(node, tag));
+        assert(arc_strong_count(node) == (int)(tag / 2 + 1));
+    }
+    weak = arc_weak_create(node);
+    store_field(node, 8, tagged(node, 2)); /* a cycle of one */
+    casprix_native_arc_release(node);      /* the variable */
+    assert(casprix_native_collect_cycles() == 0);
+    assert(arc_strong_count(node) == 4 && arc_weak_is_alive(weak)); /* the array holds it */
+    store_field(node, 16, tagged(arr, 4)); /* and one through the array */
+    assert(arc_weak_upgrade(weak) == node);
+    casprix_native_arc_release(tagged(node, 6));
+    casprix_native_arc_release(arr);
+    (void)casprix_native_collect_cycles();
+    assert(!arc_weak_is_alive(weak) && !arc_weak_upgrade(weak));
+    arc_weak_release(&weak);
+    assert(casprix_native_live_objects() == before);
 }
 
 int main(int argc, char** argv) {
@@ -203,6 +240,12 @@ int main(int argc, char** argv) {
             (void)casprix_native_array_alloc(INT64_MAX, 8, 0);
             return 0;
         }
+        if (strcmp(argv[1], "not_an_object") == 0) {
+            void* a = casprix_native_array_alloc(3, 8, 0);
+            signal(SIGABRT, _Exit); /* CTest takes a signal for a failure */
+            arc_release((char*)a + 4);
+            return 0;
+        }
         return 2;
     }
     casprix_native_reset_counts();
@@ -211,5 +254,6 @@ int main(int argc, char** argv) {
     test_shared_refs();
     test_deep_chain_iterative();
     test_numbers_in_managed_places();
+    test_tagged_references();
     return 0;
 }

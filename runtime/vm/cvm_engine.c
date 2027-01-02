@@ -402,7 +402,7 @@ static void* cvm_heap_object_alloc_array(CvmState* vm, int64_t length,
                                          int32_t elem_size,
                                          bool managed_elements);
 static void cvm_heap_object_untrack(CvmState* vm, void* obj);
-static void cvm_arc_release_managed(CvmState* vm, void* obj);
+static void cvm_arc_release_managed(CvmState* vm, CvmReg word);
 static MemoryManager* cvm_mm(void);
 static void cvm_collect_cycles(void);
 
@@ -1432,21 +1432,18 @@ op_move:
     NEXT_INST();
 
 op_arc_retain: {
-    void* obj = (void*)(uintptr_t)REG(inst->as.refop.ptr);
-    if (obj) (void)arc_retain(obj);
+    (void)arc_retain(arc_object((const void*)(uintptr_t)REG(inst->as.refop.ptr)));
     NEXT_INST();
 }
 
 op_arc_release: {
-    void* obj = (void*)(uintptr_t)REG(inst->as.refop.ptr);
-    cvm_arc_release_managed(vm, obj);
+    cvm_arc_release_managed(vm, REG(inst->as.refop.ptr));
     NEXT_INST();
 }
 
 op_drop: {
     /* DROP of a managed object reference releases one strong ownership. */
-    void* obj = (void*)(uintptr_t)REG(inst->as.refop.ptr);
-    cvm_arc_release_managed(vm, obj);
+    cvm_arc_release_managed(vm, REG(inst->as.refop.ptr));
     NEXT_INST();
 }
 
@@ -1611,14 +1608,12 @@ done:
                     SET(inst->result, REG(inst->as.transfer.source));
                     break;
                 case MIR_ARC_RETAIN: {
-                    void* obj = (void*)(uintptr_t)REG(inst->as.refop.ptr);
-                    if (obj) (void)arc_retain(obj);
+                    (void)arc_retain(arc_object((const void*)(uintptr_t)REG(inst->as.refop.ptr)));
                     break;
                 }
                 case MIR_ARC_RELEASE:
                 case MIR_DROP: {
-                    void* obj = (void*)(uintptr_t)REG(inst->as.refop.ptr);
-                    cvm_arc_release_managed(vm, obj);
+                    cvm_arc_release_managed(vm, REG(inst->as.refop.ptr));
                     break;
                 }
                 case MIR_CALL:
@@ -2123,10 +2118,11 @@ static void cvm_live_alloc_untrack(CvmState* vm, void* obj) {
     if (vm && obj) cvm_ptr_remove(cvm_live_list(vm), obj);
 }
 
-static void cvm_arc_release_managed(CvmState* vm, void* obj) {
+static void cvm_arc_release_managed(CvmState* vm, CvmReg word) {
+    void* obj = arc_object((const void*)(uintptr_t)word);
     MemoryManager* mm;
     bool dies;
-    if (!arc_is_object(obj)) return;
+    if (!obj) return;
     /* MIR ARC_RELEASE / DROP accounts for one ownership action. Always remove
      * the allocation from emergency-cleanup tracking — even if other strong
      * owners remain — so VM shutdown cannot release foreign references. If
@@ -2247,10 +2243,10 @@ static void cvm_class_cycle_clear(void* obj, void (*collect_white_child)(void* c
     info = hdr->info;
     for (i = 0; i < info->n_managed; i++) {
         void** slot = (void**)((char*)obj + info->field_offsets[i]);
-        void* child = *slot;
+        void* child = arc_object(*slot);
         ArcHeader* ch;
         *slot = NULL;
-        if (!arc_is_object(child)) continue;
+        if (!child) continue;
         ch = arc_get_header(child);
         if (!ch) continue;
         if (ch->color == ARC_COLOR_WHITE) {
@@ -2285,9 +2281,9 @@ static void cvm_class_dtor(void* obj) {
     if (!info) return;
     for (i = 0; i < info->n_managed; i++) {
         void** slot = (void**)((char*)obj + info->field_offsets[i]);
-        void* child = *slot;
+        void* child = arc_object(*slot);
         *slot = NULL;
-        if (!arc_is_object(child)) continue;
+        if (!child) continue;
         /* Edges to the white set were already cleared by cycle_clear.
          * Any remaining child here during cycle finalize would be a bug;
          * skip to avoid UAF. Normal destruction still releases children. */
@@ -2309,8 +2305,8 @@ static void cvm_class_scan(void* obj, void (*visit)(void* field_ptr)) {
     info = cvm_obj_info(obj);
     if (!info) return;
     for (i = 0; i < info->n_managed; i++) {
-        void* child = *(void**)((char*)obj + info->field_offsets[i]);
-        if (arc_is_object(child)) visit(child);
+        void* child = arc_object(*(void**)((char*)obj + info->field_offsets[i]));
+        if (child) visit(child);
     }
 }
 
@@ -2368,8 +2364,8 @@ static void cvm_array_scan(void* obj, void (*visit)(void* field_ptr)) {
     if (!hdr || !hdr->info || !hdr->info->n_managed) return;
     len = *(const int64_t*)((const char*)obj + 8);
     for (int64_t i = 0; i < len; i++) {
-        void* child = *(void**)((char*)obj + 16 + (size_t)i * sizeof(void*));
-        if (arc_is_object(child)) visit(child);
+        void* child = arc_object(*(void**)((char*)obj + 16 + (size_t)i * sizeof(void*)));
+        if (child) visit(child);
     }
 }
 
@@ -2382,10 +2378,10 @@ static void cvm_array_cycle_clear(void* obj, void (*collect_white_child)(void* c
     len = *(const int64_t*)((const char*)obj + 8);
     for (int64_t i = 0; i < len; i++) {
         void** slot = (void**)((char*)obj + 16 + (size_t)i * sizeof(void*));
-        void* child = *slot;
+        void* child = arc_object(*slot);
         ArcHeader* ch;
         *slot = NULL;
-        if (!arc_is_object(child)) continue;
+        if (!child) continue;
         ch = arc_get_header(child);
         if (!ch) continue;
         if (ch->color == ARC_COLOR_WHITE) {
@@ -2422,9 +2418,9 @@ static void cvm_array_dtor(void* obj) {
     if (info->n_managed && !cycle_finalize) {
         for (int64_t i = 0; i < len; i++) {
             void** slot = (void**)((char*)obj + 16 + (size_t)i * sizeof(void*));
-            void* child = *slot;
+            void* child = arc_object(*slot);
             *slot = NULL;
-            if (!arc_is_object(child)) continue;
+            if (!child) continue;
             cvm_untrack_dying_leaf(owner_vm, child);
             mem_arc_release(cvm_mm(), child);
         }

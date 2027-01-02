@@ -1022,7 +1022,10 @@ static MirValueId lower_struct_literal(MirLowerCtx* ctx, Expr* expr) {
     }
     if (cls->is_variant) {
         obj = mir_lower_variant_word(ctx, cls, values);
-        if (obj != MIR_VALUE_NONE) return obj; /* its values are all numbers */
+        if (obj != MIR_VALUE_NONE) {
+            mir_lower_temp_pop_to(ctx, mark); /* a reference belongs to the value now */
+            return obj;
+        }
     }
     type = known_class_type(ctx, literal->class_name);
     if (!type) return no_object(ctx);

@@ -334,6 +334,18 @@ static bool direct_class_object(MirFunction* func, MirValueId id, unsigned char*
     return false;
 }
 
+/* A reference, also through a borrow of it. The borrow of a variable is the
+ * address of its stack slot instead and can have the same type. */
+static bool direct_managed_reference(MirFunction* func, MirValueId id) {
+    unsigned char* seen;
+    bool ok;
+    if (direct_class_pointer(mir_function_value_type(func, id))) return true;
+    seen = (unsigned char*)calloc(func->next_value_id, 1);
+    ok = seen && direct_class_object(func, id, seen);
+    free(seen);
+    return ok;
+}
+
 static bool direct_class_field_ptr(MirFunction* func, MirValueId id) {
     MirInst* def = direct_def(func, id);
     unsigned char* seen;
@@ -1080,7 +1092,7 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 operands[0] = inst->as.refop.ptr;
                 operand_count = 1;
                 if (inst->result != MIR_VALUE_NONE ||
-                    !direct_class_pointer(mir_function_value_type(func, inst->as.refop.ptr))) {
+                    !direct_managed_reference(func, inst->as.refop.ptr)) {
                     free(defined);
                     return direct_fail(diag, inst, "managed reference operation is not supported");
                 }
@@ -1472,7 +1484,8 @@ static bool direct_validate_defined(MirFunction* func, FILE* diag) {
                 }
                 break;
             case MIR_BITCAST:
-                if (!(direct_class_pointer(lhs_type) && result_type->kind == MIR_TYPE_U64) &&
+                if (!(result_type->kind == MIR_TYPE_U64 &&
+                      direct_managed_reference(func, inst->as.unary.operand)) &&
                     !(lhs_type && lhs_type->kind == MIR_TYPE_U64 &&
                       direct_class_pointer(result_type))) {
                     free(defined);

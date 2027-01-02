@@ -143,7 +143,7 @@ func main() -> int {
 42)
 unset(MANAGED_ALLOCATIONS)
 
-allocates(4)
+allocates(2)
 managed_case(objects_and_numbers
 "enum Option<T> { Some(T), None }
 enum Result<T, E> { Ok(T), Err(E) }
@@ -334,7 +334,7 @@ func main() -> int {
  return match v { Some(t) => t - 228, None => 1 } }"
 42)
 
-allocates(4)
+allocates(3)
 managed_case(borrowed_arguments
 "enum Option<T> { Some(T), None }
 enum Result<T, E> { Ok(T), Err(E) }
@@ -360,7 +360,7 @@ func main() -> int { let k = new K()
 42)
 unset(MANAGED_ALLOCATIONS)
 
-allocates(20)
+allocates(10)
 managed_case(borrowed_locals
 "enum Option<T> { Some(T), None }
 enum Result<T, E> { Ok(T), Err(E) }
@@ -376,7 +376,7 @@ func main() -> int { mut t: int = 0
     let ro = &o
     t += rk.v - match ro { Some(x) => x, None => 9 } + match re { A(x) => x, B(n) => n.v } }
   return t - 3 }"
-42 NO_DIRECT)
+42)
 unset(MANAGED_ALLOCATIONS)
 
 managed_trap(empty_number

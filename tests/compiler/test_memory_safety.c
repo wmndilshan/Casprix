@@ -23,14 +23,15 @@ static int failures;
     fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); failures++; } } while (0)
 
 static const char PROGRAM[] =
-    "enum E { A(int), B(string), C }\n"
+    "enum E { A(int), B(string), C, D(i64) }\n"
     "class N { mut v: int\n mut next: N }\n"
     "enum Small { P(int), Q(bool), R }\n"
     "func make(n: int) -> E { return E.A(n) }\n"
     "func text(n: int) -> E { return E.B(\"text\") }\n"
+    "func wide(n: int) -> E { return E.D(5i64) }\n"
     "func small(n: int) -> Small { return Small.P(n) }\n"
     "func use_small(e: Small) -> int { return match e { P(x) => x, Q(y) => 2, R => 3 } }\n"
-    "func use(e: E) -> int { match e { A(x) => { return x } B(s) => { return 2 } C => { return 3 } } }\n"
+    "func use(e: E) -> int { match e { A(x) => { return x } B(s) => { return 2 } C => { return 3 } D(y) => { return 4 } } }\n"
     "func read(n: N) -> int { return n.v }\n"
     "func node() -> N { return new N() }\n"
     "func main() -> int { return 0 }\n";
@@ -76,19 +77,21 @@ static void test_spoiled_values(int opt_level) {
     MirModule* module = compile(opt_level);
     CvmState* vm;
     CvmState* other;
-    CvmReg value, kept;
+    CvmReg value, kept, tagged;
     CHECK(module != NULL);
     if (!module) return;
     vm = cvm_state_create(module, NULL);
     other = cvm_state_create(module, NULL);
-    value = call(vm, "text", 0);
+    value = call(vm, "wide", 0);
+    tagged = call(vm, "text", 0);
     kept = call(other, "make", -7);
-    CHECK(vm->trap_code == 0 && arc_is_object((void*)(uintptr_t)value));
-    CHECK(other->trap_code == 0 && !arc_is_object((void*)(uintptr_t)kept) && kept != 0);
+    CHECK(vm->trap_code == 0 && arc_object((void*)(uintptr_t)value) == (void*)(uintptr_t)value);
+    CHECK((tagged & 7) == 2 && strcmp(arc_object((void*)(uintptr_t)tagged), "text") == 0);
+    CHECK(other->trap_code == 0 && !arc_object((void*)(uintptr_t)kept) && kept != 0);
 
     /* A tag that names no variant, or one that is never an object. */
-    for (int i = 0; i < 6; i++) {
-        static const int64_t tags[] = { 0, 4, 6, -2, INT64_MAX, INT64_MIN };
+    for (int i = 0; i < 9; i++) {
+        static const int64_t tags[] = { 0, 1, 2, 4, 5, 8, -8, INT64_MAX, INT64_MIN };
         int64_t* tag = (int64_t*)((char*)(uintptr_t)value + 8);
         const int64_t valid = *tag;
         *tag = tags[i];
@@ -96,6 +99,13 @@ static void test_spoiled_values(int opt_level) {
         CHECK(vm->trap_code == CVM_TRAP_INVALID_ENUM);
         *tag = valid;
     }
+    /* The same beside the address of a payload, which stays alive. */
+    for (CvmReg tag = 4; tag <= 6; tag += 2) {
+        (void)call(vm, "use", (tagged & ~(CvmReg)6) | tag);
+        CHECK(vm->trap_code == CVM_TRAP_INVALID_ENUM);
+    }
+    CHECK(arc_strong_count(arc_object((void*)(uintptr_t)tagged)) == 1);
+    CHECK(call(vm, "use", tagged) == 2 && vm->trap_code == 0);
     /* A number whose variant does not exist, or is never a number. */
     for (int i = 0; i < 3; i++) {
         static const CvmReg words[] = { 7, 3, 255 };

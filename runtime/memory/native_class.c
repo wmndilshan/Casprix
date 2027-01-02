@@ -138,10 +138,10 @@ static void native_cycle_clear(void* obj, void (*collect_white_child)(void* chil
     if (!info) return;
     for (i = 0; i < info->n_managed; i++) {
         void** slot = (void**)((char*)obj + info->offsets[i]);
-        void* child = *slot;
+        void* child = arc_object(*slot);
         ArcHeader* header;
         *slot = NULL;
-        if (!arc_is_object(child)) continue;
+        if (!child) continue;
         header = arc_get_header(child);
         if (!header) continue;
         if (header->color == ARC_COLOR_WHITE) {
@@ -162,8 +162,8 @@ static void native_scan(void* obj, void (*visit)(void* field_ptr)) {
     info = object_info(obj);
     if (!info) return;
     for (i = 0; i < info->n_managed; i++) {
-        void* child = *(void**)((char*)obj + info->offsets[i]);
-        if (arc_is_object(child)) visit(child);
+        void* child = arc_object(*(void**)((char*)obj + info->offsets[i]));
+        if (child) visit(child);
     }
 }
 
@@ -179,9 +179,9 @@ static void native_dtor(void* obj) {
     if (!info) return;
     for (i = 0; i < info->n_managed; i++) {
         void** slot = (void**)((char*)obj + info->offsets[i]);
-        void* child = *slot;
+        void* child = arc_object(*slot);
         *slot = NULL;
-        if (!arc_is_object(child)) continue;
+        if (!child) continue;
         if (cycle_finalize) continue;
         /* Surviving scanned children must be eligible cycle suspects.
          * Collector-internal cycle-clear still uses arc_release_survived. */
@@ -225,14 +225,16 @@ void* casprix_native_class_new(const CasprixNativeClassInfo* type) {
     return object_new(type);
 }
 
-void casprix_native_arc_retain(void* obj) {
-    if (!arc_is_object(obj)) return;
+void casprix_native_arc_retain(void* word) {
+    void* obj = arc_object(word);
+    if (!obj) return;
     (void)native_mm();
     (void)mem_arc_retain(native_mm(), obj);
 }
 
-void casprix_native_arc_release(void* obj) {
-    if (!arc_is_object(obj)) return;
+void casprix_native_arc_release(void* word) {
+    void* obj = arc_object(word);
+    if (!obj) return;
     mem_arc_release(native_mm(), obj);
 }
 
@@ -251,7 +253,7 @@ int casprix_managed_collect_cycles(void) {
 void casprix_cycle_clear_managed_child(void* child,
                                        void (*collect_white_child)(void* child)) {
     ArcHeader* header;
-    if (!arc_is_object(child)) return;
+    if (!child) return;
     header = arc_get_header(child);
     if (!header) return;
     if (header->color == ARC_COLOR_WHITE) {
