@@ -108,6 +108,7 @@ managed_reject(neg_strbuf_mutate_borrowed
     mut sb: strbuf = strbuf_from(\"abc\")
     let r = &sb
     sb.append(\"x\")
+    print(r.to_string())
     return 0
 }"
 "Cannot mutate strbuf .* while borrowed")

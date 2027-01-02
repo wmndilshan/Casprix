@@ -360,6 +360,7 @@ struct Expr {
     TypeInfo* type_info; // Extended type info for parameterized types (NULL for simple types)
     int line;
     int column;
+    OwnershipMode lent_as; // Of an argument: how the callee takes it
 
     union {
         BinaryExpr binary;

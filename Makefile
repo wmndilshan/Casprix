@@ -151,6 +151,8 @@ SEMA_SOURCES = \
     $(SRC_DIR)/compiler/sema/sema_strbuf.c \
     $(SRC_DIR)/compiler/sema/symtable.c \
     $(SRC_DIR)/compiler/sema/ownership_check.c \
+    $(SRC_DIR)/compiler/sema/borrow_check.c \
+    $(SRC_DIR)/compiler/middle/borrow_flow.c \
     $(SRC_DIR)/compiler/sema/escape_analysis.c \
     $(SRC_DIR)/compiler/sema/drop_planner.c \
     $(SRC_DIR)/compiler/sema/linear_view.c \

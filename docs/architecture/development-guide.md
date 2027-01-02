@@ -8,7 +8,7 @@ Practical guide for extending and verifying the Casprix compiler and runtime.
 | --- | --- | --- |
 | New syntax / AST node | `src/compiler/frontend/{lexer,parser,ast}.c` | `sema_{exprs,stmts}.c`, `mir_lower.c`, `asmgen.c` (if legacy supported) |
 | New semantic / type check | `src/compiler/sema/sema_*.c`, `symtable.c` | `tests/compiler/` fixture |
-| Ownership or borrow rule | `src/compiler/sema/ownership_check.c`, `mir_borrow.c` | `tests/compiler/` ownership tests |
+| Ownership or borrow rule | `src/compiler/sema/{borrow_check,ownership_check}.c`, `middle/borrow_flow.c`, `mir_borrow.c` | `tests/compiler/` ownership tests |
 | Escape / capture rule | `src/compiler/sema/escape_analysis.c` | `mir_backend_caps.c` if affecting direct native |
 | New MIR opcode | `src/compiler/ir/mir.h`, `mir.c`, `mir_builder.c`, `mir_printer.c` | `mir_backend_caps.c`, `cvm_engine.c`, `mir_c_backend.c`, `mir_x86_64_direct.c` |
 | MIR ownership / ARC lowering | `src/compiler/ir/mir_lower_ownership.c`, `mir_lower_internal.h` | `mir_lower.c` call sites, `tests/compiler/check_mir_native_direct_own.cmake` |

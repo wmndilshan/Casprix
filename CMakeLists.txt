@@ -211,6 +211,7 @@ set(SEMA_SOURCES
     src/compiler/sema/sema_strbuf.c
     src/compiler/sema/symtable.c
     src/compiler/sema/ownership_check.c
+    src/compiler/sema/borrow_check.c
     src/compiler/sema/escape_analysis.c
     src/compiler/sema/drop_planner.c
     src/compiler/sema/linear_view.c
@@ -225,6 +226,7 @@ set(MIDDLE_SOURCES
     src/compiler/middle/closure.c
     src/compiler/middle/trait.c
     src/compiler/middle/async.c
+    src/compiler/middle/borrow_flow.c
 )
 
 set(MIR_SOURCES

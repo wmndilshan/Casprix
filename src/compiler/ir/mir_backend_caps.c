@@ -197,7 +197,16 @@ static bool direct_scalar_type(MirType* type) {
     return type && (type->kind == MIR_TYPE_BOOL || direct_type_is_integer(type));
 }
 
+/* A borrowed object is its address, like the object. */
+static MirType* without_borrow(MirType* type) {
+    return type && (type->kind == MIR_TYPE_REF || type->kind == MIR_TYPE_MUT_REF) &&
+           type->as.ref.pointee && type->as.ref.pointee->kind == MIR_TYPE_PTR
+        ? type->as.ref.pointee : type;
+}
+
 static bool direct_same_type(MirType* a, MirType* b) {
+    a = without_borrow(a);
+    b = without_borrow(b);
     if (!a || !b || a->kind != b->kind) return false;
     if (a->kind == MIR_TYPE_PTR)
         return direct_same_type(a->as.ptr.pointee, b->as.ptr.pointee);

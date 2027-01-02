@@ -1487,17 +1487,9 @@ static void generate_asm_expr(AssemblyGenerator* gen, Expr* expr, const char* re
             break;
         case EXPR_UNARY: {
             UnaryExpr* unary = &expr->as.unary;
-            if (unary->operator == TOKEN_BITAND &&
-                unary->operand->type == EXPR_VARIABLE &&
-                unary->operand->data_type != TYPE_CLASS &&
-                unary->operand->data_type != TYPE_ARRAY &&
-                unary->operand->data_type != TYPE_SLICE) {
-                emit_load_var_addr(gen, unary->operand->as.variable.name, reg);
-            } else {
-                /* Class/array values already use reference representation, so
-                 * borrowing them is a zero-cost ownership annotation. */
-                generate_asm_expr(gen, unary->operand, reg, symbols);
-            }
+            /* Borrowing changes no value: objects are references already, and a borrowed
+             * number is its value (borrow_check.c). */
+            generate_asm_expr(gen, unary->operand, reg, symbols);
 
             // Apply unary operator
             switch (unary->operator) {

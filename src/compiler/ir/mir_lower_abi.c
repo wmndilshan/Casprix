@@ -155,10 +155,10 @@ void mir_lower_call_args(MirLowerCtx* ctx, Expr** exprs, int count,
             continue;
         }
         value = mir_lower_expr(ctx, arg);
-        if (own == OWNERSHIP_OWNED &&
-            mir_lower_type_is_arc_class(ctx, arg->data_type, arg->class_name)) {
+        if (mir_lower_type_is_arc_class(ctx, arg->data_type, arg->class_name)) {
             bool fresh = mir_lower_expr_transfers_fresh_arc(ctx, arg);
-            if (sig->is_extern) {
+            /* What is lent has to outlive the call, whatever the callee replaces. */
+            if (sig->is_extern || own != OWNERSHIP_OWNED) {
                 if (mir_lower_hold(ctx, arg, value)) {
                     out->temps[out->temp_count++] = value;
                     mir_lower_temp_push(ctx, value);

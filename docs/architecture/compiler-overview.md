@@ -13,10 +13,10 @@ Source (.cpx)
   ├─► Parser           src/compiler/frontend/parser.c
   ├─► AST              src/compiler/frontend/ast.c
   ├─► Semantic & Types src/compiler/sema/ (entry: semantic.c)
-  ├─► Ownership/Borrow src/compiler/sema/ownership_check.c, escape_analysis.c,
-  │                    drop_planner.c, linear_view.c
+  ├─► Ownership/Borrow src/compiler/sema/borrow_check.c, ownership_check.c,
+  │                    escape_analysis.c, drop_planner.c, linear_view.c
   ├─► Data Layout      src/compiler/layout/data_layout.c
-  ├─► Middle-end       src/compiler/middle/{closure,monomorphize,trait,async}.c
+  ├─► Middle-end       src/compiler/middle/{borrow_flow,closure,monomorphize,trait,async}.c
   │
   ├─► [Legacy path]    src/compiler/codegen/{asmgen,optimizer,regalloc}.c
   │
@@ -69,9 +69,11 @@ src/
       sema_lambda.c / sema_closures.c / sema_strbuf.c
       sema_types.c            Types of expressions, function values, elements
       sema_flow.c             Definite initialization, divergence and moves
+      borrow_check.c          Borrows: how long they last, conflicts, escapes
       symtable.c, ownership_check.c, escape_analysis.c, drop_planner.c, linear_view.c
     layout/                   data_layout.c
     middle/                   closure.c, monomorphize.c, trait.c, async.c
+      borrow_flow.c           Data flow of borrows, for borrow_check.c and mir_borrow.c
     ir/
       integer_semantics.h     Shared wrapping/shift/div/mod semantics
       mir.c / mir.h           SSA MIR representation and types

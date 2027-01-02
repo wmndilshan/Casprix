@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <stdlib.h>
 #include <string.h>
+#include "compiler/sema/borrow_check.h"
 #include "compiler/sema/sema_internal.h"
 #include "compiler/sema/sema_classes.h"
 
@@ -149,7 +150,10 @@ void sema_analyze_function_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     }
 
     if (func->body) {
+        const int errors = get_error_count();
         sema_analyze_stmt(analyzer, func->body);
+        if (get_error_count() == errors && !analyzer->in_template)
+            sema_check_borrows(func->parameters, func->param_count, func->body);
     }
 
     sema_require_return(func->name, func->return_type, func->body, stmt->line, stmt->column);
@@ -261,7 +265,9 @@ void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
         }
 
         if (field->default_value) {
+            const int errors = get_error_count();
             sema_analyze_expr(analyzer, field->default_value);
+            if (get_error_count() == errors) sema_check_module_borrows(field->default_value);
             if (!types_compatible(field->default_value->data_type, field->type)) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
@@ -349,7 +355,10 @@ void sema_analyze_class_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
 
         // Analyze method body
         if (method->body) {
+            const int errors = get_error_count();
             sema_analyze_stmt(analyzer, method->body);
+            if (get_error_count() == errors && !analyzer->in_template)
+                sema_check_borrows(method->parameters, method->param_count, method->body);
             if (!sema_branch_diverges(method->body)) {
                 sema_check_module_moves(analyzer, stmt->line, stmt->column);
                 if (!construction.defaults_only)

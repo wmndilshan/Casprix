@@ -547,30 +547,11 @@ static MirValueId lower_unary(MirLowerCtx* ctx, Expr* expr) {
             return mir_build_not(&ctx->builder, operand);
         }
         case TOKEN_BITAND: {
-            /* A borrowed object is its address and a borrowed enum its number,
-             * not the address of the variable. */
-            const Expr* target = un->operand;
-            const bool is_number = target && target->data_type == TYPE_CLASS &&
-                mir_lower_enum_type(ctx, target->class_name);
-            const bool is_object = target && mir_lower_type_is_arc_class(
-                ctx, target->data_type, target->class_name);
-            if (is_number) return mir_lower_expr(ctx, un->operand);
-            /* Prefer place-based borrows for locals so MIR_BORROW/_MUT
-             * retain storage identity through mem2reg (address-taken
-             * allocas are non-promotable). Loading first then borrowing
-             * the rvalue loses place identity (Phase 0 DEF-009). */
-            if (un->operand && un->operand->type == EXPR_VARIABLE && !is_object &&
-                !un->operand->as.variable.is_move) {
-                MirType* var_type = NULL;
-                MirValueId place = mir_lower_var_get(ctx, un->operand->as.variable.name,
-                                               &var_type);
-                if (place != MIR_VALUE_NONE) {
-                    return un->is_mut
-                        ? mir_build_borrow_mut(&ctx->builder, place)
-                        : mir_build_borrow(&ctx->builder, place);
-                }
-            }
+            /* A borrowed object is its address. A borrowed number is its value, which cannot
+             * change while it is borrowed (borrow_check.c). */
             MirValueId operand = mir_lower_expr(ctx, un->operand);
+            if (!mir_lower_type_is_arc_class(ctx, un->operand->data_type, un->operand->class_name))
+                return operand;
             return un->is_mut
                 ? mir_build_borrow_mut(&ctx->builder, operand)
                 : mir_build_borrow(&ctx->builder, operand);

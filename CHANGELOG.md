@@ -28,10 +28,21 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - Variants whose only value is a string, object, array or function value, such as
   `Some(node)`, are the reference to it with a mark and allocate nothing either.
   That holds for the first three of an enum.
+- A borrow or slice ends with its last use instead of the end of the scope, and
+  borrows of different fields or constant indexes do not exclude each other:
+  `docs/architecture/memory-safety.md`, Borrows.
+- Some programs that were accepted are errors now: using, assigning or moving a variable while a
+  `&mut` borrow of it is still used; returning, storing, capturing or throwing a
+  local variable that borrows; assigning an array of which a slice taken on only one path is
+  still used; assigning to a variable that borrows a number.
 - The runtime stops the program when it is asked to count references to an
   address at which no object can be.
 
 ### Fixed
+- What is lent to a `&` parameter could be freed during the call if the function replaced
+  the field or variable it came from, and a temporary that was lent was never freed.
+- A local borrow of a number was an address instead of the number.
+- `--safe-mode` took minutes for functions with thousands of borrows.
 - `--mir-native-direct` refused `match` on a local borrow of an enum that can refer to
   objects.
 - Using a reference that was never assigned crashed the program. It stops with a

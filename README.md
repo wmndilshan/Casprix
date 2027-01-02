@@ -145,7 +145,7 @@ casprix example.cpx -o example
 - Postfix `?` on enums like `Result<T, E>` and `Option<T>`.
 - Non-capturing lambdas and bounded support for captured closures.
 - Aliased imports and qualified imported function calls.
-- Ownership and escape analysis, plus MIR borrow checking under `--safe-mode`.
+- Ownership, borrow and escape analysis, repeated on the MIR under `--safe-mode`.
 - Native x86-64, C emission, CVM bytecode/interpreter, and experimental JIT
   paths.
 
@@ -175,7 +175,7 @@ the resulting local static library is also ignored.
   [Backend capabilities](docs/architecture/backend-capabilities.md).
 - `async` and `await` are checked but not compiled by any backend. The legacy
   backend refuses `try` and `throw`; see [Exceptions](docs/architecture/exceptions.md).
-- Ownership/borrow checking is enforced in the frontend and under `--safe-mode`;
+- Ownership/borrow checking is enforced in the frontend, and again under `--safe-mode`;
   the runtime is for one thread.
 - Closures capture by value. The legacy backend rejects capturing closures that
   leave their function.

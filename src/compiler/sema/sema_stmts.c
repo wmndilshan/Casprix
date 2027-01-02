@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <stdlib.h>
 #include <string.h>
+#include "compiler/sema/borrow_check.h"
 #include "compiler/sema/sema_internal.h"
 #include "compiler/sema/sema_closures.h"
 
@@ -37,6 +38,21 @@ static const char* slice_backing_var_name(SemanticAnalyzer* analyzer, Expr* expr
         break;
     }
     return NULL;
+}
+
+/* Remembers what `name` borrows, to say so in messages. */
+static void bind_borrow(SemanticAnalyzer* analyzer, const char* name, Expr* value) {
+    Symbol* place = NULL;
+    const char* place_name = NULL;
+    if (value->data_type == TYPE_SLICE) {
+        place = slice_backing_sym(analyzer, value);
+        place_name = place ? place->name : slice_backing_var_name(analyzer, value);
+    } else if (value->type == EXPR_UNARY && value->as.unary.operator == TOKEN_BITAND &&
+               value->as.unary.operand->type == EXPR_VARIABLE) {
+        place_name = value->as.unary.operand->as.variable.name;
+        place = lookup_symbol(analyzer->symbols, place_name);
+    }
+    ownership_bind_loan(&analyzer->memory->ownership, name, place_name, place);
 }
 
 static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
@@ -169,31 +185,7 @@ static void analyze_declaration_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
             /* Propagate the heap-array / slice element type. */
             sema_bind_array_element(analyzer, symbol, decl->initializer);
 
-            /* Bind loan holder → place so scope exit releases the loan. */
-            if (decl->initializer->type == EXPR_UNARY &&
-                decl->initializer->as.unary.operator == TOKEN_BITAND &&
-                decl->initializer->as.unary.operand &&
-                decl->initializer->as.unary.operand->type == EXPR_VARIABLE &&
-                decl->initializer->as.unary.operand->as.variable.name) {
-                ownership_bind_loan(&analyzer->memory->ownership, decl->name,
-                    decl->initializer->as.unary.operand->as.variable.name,
-                    decl->initializer->as.unary.is_mut);
-            } else if (decl->initializer->data_type == TYPE_SLICE) {
-                Symbol* owner_sym = slice_backing_sym(analyzer, decl->initializer);
-                const char* owner = owner_sym && owner_sym->name
-                    ? owner_sym->name
-                    : slice_backing_var_name(analyzer, decl->initializer);
-                if (owner_sym) {
-                    if (add_borrow_sym(&analyzer->memory->ownership, owner_sym, stmt->line)) {
-                        ownership_bind_loan_sym(&analyzer->memory->ownership, decl->name,
-                                                owner, owner_sym, false);
-                    }
-                } else if (owner) {
-                    if (add_borrow(&analyzer->memory->ownership, owner, stmt->line)) {
-                        ownership_bind_loan(&analyzer->memory->ownership, decl->name, owner, false);
-                    }
-                }
-            }
+            bind_borrow(analyzer, decl->name, decl->initializer);
 
             if (decl->type == TYPE_FUNC &&
                 ((decl->initializer && decl->initializer->type_info) || decl->type_info)) {
@@ -417,40 +409,11 @@ static void analyze_assignment_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
                 report_semantic_error(stmt->line, stmt->column, msg);
                 return;
             }
-            if (ownership_is_borrowed(&analyzer->memory->ownership, assign->target->as.variable.name)) {
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                         "Cannot assign to '%s' while borrowed",
-                         assign->target->as.variable.name);
-                report_semantic_error(stmt->line, stmt->column, msg);
-                return;
-            }
             symbol->is_initialized = true;
             /* Reinitialization restores ownership after a prior move. */
             mark_unmoved(&analyzer->memory->ownership, assign->target->as.variable.name);
 
-            if (symbol->type == TYPE_SLICE) {
-                ownership_unbind_loan(&analyzer->memory->ownership, assign->target->as.variable.name);
-                if (assign->value && assign->value->data_type == TYPE_SLICE) {
-                    Symbol* owner_sym = slice_backing_sym(analyzer, assign->value);
-                    const char* owner = owner_sym && owner_sym->name
-                        ? owner_sym->name
-                        : slice_backing_var_name(analyzer, assign->value);
-                    if (owner_sym) {
-                        if (add_borrow_sym(&analyzer->memory->ownership, owner_sym, stmt->line)) {
-                            ownership_bind_loan_sym(&analyzer->memory->ownership,
-                                                    assign->target->as.variable.name,
-                                                    owner, owner_sym, false);
-                        }
-                    } else if (owner) {
-                        if (add_borrow(&analyzer->memory->ownership, owner, stmt->line)) {
-                            ownership_bind_loan(&analyzer->memory->ownership,
-                                                assign->target->as.variable.name,
-                                                owner, false);
-                        }
-                    }
-                }
-            }
+            bind_borrow(analyzer, assign->target->as.variable.name, assign->value);
 
             if (!symbol->has_heap_array_elem_type)
                 sema_bind_array_element(analyzer, symbol, assign->value);
@@ -873,9 +836,13 @@ void sema_analyze_stmt(SemanticAnalyzer* analyzer, Stmt* stmt) {
     if (!stmt) return;
 
     switch (stmt->type) {
-        case STMT_DECLARATION:
+        case STMT_DECLARATION: {
+            const int errors = get_error_count();
             analyze_declaration_stmt(analyzer, stmt);
+            if (!analyzer->in_function && get_error_count() == errors)
+                sema_check_module_borrows(stmt->as.declaration.initializer);
             break;
+        }
         case STMT_ASSIGNMENT:
             analyze_assignment_stmt(analyzer, stmt);
             break;
