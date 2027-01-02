@@ -268,6 +268,7 @@ bool add_class(SymbolTable* table, const char* name, const char* parent_name, in
     cls->enum_variant_count = 0;
     cls->storage = ENUM_STORAGE_UNKNOWN;
     cls->word_bits = 0;
+    cls->reference_tag = 0;
 
     // Resolve parent if specified
     if (parent_name) {

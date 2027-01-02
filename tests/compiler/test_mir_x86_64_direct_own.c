@@ -450,6 +450,44 @@ static MirModule* case_bitcast(MirTypeKind from) {
     return module;
 }
 
+/* A reference that carries a variant is counted like the plain one. */
+static MirModule* case_tagged_reference(void) {
+    MirModule* module = mir_module_create("tagged");
+    MirType* i64 = mir_type_i64(module);
+    MirType* u64 = mir_type_u64(module);
+    MirFunction* func = mir_module_add_function(module, "main", i64, NULL, 0);
+    MirBuilder b;
+    MirValueId tagged;
+    mir_function_add_block(func, "entry");
+    mir_builder_init(&b, module, func);
+    mir_builder_set_block(&b, func->entry_block);
+    tagged = mir_build_bitcast(&b, mir_build_or(&b,
+        mir_build_bitcast(&b, mir_build_obj_alloc(&b, "Box", 16), u64),
+        mir_build_const_int(&b, 2, u64)), mir_type_ptr(module, mir_type_i8(module)));
+    mir_build_arc_retain(&b, tagged);
+    mir_build_arc_release(&b, tagged);
+    mir_build_arc_release(&b, mir_build_borrow(&b, tagged));
+    mir_build_ret(&b, mir_build_const_int(&b, 5, i64));
+    return module;
+}
+
+/* The borrow of a variable is the address of its slot, not a reference. */
+static MirModule* case_slot_reference(bool release) {
+    MirModule* module = mir_module_create("slot");
+    MirType* i64 = mir_type_i64(module);
+    MirFunction* func = mir_module_add_function(module, "main", i64, NULL, 0);
+    MirBuilder b;
+    MirValueId borrow;
+    mir_function_add_block(func, "entry");
+    mir_builder_init(&b, module, func);
+    mir_builder_set_block(&b, func->entry_block);
+    borrow = mir_build_borrow(&b, mir_build_alloca(&b, mir_type_i8(module)));
+    if (release) mir_build_arc_release(&b, borrow);
+    else (void)mir_build_bitcast(&b, borrow, mir_type_u64(module));
+    mir_build_ret(&b, mir_build_const_int(&b, 0, i64));
+    return module;
+}
+
 static MirModule* case_number_reference(void) {
     return case_bitcast(MIR_TYPE_U64);
 }
@@ -474,6 +512,7 @@ int main(void) {
         run_named("cycle", case_cycle, "casprix_native_arc_release", 2, 2, opt);
         run_named("pressure", case_pressure, "casprix_native_obj_alloc", 78, 1, opt);
         run_named("number_reference", case_number_reference, "casprix_native_arc_release", 5, 0, opt);
+        run_named("tagged_reference", case_tagged_reference, "casprix_native_arc_release", 5, 1, opt);
         run_named("drop_exec", case_drop, "casprix_native_arc_release", 13, 1, opt);
     }
     CHECK(expect_reject("hidden", case_layout("$var", 16)));
@@ -481,6 +520,8 @@ int main(void) {
     CHECK(expect_reject("payload_outside", case_layout("Option.Some", 24)));
     CHECK(expect_reject("payload_unaligned", case_layout("Option.Some", 12)));
     CHECK(expect_reject("payload_negative", case_layout("Option.Some", -8)));
+    CHECK(expect_reject("release_slot", case_slot_reference(true)));
+    CHECK(expect_reject("bitcast_slot", case_slot_reference(false)));
     CHECK(expect_reject("bitcast_i32", case_bitcast(MIR_TYPE_I32)));
     CHECK(expect_reject("bitcast_i64", case_bitcast(MIR_TYPE_I64)));
     {

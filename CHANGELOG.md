@@ -25,8 +25,15 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - Enum variants without values or with small ones, such as `None`, `Some(5)` and
   `Ok(true)`, are stored in the 64 bits of the value and allocate nothing:
   `docs/architecture/enums.md`, In Memory.
+- Variants whose only value is a string, object, array or function value, such as
+  `Some(node)`, are the reference to it with a mark and allocate nothing either.
+  That holds for the first three of an enum.
+- The runtime stops the program when it is asked to count references to an
+  address at which no object can be.
 
 ### Fixed
+- `--mir-native-direct` refused `match` on a local borrow of an enum that can refer to
+  objects.
 - Using a reference that was never assigned crashed the program. It stops with a
   message now, with every backend except the legacy one:
   `docs/architecture/memory-safety.md`.

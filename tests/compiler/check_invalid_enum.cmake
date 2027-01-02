@@ -1,19 +1,26 @@
 # An enum value that names no variant, which only broken memory can produce: an
-# object with a wrong tag, and a number with a wrong variant in its low byte.
+# object with a wrong tag, a number with a wrong variant in its low byte, and a
+# reference to a payload with a wrong variant beside the address.
 # The test spoils it in the generated code: the `match` must then
 # stop the program instead of running its last arm. test_memory_safety does the
 # same for the interpreter.
 include("${CMAKE_CURRENT_LIST_DIR}/test_step.cmake")
 set(WORKING_DIRECTORY "${SOURCE_ROOT}")
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
-foreach(form IN ITEMS object number)
+foreach(form IN ITEMS object number reference)
     set(type i64)
+    set(result "x as int")
+    set(payload 42)
     if(form STREQUAL "number")
         set(type int)
+    elseif(form STREQUAL "reference")
+        set(type string)
+        set(result 42)
+        set(payload "\"text\"")
     endif()
     file(WRITE "${OUTPUT_DIR}/${form}.cpx" "enum E { A, B, C, D, F, G, H(${type}) }
-func use(e: E) -> int { return match e { A => 1, B => 2, C => 3, D => 4, F => 5, G => 6, H(x) => x as int } }
-func main() -> int { return use(E.H(42)) }
+func use(e: E) -> int { return match e { A => 1, B => 2, C => 3, D => 4, F => 5, G => 6, H(x) => ${result} } }
+func main() -> int { return use(E.H(${payload})) }
 ")
 endforeach()
 separate_arguments(sanitizers NATIVE_COMMAND "${SANITIZER_FLAGS}")
@@ -30,12 +37,16 @@ function(must_run what expect)
     endif()
 endfunction()
 
-foreach(form IN ITEMS object number)
+foreach(form IN ITEMS object number reference)
 foreach(level IN ITEMS 0 2)
     foreach(kind IN ITEMS c asm)
         set(source "${OUTPUT_DIR}/${form}.cpx")
-        set(valid 12) # the tag of variant 6; there is no variant 7
-        set(invalid 14)
+        set(valid 48) # the tag of variant 6; there is no variant 7
+        set(invalid 56)
+        if(form STREQUAL "reference") # the first and only one with a reference
+            set(valid 2)
+            set(invalid 4)
+        endif()
         if(form STREQUAL "number")
             set(valid 13)
             set(invalid 15)

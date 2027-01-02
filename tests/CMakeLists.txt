@@ -56,6 +56,11 @@ foreach(test_src ${RUNTIME_TEST_SRCS})
     endif()
 endforeach()
 
+# A tagged or misaligned word that reaches the ARC core stops the program.
+add_test(NAME test_arc_not_an_object COMMAND test_native_array not_an_object)
+set_tests_properties(test_arc_not_an_object PROPERTIES
+    PASS_REGULAR_EXPRESSION "not the address of an object")
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/test_ai_autograd.c")
     add_executable(test_ai_autograd
         runtime/test_ai_autograd.c
@@ -1019,6 +1024,7 @@ if(BUILD_COMPILER AND TARGET casprix)
     add_managed_regression(payload_enums      check_payload_enums.cmake      8)
     add_managed_regression(enum_errors        check_enum_errors.cmake        2)
     add_managed_regression(enum_values        check_enum_values.cmake        4)
+    add_managed_regression(enum_references    check_enum_references.cmake    4)
     add_managed_regression(initialization     check_initialization.cmake     4)
     add_managed_regression(empty_references   check_empty_references.cmake   3)
     add_managed_regression(type_resolution    check_type_resolution.cmake    2)

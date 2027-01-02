@@ -114,12 +114,23 @@ typedef struct {
     ArcHeader* header;  // Points to the header (not user data)
 } ArcWeak;
 
-/* A managed place can hold a number instead of an object: a small value of an
- * enum (src/compiler/ir/mir_lower_enums.c). Such numbers are odd. No object is
- * at an odd address, because arc_alloc_full_aligned aligns to max_align_t or
- * more. Every function below that takes an object does nothing for a number. */
-static inline bool arc_is_object(const void* ref) {
-    return ref && ((uintptr_t)ref & 1u) == 0;
+/* What a managed place (a field, an array element, a variable of generated code)
+ * holds is a word, and not always the address of an object. A value of an enum can
+ * be a number or carry its variant beside the address
+ * (src/compiler/ir/mir_lower_enums.c):
+ *
+ *     bit 0 set            a number, there is no object
+ *     bits 1 and 2         a variant, 0 in a plain reference
+ *     the other bits       the address of the object, or 0
+ *
+ * That needs addresses that divide by 8; arc_alloc_full_aligned gives max_align_t
+ * or more. Whoever reads a managed place calls arc_object. The functions below take
+ * the address of an object, and stop the program if it is none. */
+#define ARC_TAG_BITS 6u
+
+static inline void* arc_object(const void* word) {
+    const uintptr_t bits = (uintptr_t)word;
+    return bits & 1u ? NULL : (void*)(bits & ~(uintptr_t)ARC_TAG_BITS);
 }
 
 // --- Core ARC API ---

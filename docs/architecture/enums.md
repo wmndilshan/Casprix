@@ -110,7 +110,7 @@ anywhere in the program or its modules replaces that meaning everywhere.
 
 An enum without values is an integer.
 
-A value of an enum with values is one machine word. Each variant has one of two forms,
+A value of an enum with values is one machine word. Each variant has one of three forms,
 fixed by its declaration and never by the numbers in it, so every function, field and
 array agrees on it.
 
@@ -122,42 +122,64 @@ array agrees on it.
 | 1 to 7 | Position of the variant in the declaration |
 | 8 and up | The values, the first one lowest: `bool` 1 bit; `i8`, `u8`, `char` 8; `i16`, `u16` 16; `int`, `i32`, `u32` and enums without values 32; an enum that is always in the word, as many bits as its largest variant |
 
+**A reference with a mark.** A variant whose only value is a string, string buffer, object,
+struct, array or function value is that reference. Its address leaves the lowest bits free, and the
+variant goes there. An enum has room for three such variants, the first three declared:
+
+| Bits | Content |
+| --- | --- |
+| 0 | 0 |
+| 1 and 2 | 1, 2 or 3: the first, second or third variant of this form |
+| 3 and up | The address, or 0 if the reference inside is empty |
+
 **As an object.** Every other variant is an object, and the word is its address:
 
 | Offset | Content |
 | --- | --- |
 | 0 | The class pointer every object has |
-| 8 | The tag: two times the position of the variant, 64 bits |
+| 8 | The tag: eight times the position of the variant, 64 bits |
 | 16, 24, ... | The values of this variant, 8 bytes each |
 
-Objects are at addresses that divide by 16, so bit 0 tells the forms apart. The word 0
-is neither; it is the empty reference.
+The word 0 is none of them; it is the empty reference.
 
-| Type | In the word | Object |
-| --- | --- | --- |
-| `Option<int>` | `None` = `0x3`, `Some(5)` = `0x501`, `Some(-1)` = `0xffffffff01` | never |
-| `Result<int, string>` | `Ok` | `Err` |
-| `Option<Option<int>>` | all values, 40 bits inside 48 | never |
-| `Option<i64>`, `Option<f64>`, `Option<Node>` | `None` | `Some` |
-| `enum Tree { Leaf(int), Add(Tree, Tree) }` | `Leaf` | `Add` |
-| `Rect(w: int, h: int)` | | 8 + 64 bits do not fit |
+| Type | In the word | Reference with a mark | Object |
+| --- | --- | --- | --- |
+| `Option<int>` | `None` = `0x3`, `Some(5)` = `0x501`, `Some(-1)` = `0xffffffff01` | | never |
+| `Option<Node>`, `Option<string>` | `None` = `0x3` | `Some` = address + 2 | never |
+| `Result<Node, int>` | `Err` | `Ok` = address + 2 | never |
+| `Result<Node, string>` | | `Ok` = address + 2, `Err` = address + 4 | never |
+| `Option<Option<int>>` | all values, 40 bits inside 48 | | never |
+| `Option<Option<Node>>` | `None` | | `Some` |
+| `Option<i64>`, `Option<f64>` | `None` | | `Some` |
+| `enum Tree { Leaf(int), Add(Tree, Tree) }` | `Leaf` | | `Add` |
+| `Rect(w: int, h: int)` | | | 8 + 64 bits do not fit |
 
 An enum is always in the word if all its variants are. Its values are then numbers for
 the rest of the compiler: nothing counts, releases or scans them. Otherwise a variable
-can hold either form, and the functions that count references do nothing for an odd
-number (`arc_is_object` in [arc.h](../../runtime/memory/arc.h)).
+can hold any form. Whatever reads such a place, a field or an array element in the runtime, calls
+`arc_object` in [arc.h](../../runtime/memory/arc.h) first. It gives the address
+without the mark, or nothing for a number.
 
-**What allocates.** A variant in the word never allocates, wherever the value goes: into
-a variable, a field, an array, a closure, a call or a result, with and without
-optimization. Each value of a variant that is an object is one allocation. These are:
+**What it needs from addresses.** Objects at addresses that divide by 8. The
+allocator of objects gives at least the alignment of `max_align_t`, 16 on every supported
+platform, and raises a smaller one that is asked for. High bits of an
+address are not used. Bit 3 is not used either, although it is free: an address 8 bytes inside an
+object must not look like a marked one.
 
-- variants with an `i64`, `u64`, `f32`, `f64`, string, object, array, function value or
-  pointer. An `i64` is never in the word, not even a small one: the form does not
-  depend on the number;
-- variants whose values need more than 56 bits, and all variants of an enum with more
-  than 128 of them;
-- variants that contain an enum which has objects itself, such as
-  `Some` of `Option<Option<string>>`. The inner value stays what it is.
+**What allocates.** A variant in the word or with a marked reference never allocates,
+wherever the value goes: into a variable, a field, an array, a closure, a call or a result, with
+and without optimization. The object inside was made before and stays the same one. Each
+value of a variant that is an object is one allocation. These are:
+
+- variants with an `i64`, `u64`, `f32`, `f64` or `rawptr`. An `i64` is never in the word, not
+  even a small one: the form does not depend on the number;
+- variants with a reference and another value, such as `Cons(int, List)`;
+- the fourth variant with a single reference, and those after it;
+- variants whose values need more than 56 bits, and all variants without a marked
+  reference in an enum of more than 128;
+- variants that contain an enum which can refer to objects itself, such as `Some` of
+  `Option<Option<string>>` and every recursive enum. The marks of the inner value leave no
+  room for others.
 
 `?` allocates only if it returns an `Err` or `Some` that is an object, because it makes
 a new value of the function's own result type.
@@ -168,6 +190,14 @@ a new value of the function's own result type.
   Reading a value is only possible in an arm, after the variant was compared. This
   includes the last arm of a `match` that covers everything: a value that is none of
   the variants stops the program.
+- The forms have different codes: odd, 2 to 6, and multiples of 8. A spoiled tag in an object
+  therefore cannot select a variant of another form, which would take the object for a
+  number or a payload. A tag that is no multiple of 8 stops the program.
+- The functions that count references take the address of an object. They
+  stop the program for an address that does not divide by 8, and do not skip it: only
+  `arc_object` knows about marks.
+- None of this finds every broken word. Memory that C code or `unsafe` overwrote with
+  something that looks like a valid value is used as one.
 - An object is as large as its own variant needs. Its class lists the references among
   its own values, so releasing it or looking for cycles never touches values of another
   variant; there is no place where they could be.
@@ -181,15 +211,18 @@ a new value of the function's own result type.
 
 **Calls.** A value is passed and returned like an integer or a pointer of 64 bits, on
 Windows and System V alike, in a register or on the stack. C code has to treat it as
-opaque. In a debugger, an odd number in place of an address is a variant in the word.
+opaque: none of the forms is an address C could use. In a debugger, an odd number in place of an
+address is a variant in the word, and one that ends in 2, 4 or 6 is a marked reference.
 
 The code is in [mir_lower_enums.c](../../src/compiler/ir/mir_lower_enums.c).
 
 ## Ownership
 
-A variant in the word has nothing to own; a copy of it is as good as the first. Objects
-behave like those of a class ([memory management](memory-management.md)). The rules for
-programs are the same for both, so `move` also ends the life of a variable with a number.
+A variant in the word has nothing to own; a copy of it is as good as the first. A marked
+reference owns a share of the object inside, and a copy of the value is another share of
+that object: two values can be different variants with the same object. Variants that are
+objects behave like those of a class ([memory management](memory-management.md)). The rules for
+programs are the same for all of them, so `move` also ends the life of a variable with a number.
 
 - A variant takes a share of each object put into it, or the object itself with
   `move`. If computing a later value throws or returns, the earlier ones are released.
@@ -200,6 +233,7 @@ programs are the same for both, so `move` also ends the life of a variable with 
 - `return`, `break`, `continue`, `throw` and `?` in an arm release the names of the
   arm, the matched value if nobody else owns it, and the unfinished parts of the
   expression around the `match`.
-- Cycles through enum values are collected like other cycles.
+- Cycles through enum values are collected like other cycles. A marked reference is an edge
+  to the object inside, not a member of the cycle.
 - After a `match`, a variable counts as assigned if every arm that gets there has
   assigned it, and as moved if one of them may have moved it.
