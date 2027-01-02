@@ -182,72 +182,24 @@ static OwnershipInfo* get_ownership_info(Symbol* sym) {
         sym->ownership_data = calloc(1, sizeof(OwnershipInfo));
         OwnershipInfo* info = (OwnershipInfo*)sym->ownership_data;
         info->state = OWNERSHIP_OWNED;
-        info->borrow_count = 0;
-        info->has_mut_borrow = false;
         info->is_linear_view = false;
         info->parent_string  = NULL;
         info->consume_count  = 0;
         info->borrow_of = NULL;
         info->borrow_of_sym = NULL;
-        info->borrow_of_mut = false;
     }
     return (OwnershipInfo*)sym->ownership_data;
 }
 
-static void release_borrow_sym(OwnershipChecker* checker, Symbol* sym) {
-    if (!checker || checker->in_unsafe_block || !sym || !sym->ownership_data) return;
-    OwnershipInfo* info = (OwnershipInfo*)sym->ownership_data;
-    if (info->has_mut_borrow) {
-        info->has_mut_borrow = false;
-    } else if (info->borrow_count > 0) {
-        info->borrow_count--;
-    }
-    if (info->borrow_count == 0 && !info->has_mut_borrow) {
-        info->state = OWNERSHIP_OWNED;
-    }
-}
-
-void ownership_bind_loan_sym(OwnershipChecker* checker, const char* holder_name,
-                             const char* place_name, void* place_sym, bool is_mut) {
-    if (!checker || !holder_name) return;
+void ownership_bind_loan(OwnershipChecker* checker, const char* holder_name,
+                         const char* place_name, void* place_sym) {
     Symbol* sym = lookup_symbol(checker->analyzer->symbols, holder_name);
+    OwnershipInfo* info;
     if (!sym) return;
-    OwnershipInfo* info = get_ownership_info(sym);
+    info = get_ownership_info(sym);
     free(info->borrow_of);
     info->borrow_of = place_name ? strdup(place_name) : NULL;
     info->borrow_of_sym = place_sym;
-    info->borrow_of_mut = is_mut;
-}
-
-void ownership_bind_loan(OwnershipChecker* checker, const char* holder_name,
-                         const char* place_name, bool is_mut) {
-    if (!checker || !holder_name || !place_name) return;
-    Symbol* place_sym = lookup_symbol(checker->analyzer->symbols, place_name);
-    ownership_bind_loan_sym(checker, holder_name, place_name, place_sym, is_mut);
-}
-
-void ownership_unbind_loan(OwnershipChecker* checker, const char* holder_name) {
-    if (!checker || !holder_name) return;
-    Symbol* sym = lookup_symbol(checker->analyzer->symbols, holder_name);
-    if (!sym || !sym->ownership_data) return;
-    OwnershipInfo* info = (OwnershipInfo*)sym->ownership_data;
-    if (info->borrow_of_sym) {
-        release_borrow_sym(checker, (Symbol*)info->borrow_of_sym);
-    } else if (info->borrow_of) {
-        release_borrow(checker, info->borrow_of);
-    }
-    free(info->borrow_of);
-    info->borrow_of = NULL;
-    info->borrow_of_sym = NULL;
-    info->borrow_of_mut = false;
-}
-
-bool ownership_is_borrowed(OwnershipChecker* checker, const char* var_name) {
-    if (!checker || !var_name || checker->in_unsafe_block) return false;
-    Symbol* sym = lookup_symbol(checker->analyzer->symbols, var_name);
-    if (!sym || !sym->ownership_data) return false;
-    OwnershipInfo* info = (OwnershipInfo*)sym->ownership_data;
-    return info->borrow_count > 0 || info->has_mut_borrow;
 }
 
 const char* ownership_borrow_target(OwnershipChecker* checker, const char* var_name) {
@@ -274,7 +226,6 @@ void ownership_forget_loan_of_scope(void* ownership_data, int scope_depth) {
     free(info->borrow_of);
     info->borrow_of = NULL;
     info->borrow_of_sym = NULL;
-    info->borrow_of_mut = false;
 }
 
 void ownership_info_free(void* ownership_data) {
@@ -418,16 +369,6 @@ void mark_moved(OwnershipChecker* checker, const char* var_name, int line) {
 
     OwnershipInfo* info = get_ownership_info(sym);
 
-    // Can't move if there are active borrows
-    if (info->borrow_count > 0 || info->has_mut_borrow) {
-        if (!checker->suppress_diagnostics) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "Cannot move '%s' while borrowed", var_name);
-            report_semantic_error(line, 0, msg);
-        }
-        return;
-    }
-
     /* A second move on the same path is a use-after-move; the read of the
      * variable inside the `move` expression is already reported by
      * check_ownership_valid, so just record the (idempotent) move here. */
@@ -448,157 +389,7 @@ void mark_unmoved(OwnershipChecker* checker, const char* var_name) {
     if (info) info->move_location = 0;
 }
 
-bool add_borrow_sym(OwnershipChecker* checker, void* place_sym, int line) {
-    Symbol* sym = (Symbol*)place_sym;
-    if (checker->in_unsafe_block) {
-        return true;
-    }
-    if (!sym) return false;
-    OwnershipInfo* info = get_ownership_info(sym);
-    if (info->has_mut_borrow) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "Cannot borrow '%s' immutably while mutably borrowed",
-                 sym->name ? sym->name : "?");
-        report_semantic_error(line, 0, msg);
-        return false;
-    }
-    if (move_is_set(&checker->move_state, sym)) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "Cannot borrow moved value '%s'",
-                 sym->name ? sym->name : "?");
-        report_semantic_error(line, 0, msg);
-        return false;
-    }
-    info->borrow_count++;
-    info->state = OWNERSHIP_BORROW;
-    return true;
-}
-
-bool add_borrow(OwnershipChecker* checker, const char* var_name, int line) {
-    if (checker->in_unsafe_block) {
-        return true;
-    }
-    Symbol* sym = lookup_symbol(checker->analyzer->symbols, var_name);
-    return add_borrow_sym(checker, sym, line);
-}
-
-bool add_mut_borrow(OwnershipChecker* checker, const char* var_name, int line) {
-    if (checker->in_unsafe_block) {
-        return true;
-    }
-
-    Symbol* sym = lookup_symbol(checker->analyzer->symbols, var_name);
-    if (!sym) return false;
-
-    OwnershipInfo* info = get_ownership_info(sym);
-    
-    // Can't have mutable borrow if any borrows exist
-    if (info->borrow_count > 0 || info->has_mut_borrow) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "Cannot borrow '%s' mutably while borrowed", var_name);
-        report_semantic_error(line, 0, msg);
-        return false;
-    }
-
-    // Can't borrow if moved
-    if (move_is_set(&checker->move_state, sym)) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "Cannot borrow moved value '%s'", var_name);
-        report_semantic_error(line, 0, msg);
-        return false;
-    }
-
-    info->has_mut_borrow = true;
-    info->state = OWNERSHIP_BORROW_MUT;
-    
-    CPX_LOG(CPX_LOG_DEBUG, CPX_LOG_CAT_SEMANTIC, "Added mutable borrow to '%s'", var_name);
-    
-    return true;
-}
-
-void release_borrow(OwnershipChecker* checker, const char* var_name) {
-    if (checker->in_unsafe_block) {
-        return;
-    }
-
-    Symbol* sym = lookup_symbol(checker->analyzer->symbols, var_name);
-    if (!sym) return;
-
-    OwnershipInfo* info = get_ownership_info(sym);
-    
-    if (info->has_mut_borrow) {
-        info->has_mut_borrow = false;
-    } else if (info->borrow_count > 0) {
-        info->borrow_count--;
-    }
-
-    // Return to owned state if no borrows left
-    if (info->borrow_count == 0 && !info->has_mut_borrow) {
-        info->state = OWNERSHIP_OWNED;
-    }
-}
-
 void validate_scope_end(OwnershipChecker* checker, int scope_level) {
-    /*
-     * At end of scope:
-     *   1. Release all borrows held by variables at this scope level
-     *   2. Warn about owned values that were never used (potential leak)
-     *
-     * This iterates the symbol table's current scope for symbols declared
-     * at `scope_level` and cleans up their ownership state.
-     */
-    if (!checker || !checker->analyzer || !checker->analyzer->symbols) {
-        return;
-    }
-
-    SymbolTable* table = checker->analyzer->symbols;
-
-    /* Walk all symbols — those at `scope_level` are going out of scope */
-    for (int i = 0; i < table->count; i++) {
-        Symbol* sym = table->symbols[i];
-        if (!sym) continue;
-        if (sym->scope_depth != scope_level) continue;
-        if (!sym->ownership_data) continue;
-
-        OwnershipInfo* info = (OwnershipInfo*)sym->ownership_data;
-
-        /* If this binding held a loan of another place, release that loan
-         * using exact Symbol* identity when available so inner-scope shadowing
-         * never releases the wrong binding's borrow. */
-        if (info->borrow_of_sym || info->borrow_of) {
-            if (info->borrow_of_sym) {
-                release_borrow_sym(checker, (Symbol*)info->borrow_of_sym);
-            } else {
-                release_borrow(checker, info->borrow_of);
-            }
-            free(info->borrow_of);
-            info->borrow_of = NULL;
-            info->borrow_of_sym = NULL;
-            info->borrow_of_mut = false;
-        }
-
-        /* Clear loan flags on the place itself if it is leaving scope.
-         * Outstanding loans of an escaping place are a separate error
-         * (reference escape); reset local accounting here. */
-        if (info->borrow_count > 0) {
-            CPX_LOG(CPX_LOG_DEBUG, CPX_LOG_CAT_SEMANTIC,
-                    "Clearing %d borrow(s) on '%s' at scope end (level %d)",
-                    info->borrow_count, sym->name, scope_level);
-            info->borrow_count = 0;
-        }
-        if (info->has_mut_borrow) {
-            CPX_LOG(CPX_LOG_DEBUG, CPX_LOG_CAT_SEMANTIC,
-                    "Clearing mutable borrow on '%s' at scope end (level %d)",
-                    sym->name, scope_level);
-            info->has_mut_borrow = false;
-        }
-
-        if (info->state == OWNERSHIP_OWNED || info->state == OWNERSHIP_BORROW ||
-            info->state == OWNERSHIP_BORROW_MUT) {
-            info->state = OWNERSHIP_OWNED;
-        }
-    }
-
     /* Drop path-sensitive move entries for the symbols leaving scope — their
      * Symbol* is about to be freed by exit_scope(). */
     own_state_forget_scope(checker, scope_level);

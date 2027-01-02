@@ -10,13 +10,6 @@ static bool is_borrow_expr(const Expr* e) {
     return e && e->type == EXPR_UNARY && e->as.unary.operator == TOKEN_BITAND;
 }
 
-/* The binding that `&x` borrows for the duration of a call, or NULL. */
-static const char* temporary_borrow_name(const Expr* arg) {
-    if (!is_borrow_expr(arg) || arg->data_type == TYPE_ERROR) return NULL;
-    const Expr* place = arg->as.unary.operand;
-    return place && place->type == EXPR_VARIABLE ? place->as.variable.name : NULL;
-}
-
 /* One rule for functions, methods, constructors and static methods: does the
  * argument supply the ownership the parameter asks for? */
 static bool check_argument_ownership(SemanticAnalyzer* analyzer, Expr* arg,
@@ -24,6 +17,7 @@ static bool check_argument_ownership(SemanticAnalyzer* analyzer, Expr* arg,
                                      bool callee_is_extern) {
     Symbol* borrowed = NULL; /* set when the argument is itself a borrowed parameter */
     char msg[256];
+    arg->lent_as = callee_is_extern && wanted == OWNERSHIP_OWNED ? OWNERSHIP_BORROW : wanted;
 
     if (arg->type == EXPR_VARIABLE && arg->as.variable.name) {
         Symbol* sym = lookup_symbol(analyzer->symbols, arg->as.variable.name);
@@ -69,7 +63,7 @@ static bool check_argument_ownership(SemanticAnalyzer* analyzer, Expr* arg,
 }
 
 /* Ownership half of a method, constructor or static-method call. The argument
- * expressions are already analyzed; borrows they opened end with the call. */
+ * expressions are already analyzed. */
 static bool check_method_argument_ownership(SemanticAnalyzer* analyzer, Expr** args,
                                             int count, const MethodSymbol* method) {
     bool ok = true;
@@ -84,10 +78,6 @@ static bool check_method_argument_ownership(SemanticAnalyzer* analyzer, Expr** a
         if (!check_argument_ownership(analyzer, args[i], method->param_ownerships[i],
                                       method->param_types[i], false))
             ok = false;
-    }
-    for (int i = 0; i < count; i++) {
-        const char* name = temporary_borrow_name(args[i]);
-        if (name) release_borrow(&analyzer->memory->ownership, name);
     }
     return ok;
 }
@@ -146,13 +136,6 @@ void sema_analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
         if (ownership_borrow_target(&analyzer->memory->ownership, name) != NULL) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Cannot drop borrowed reference '%s'", name);
-            report_semantic_error(arg->line, arg->column, msg);
-            expr->data_type = TYPE_ERROR;
-            return;
-        }
-        if (ownership_is_borrowed(&analyzer->memory->ownership, name)) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "Cannot drop '%s' while borrowed", name);
             report_semantic_error(arg->line, arg->column, msg);
             expr->data_type = TYPE_ERROR;
             return;
@@ -328,10 +311,6 @@ void sema_analyze_call_expr(SemanticAnalyzer* analyzer, Expr* expr) {
                                       "Passing a capturing closure as an argument"))
             has_error = true;
     }
-    for (int i = 0; i < call->arg_count; i++) {
-        const char* name = temporary_borrow_name(call->arguments[i]);
-        if (name) release_borrow(&analyzer->memory->ownership, name);
-    }
 
     if (has_error) {
         expr->data_type = TYPE_ERROR;
@@ -432,8 +411,6 @@ static void check_field_value(SemanticAnalyzer* analyzer, const FieldSymbol* fie
     free_type_info(declared);
     if (sema_check_closure_stays(analyzer, value, "Storing a capturing closure"))
         check_argument_ownership(analyzer, value, OWNERSHIP_OWNED, field->type, false);
-    if (temporary_borrow_name(value))
-        release_borrow(&analyzer->memory->ownership, temporary_borrow_name(value));
 }
 
 /* Name { field: value, ... } names every field that has no initializer, once. */

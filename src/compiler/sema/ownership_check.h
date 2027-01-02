@@ -25,8 +25,6 @@ typedef struct {
 typedef struct OwnershipInfo {
     OwnershipMode state;       /* Uses OwnershipMode from ast.h */
     Lifetime lifetime;
-    int borrow_count;       // Number of active immutable borrows
-    bool has_mut_borrow;    // Has active mutable borrow
     int move_location;      // Line where value was moved
 
     /* ── Linear Type System (StringView) ──────────────────────────────────
@@ -44,11 +42,9 @@ typedef struct OwnershipInfo {
 
     /* If this binding holds a borrow of another place (let a = &x / &mut x,
      * or a borrowed slice), borrow_of names that place and borrow_of_sym
-     * preserves its exact Symbol* identity across inner-scope shadowing.
-     * Released in validate_scope_end or ownership_unbind_loan. */
+     * preserves its exact Symbol* identity across inner-scope shadowing. */
     char*       borrow_of;
     void*       borrow_of_sym;
-    bool        borrow_of_mut;
 } OwnershipInfo;
 
 /* ─── Path-sensitive move state ──────────────────────────────────────────────
@@ -148,40 +144,19 @@ void mark_moved(OwnershipChecker* checker, const char* var_name, int line);
 /* Clear move state after reinitialization of a binding. */
 void mark_unmoved(OwnershipChecker* checker, const char* var_name);
 
-// Add immutable borrow
-bool add_borrow(OwnershipChecker* checker, const char* var_name, int line);
-
-// Add mutable borrow
-bool add_mut_borrow(OwnershipChecker* checker, const char* var_name, int line);
-
-// Release borrow
-void release_borrow(OwnershipChecker* checker, const char* var_name);
-
 // Validate ownership at end of scope
 void validate_scope_end(OwnershipChecker* checker, int scope_level);
 
-/* Record that binding `holder_name` holds a loan of `place_name`. */
+/* Record that `holder_name` borrows `place_name`, or nothing if that is NULL. Only messages
+ * depend on it; conflicts are found in borrow_check.c. */
 void ownership_bind_loan(OwnershipChecker* checker, const char* holder_name,
-                         const char* place_name, bool is_mut);
-
-/* Release and clear any loan held by `holder_name` (e.g. slice reassignment). */
-void ownership_unbind_loan(OwnershipChecker* checker, const char* holder_name);
-
-/* Query whether `var_name` currently has any active shared/mutable borrow. */
-bool ownership_is_borrowed(OwnershipChecker* checker, const char* var_name);
+                         const char* place_name, void* place_sym);
 
 /* Return the place borrowed by `var_name`, or NULL if it holds no borrow. */
 const char* ownership_borrow_target(OwnershipChecker* checker, const char* var_name);
 
 /* Return the exact Symbol* borrowed by `var_name`, or NULL if none. */
 void* ownership_borrow_target_sym(OwnershipChecker* checker, const char* var_name);
-
-/* Add a shared borrow directly on a resolved Symbol* (shadow-safe). */
-bool add_borrow_sym(OwnershipChecker* checker, void* place_sym, int line);
-
-/* Bind a loan directly to a resolved Symbol* (shadow-safe). */
-void ownership_bind_loan_sym(OwnershipChecker* checker, const char* holder_name,
-                             const char* place_name, void* place_sym, bool is_mut);
 
 /* Free an OwnershipInfo blob stored in Symbol::ownership_data. */
 void ownership_info_free(void* ownership_data);

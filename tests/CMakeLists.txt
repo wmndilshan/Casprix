@@ -124,6 +124,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/test_mir_validation.c")
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_mem2reg.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_printer.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_borrow.c
+        ${CMAKE_SOURCE_DIR}/src/compiler/middle/borrow_flow.c
     )
     target_include_directories(test_mir_validation PRIVATE
         ${CMAKE_SOURCE_DIR}
@@ -366,6 +367,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_mir_regex.c")
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_async.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_consteval.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_borrow.c
+        ${CMAKE_SOURCE_DIR}/src/compiler/middle/borrow_flow.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_regex.c
     )
     target_include_directories(test_mir_regex PRIVATE
@@ -394,6 +396,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/test_simd_virt.c")
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_async.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_consteval.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_borrow.c
+        ${CMAKE_SOURCE_DIR}/src/compiler/middle/borrow_flow.c
         ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_backend.c
         ${CMAKE_SOURCE_DIR}/src/compiler/opt/simd.c
     )
@@ -437,6 +440,7 @@ set(_CASPRIX_MIR_CORE_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_async.c
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_consteval.c
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_borrow.c
+    ${CMAKE_SOURCE_DIR}/src/compiler/middle/borrow_flow.c
     ${CMAKE_SOURCE_DIR}/src/compiler/ir/mir_backend.c
     ${CMAKE_SOURCE_DIR}/src/compiler/opt/simd.c
 )
@@ -1029,6 +1033,7 @@ if(BUILD_COMPILER AND TARGET casprix)
     add_managed_regression(empty_references   check_empty_references.cmake   3)
     add_managed_regression(type_resolution    check_type_resolution.cmake    2)
     add_managed_regression(loop_ownership     check_loop_ownership.cmake     4)
+    add_managed_regression(borrow_lifetimes   check_borrow_lifetimes.cmake   6)
 
     # Random whole programs against a Python model of the language. The CVM run,
     # which is the cheapest, also checks that a spoiled copy of each is rejected.
@@ -1053,6 +1058,17 @@ if(BUILD_COMPILER AND TARGET casprix)
                 set_tests_properties(compiler_managed_program_fuzz_${_mode}.${_seed} PROPERTIES
                     TIMEOUT 7200 LABELS "compiler;native;mir;cvm;backend;ownership;managed;fuzz")
             endforeach()
+        endforeach()
+
+        # Random borrows against a reference that follows every path.
+        foreach(_seed 1 2)
+            add_test(NAME compiler_borrow_fuzz.${_seed}
+                COMMAND ${CASPRIX_PYTHON}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/compiler/borrow_fuzz.py
+                    $<TARGET_FILE:casprix> --seed ${_seed} --programs 300 --run-every 30
+                    --output ${CMAKE_BINARY_DIR}/ctest/borrow_fuzz_${_seed})
+            set_tests_properties(compiler_borrow_fuzz.${_seed} PROPERTIES
+                TIMEOUT 1800 LABELS "compiler;native;mir;cvm;ownership;managed;fuzz")
         endforeach()
 
         # Every pair of numeric types at its boundary values, against Python.

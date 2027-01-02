@@ -75,7 +75,9 @@ bool mir_lower_expr_transfers_fresh_arc(MirLowerCtx* ctx, Expr* expr) {
         case EXPR_VARIABLE:
             return expr->as.variable.is_move || mir_lower_is_function_reference(ctx, expr);
         case EXPR_UNARY:
-            return expr->as.unary.operator == TOKEN_MOVE;
+            return expr->as.unary.operator == TOKEN_MOVE ||
+                   (expr->as.unary.operator == TOKEN_BITAND &&
+                    mir_lower_expr_transfers_fresh_arc(ctx, expr->as.unary.operand));
         /* Every callable returns managed values at +1 (see lower_return). */
         case EXPR_CALL:
         case EXPR_MATCH: /* the arms store it at +1 */
@@ -126,6 +128,8 @@ bool mir_lower_hold(MirLowerCtx* ctx, Expr* expr, MirValueId value) {
     if (!expr || !mir_lower_type_is_arc_class(ctx, expr->data_type, expr->class_name))
         return false;
     if (mir_lower_expr_transfers_fresh_arc(ctx, expr)) return true;
+    if (expr->type == EXPR_UNARY && expr->as.unary.operator == TOKEN_BITAND)
+        expr = expr->as.unary.operand;
     /* No callee can reassign this function's own locals. */
     if (expr->type == EXPR_THIS) return false;
     if (expr->type == EXPR_VARIABLE &&

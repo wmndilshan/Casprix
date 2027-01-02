@@ -5,6 +5,7 @@
 #include "compiler/frontend/parser.h"
 #include "compiler/ir/mir.h"
 #include "compiler/ir/mir_borrow.h"
+#include "compiler/middle/borrow_flow.h"
 #include "compiler/ir/mir_opt.h"
 #include "compiler/ir/mir_pipeline.h"
 #include "compiler/sema/semantic.h"
@@ -249,6 +250,116 @@ static int many_borrow_errors(bool conflict) {
     return errors;
 }
 
+/* One borrow and something after it, in the shapes that only MIR has. Returns the number
+ * of errors; with `later`, the borrow is used at the end. */
+typedef enum {
+    OTHER_BLOCK,     /* a second exclusive borrow on one branch, the use behind the join */
+    THROUGH_PHI,     /* the use is of a phi that may be the borrow */
+    NEXT_ROUND,      /* the borrow comes from the previous round of a loop */
+    SAME_FIELD,
+    OTHER_FIELD,
+    ANY_ELEMENT,     /* an element with an unknown index, and the first one */
+    SLOT_WRITTEN,    /* the variable gets another object */
+    BORROW_STORED,   /* in a field of an object */
+    BORROW_RETURNED
+} Shape;
+
+static int shape_errors(Shape shape, bool later) {
+    MirModule* module = mir_module_create("shapes");
+    MirType* object_type = mir_type_ptr(module, mir_type_i8(module));
+    MirBuilder b;
+    MirFunction* f = new_function(module, &b);
+    MirBlock* yes = mir_function_add_block(f, "yes");
+    MirBlock* no = mir_function_add_block(f, "no");
+    MirBlock* join = mir_function_add_block(f, "join");
+    const MirValueId flag = f->params[1].value_id;
+    const MirValueId slot = mir_build_alloca(&b, object_type);
+    MirValueId object = mir_build_obj_alloc(&b, "T", 32);
+    MirValueId borrow = MIR_VALUE_NONE;
+    MirBorrowChecker checker;
+    int errors;
+    mir_build_store(&b, slot, object);
+    object = mir_build_load(&b, slot, object_type);
+    if (shape == SAME_FIELD || shape == OTHER_FIELD || shape == ANY_ELEMENT) {
+        const MirValueId index = mir_build_const_int(&b, 0, mir_type_i64(module));
+        for (int i = 0; i < 2; i++) {
+            const MirValueId place = shape == ANY_ELEMENT
+                ? mir_build_get_elem_ptr(&b, object, i ? index : flag)
+                : mir_build_get_field_ptr(&b, object, shape == OTHER_FIELD ? 1 + i : 1);
+            const MirValueId made = mir_build_borrow_mut(&b, mir_build_load(&b, place, object_type));
+            if (i == 0) borrow = made;
+        }
+    } else if (shape != NEXT_ROUND) {
+        borrow = mir_build_borrow_mut(&b, object);
+    }
+    if (shape == SLOT_WRITTEN) mir_build_store(&b, slot, mir_build_obj_alloc(&b, "T", 32));
+    if (shape == BORROW_STORED) mir_build_store(&b, mir_build_get_field_ptr(&b, f->params[0].value_id, 1), borrow);
+    if (shape == BORROW_RETURNED) {
+        mir_build_ret(&b, borrow);
+    } else if (shape == NEXT_ROUND) {
+        /* yes: uses what the phi has, then borrows again, which is the next value of it */
+        MirBlock* entry = b.current_block;
+        const MirValueId first = object;
+        mir_build_br(&b, yes);
+        mir_builder_set_block(&b, yes);
+        borrow = mir_build_phi(&b, object_type);
+        object = mir_build_borrow_mut(&b, mir_build_load(&b, slot, object_type));
+        mir_phi_add_edge(yes->first, entry, first);
+        mir_phi_add_edge(yes->first, yes, object);
+        if (later) (void)mir_build_load(&b, borrow, mir_type_i64(module));
+        mir_build_condbr(&b, flag, yes, no);
+        mir_builder_set_block(&b, no);
+        mir_build_ret_void(&b);
+    } else {
+        mir_build_condbr(&b, flag, yes, no);
+        mir_builder_set_block(&b, yes);
+        if (shape == OTHER_BLOCK)
+            (void)mir_build_borrow_mut(&b, mir_build_load(&b, slot, object_type));
+        mir_build_br(&b, join);
+        mir_builder_set_block(&b, no);
+        mir_build_br(&b, join);
+        mir_builder_set_block(&b, join);
+        if (shape == THROUGH_PHI) {
+            const MirValueId phi = mir_build_phi(&b, object_type);
+            mir_phi_add_edge(join->first, yes, borrow);
+            mir_phi_add_edge(join->first, no, object);
+            borrow = phi;
+            (void)mir_build_borrow(&b, mir_build_load(&b, slot, object_type));
+        }
+        if (later) (void)mir_build_load(&b, borrow, mir_type_i64(module));
+        mir_build_ret_void(&b);
+    }
+    mir_borrow_init(&checker, module);
+    errors = mir_borrow_check_module(&checker, module);
+    mir_borrow_destroy(&checker);
+    mir_module_destroy(module);
+    return errors;
+}
+
+/* Thousands of borrows that live at the same time, each in a block of its own, with a loop
+ * around. What is known about one block must not depend on how many there are. */
+static void test_many_live_borrows(void) {
+    enum { COUNT = 2000 };
+    BorrowFlow* flow = borrow_flow_new();
+    const int first = borrow_flow_block(flow);
+    const int place = borrow_flow_var(flow);
+    int block = first;
+    for (int i = 0; i < COUNT; i++) {
+        const int path[] = { i };
+        const BorrowPlace field = { place, path, 1 };
+        const int next = borrow_flow_block(flow);
+        borrow_flow_loan(flow, block, borrow_flow_var(flow), LOAN_MUT, field, i);
+        borrow_flow_edge(flow, block, next);
+        block = next;
+    }
+    for (int i = 0; i < COUNT; i++) borrow_flow_use(flow, block, place + 1 + i);
+    CHECK(borrow_flow_solve(flow, NULL, NULL) == 0);
+    /* In the next round each is a second borrow of its field, and the first is not used. */
+    borrow_flow_edge(flow, block, first + 1);
+    CHECK(borrow_flow_solve(flow, NULL, NULL) == 0);
+    borrow_flow_free(flow);
+}
+
 int main(void) {
     test_spoiled_values(0);
     test_spoiled_values(2);
@@ -258,6 +369,13 @@ int main(void) {
     CHECK(loop_move_errors(false) > 0);
     CHECK(many_borrow_errors(false) == 0);
     CHECK(many_borrow_errors(true) > 0);
+    for (int shape = OTHER_BLOCK; shape <= SLOT_WRITTEN; shape++) {
+        CHECK(shape_errors((Shape)shape, false) == 0);
+        CHECK((shape_errors((Shape)shape, true) > 0) == (shape != OTHER_FIELD));
+    }
+    CHECK(shape_errors(BORROW_STORED, false) > 0);
+    CHECK(shape_errors(BORROW_RETURNED, false) > 0);
+    test_many_live_borrows();
     printf("memory safety: %s\n", failures ? "FAILED" : "ok");
     return failures != 0;
 }

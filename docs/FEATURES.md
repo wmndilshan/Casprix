@@ -13,7 +13,7 @@ This file summarizes **language surface**, **compiler pipelines**, and **CLI usa
 - Checks of initialization, moves through loops and branches, and empty references ([rules and limits](architecture/memory-safety.md))
 - Arrays, `string`, control flow (`if` / `while` / `for` / `match`)
 - **Linear `StringView`**: non-owning borrow of `string` data with move-only semantics; checked in semantic / escape / drop passes (see [STDLIB_STRINGS_AND_REGEX.md](STDLIB_STRINGS_AND_REGEX.md))
-- **Borrow checking (Phase 1):** `&` / `&mut` place borrows with lexical loan lifetimes; overlapping mutable borrows rejected. See `docs/research/phase1_compiler_correctness/01_semantic_contract.md`
+- **Borrow checking:** `&` / `&mut` borrows of variables, fields and elements last until their last use; conflicting and escaping borrows are rejected. See [memory-safety.md](architecture/memory-safety.md#borrows)
 - **Numeric conversions (Phase 1):** implicit widening only; narrowing and signedness changes need `as` ([rules](CASPRIX_SYNTAX_EBNF.md))
 
 ### Optimizations (representative)
@@ -57,7 +57,7 @@ Relevant backend / pipeline flags (see `--help` for the full set):
 - `--execute` — run in the bytecode interpreter
 - `--emit-c`, `--vm` — write the generated C or the bytecode
 - `--mir` — run the MIR passes also with the legacy backend
-- `--safe-mode` — borrow checking (implies `--mir`)
+- `--safe-mode` — checks moves and borrows a second time on the MIR (implies `--mir`)
 
 At most one backend can be chosen. What each one supports is in
 [Backend capabilities](architecture/backend-capabilities.md).

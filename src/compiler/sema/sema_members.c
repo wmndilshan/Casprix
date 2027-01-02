@@ -287,7 +287,7 @@ void sema_analyze_member_access_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     if (member->object->data_type == TYPE_STRBUF) {
         for (int i = 0; member->is_method_call && i < member->arg_count; i++)
             sema_analyze_expr(analyzer, member->arguments[i]);
-        sema_check_strbuf_method(analyzer, &analyzer->memory->ownership, expr);
+        sema_check_strbuf_method(analyzer, expr);
         return;
     }
 

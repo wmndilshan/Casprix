@@ -272,11 +272,21 @@ managed_case(slice_outlives_block
 managed_case(slice_of_shadowing_array
 "func main() -> int { mut a: Array<int> = [9]
  mut s: [int] = a[0..1]
- if (a[0] == 9) { let a: Array<int> = [1,2,3]
+ { let a: Array<int> = [1,2,3]
  s = a[1..3] }
  a = [5]
  return s[1] * 10 + a[0] }"
 35)
+
+# Unless there is a way past the block.
+managed_reject(slice_of_outer_array_on_one_path
+"func main() -> int { mut a: Array<int> = [9]
+ mut s: [int] = a[0..1]
+ if (a[0] == 9) { let a: Array<int> = [1,2,3]
+ s = a[1..3] }
+ a = [5]
+ return s[0] }"
+"Cannot assign to 'a' while borrowed")
 
 managed_reject(return_slice_of_inner_array
 "func f() -> [int] { let o: Array<int> = [9]

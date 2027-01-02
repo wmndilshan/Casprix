@@ -172,6 +172,12 @@ static bool is_cast_type(DataType type) {
            type != TYPE_I128 && type != TYPE_U128 && type != TYPE_F16 && type != TYPE_BF16;
 }
 
+static bool is_field_or_element(const Expr* expr) {
+    return (expr->type == EXPR_MEMBER_ACCESS && !expr->as.member.is_method_call) ||
+           (expr->type == EXPR_STATIC_ACCESS && !expr->as.static_access.is_method_call) ||
+           (expr->type == EXPR_INDEX && expr->data_type != TYPE_SLICE);
+}
+
 static void analyze_unary_expr(SemanticAnalyzer* analyzer, Expr* expr) {
     UnaryExpr* unary = &expr->as.unary;
 
@@ -191,26 +197,19 @@ static void analyze_unary_expr(SemanticAnalyzer* analyzer, Expr* expr) {
 
     switch (unary->operator) {
         case TOKEN_BITAND:
-            /* Borrow expressions: preserve place type for inference, but
-             * register shared/mutable loans on the referent (DEF-009). */
+            /* Conflicts with other uses are found in borrow_check.c. */
             expr->data_type = operand_type;
             if (unary->operand->class_name) {
                 if (expr->class_name) free(expr->class_name);
                 expr->class_name = strdup(unary->operand->class_name);
             }
-            if (unary->operand->type == EXPR_VARIABLE &&
-                unary->operand->as.variable.name) {
-                const char* place = unary->operand->as.variable.name;
-                bool ok = unary->is_mut
-                    ? add_mut_borrow(&analyzer->memory->ownership, place, expr->line)
-                    : add_borrow(&analyzer->memory->ownership, place, expr->line);
-                if (!ok) {
-                    expr->data_type = TYPE_ERROR;
-                }
-            } else if (unary->is_mut) {
-                /* &mut of non-place: reject in safe analysis */
+            /* A number in a field has no address that a borrow could stand for. */
+            if (unary->is_mut && unary->operand->type != EXPR_VARIABLE &&
+                !(is_field_or_element(unary->operand) &&
+                  (operand_type == TYPE_CLASS || operand_type == TYPE_STRBUF))) {
                 report_semantic_error(expr->line, expr->column,
-                    "mutable borrow requires an addressable place (local variable)");
+                    "mutable borrow requires an addressable place "
+                    "(a variable, or an object in a field or element)");
                 expr->data_type = TYPE_ERROR;
             }
             break;

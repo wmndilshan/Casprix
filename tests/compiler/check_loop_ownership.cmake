@@ -211,13 +211,13 @@ func main() -> int { let a: Array<int> = [1, 2, 3]
  return s[1] }"
 "borrowed")
 
-managed_reject(slice_loop
+managed_case(slice_loop
 "func main() -> int { mut a: Array<int> = [1, 2, 3]
  mut s: slice<int> = a[0..2]
  for i in 0..3 { a = [4]
   s = a[0..1] }
  return s[0] }"
-"borrowed")
+4)
 
 managed_case(slice_outlives
 "func main() -> int { mut a: Array<int> = [1, 2, 3]
@@ -242,14 +242,14 @@ func main() -> int { let s = mk()[0..2]
  return s[1] }"
 2)
 
-managed_case(borrow_cond
+managed_reject(borrow_cond
 "func main() -> int { mut a: Array<int> = [1, 2, 3]
  mut s: slice<int> = a[0..2]
  mut b: Array<int> = [5, 6]
  if b[0] == 5 { s = b[0..1] }
  a = [4]
  return s[0] }"
-5)
+"Cannot assign to .a. while borrowed")
 
 managed_reject(borrow_cond2
 "func main() -> int { mut a: Array<int> = [1, 2, 3]
@@ -260,16 +260,16 @@ managed_reject(borrow_cond2
  return s[0] }"
 "borrowed")
 
-managed_reject(borrow_loop
+managed_case(borrow_loop
 "func main() -> int { mut a: Array<int> = [1, 2, 3]
  mut b: Array<int> = [5, 6]
  mut s: slice<int> = b[0..1]
  for i in 0..3 { b = [7]
   s = b[0..1] }
  return s[0] }"
-"borrowed")
+7)
 
-managed_case(borrow_branch_slice
+managed_reject(borrow_branch_slice
 "func main() -> int { mut a: Array<int> = [1, 2, 3]
  mut b: Array<int> = [5, 6]
  mut s: slice<int> = a[0..1]
@@ -280,7 +280,7 @@ managed_case(borrow_branch_slice
   i += 1
   a = [3] }
  return s[0] }"
-5)
+"Cannot assign to .a. while borrowed")
 
 managed_reject(ref_param_store
 "class P { v: int }
@@ -309,12 +309,12 @@ func keep(p: &P) -> H { return H { p: p } }
 func main() -> int { return 0 }"
 "borrow")
 
-managed_case(ref_let
+managed_reject(ref_let
 "class P { v: int }
 func keep(p: &P) -> P { let q = p
  return q }
 func main() -> int { return 0 }"
-0)
+"Cannot return borrowed value .q.")
 
 managed_reject(ref_move
 "class P { v: int }
@@ -489,23 +489,23 @@ func main() -> int { mut p: P = new P(0)
  return p.v }"
 4)
 
-managed_case(cond_slice
+managed_reject(cond_slice
 "func main() -> int { mut a: Array<int> = [1, 2, 3]
  mut s: slice<int> = a[0..2]
  mut b: Array<int> = [5, 6]
  if b[0] == 5 { s = b[0..1] }
  a = [4]
  return s[0] }"
-5)
+"Cannot assign to .a. while borrowed")
 
-managed_case(cond_slice_kept
+managed_reject(cond_slice_kept
 "func main() -> int { mut a: Array<int> = [1, 2, 3]
  mut s: slice<int> = a[0..2]
  mut b: Array<int> = [5, 6]
  if b[0] == 6 { s = b[0..1] }
  a = [4]
  return s[0] }"
-1)
+"Cannot assign to .a. while borrowed")
 
 managed_case(module_move
 "class P { v: int

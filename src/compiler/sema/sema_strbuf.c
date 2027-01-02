@@ -77,8 +77,12 @@ static bool check_arguments(const StrbufOp* op, const Expr* expr, Expr** args, i
     return true;
 }
 
-static bool check_mutable_receiver(SemanticAnalyzer* analyzer, OwnershipChecker* ownership,
-                                   const Expr* object) {
+bool sema_strbuf_method_mutates(const char* name) {
+    const StrbufOp* op = find_op(methods, COUNT(methods), name);
+    return op && op->mutates;
+}
+
+static bool check_mutable_receiver(SemanticAnalyzer* analyzer, const Expr* object) {
     char msg[256];
     const char* name;
     Symbol* symbol;
@@ -89,11 +93,6 @@ static bool check_mutable_receiver(SemanticAnalyzer* analyzer, OwnershipChecker*
     if (symbol->kind == SYMBOL_PARAMETER ? symbol->param_ownership == OWNERSHIP_BORROW
                                          : !symbol->is_mutable) {
         snprintf(msg, sizeof(msg), "Cannot mutate immutable strbuf '%s'", name);
-        report_semantic_error(object->line, object->column, msg);
-        return false;
-    }
-    if (ownership_is_borrowed(ownership, name)) {
-        snprintf(msg, sizeof(msg), "Cannot mutate strbuf '%s' while borrowed", name);
         report_semantic_error(object->line, object->column, msg);
         return false;
     }
@@ -110,8 +109,7 @@ void sema_check_strbuf_constructor(SemanticAnalyzer* analyzer, Expr* expr) {
         expr->data_type = op->result;
 }
 
-void sema_check_strbuf_method(SemanticAnalyzer* analyzer, OwnershipChecker* ownership,
-                              Expr* expr) {
+void sema_check_strbuf_method(SemanticAnalyzer* analyzer, Expr* expr) {
     MemberAccessExpr* member = &expr->as.member;
     const StrbufOp* op = member->is_method_call
         ? find_op(methods, COUNT(methods), member->member_name) : NULL;
@@ -124,6 +122,6 @@ void sema_check_strbuf_method(SemanticAnalyzer* analyzer, OwnershipChecker* owne
     }
     if (backend_supports_strbuf(analyzer, expr) &&
         check_arguments(op, expr, member->arguments, member->arg_count) &&
-        (!op->mutates || check_mutable_receiver(analyzer, ownership, member->object)))
+        (!op->mutates || check_mutable_receiver(analyzer, member->object)))
         expr->data_type = op->result;
 }
